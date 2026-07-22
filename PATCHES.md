@@ -1,0 +1,20 @@
+# Local patches
+
+## Upstream source
+
+- Repository: `https://github.com/gschup/ggrs`
+- Crate version: 0.10.2
+- Base commit: `618876397c9eb9daafe0b69dadac63bce3478d39` (`v0.10.2-39-g6188763`)
+- Patched fork: `https://github.com/caspark/ggrs`
+- Vendored commit: `7802ee0b22b60d62a500bbf139806d7a156d7c36`
+
+## Patches
+
+- `695f7a838211c8b529b61baefa093954af03ce24` - Add configurable `InputPredictor` implementations so games can choose repeat-last, default-value, or custom prediction behavior.
+- `79cdf98dc5774cfddbe66366c7448697bd8fb48a` - Remove GGRS's UDP synchronization handshake while retaining its public synchronization types for compatibility. Peer synchronization is handled outside GGRS before the session starts.
+- `e39e4a06d05bf4e928eb44d43b3fea033ca738ff` - Remove the `Copy` requirement from `Config::Input` and clone inputs only where ownership requires it.
+- `7802ee0b22b60d62a500bbf139806d7a156d7c36` - Make network input compression support inputs whose serialized sizes vary between frames, reject malformed size data without panicking, and add property tests for round trips and arbitrary input.
+- Make returned `Drain` lifetimes explicit to satisfy current Rust's `mismatched_lifetime_syntaxes` lint without suppressing warnings, and remove upstream trailing whitespace required by repository checks.
+- Omit upstream CI/community files, artwork, and stored proptest regression seeds from the vendored package payload.
+
+These changes provide the input prediction hooks and transport behavior required by the game while retaining the exact dependency revision previously selected from the patched Git fork.

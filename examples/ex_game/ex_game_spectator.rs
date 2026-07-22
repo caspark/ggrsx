@@ -1,10 +1,11 @@
 mod ex_game;
 
+use std::net::SocketAddr;
+
 use ex_game::{GGRSConfig, Game};
 use ggrs::{GgrsError, GgrsEvent, SessionBuilder, UdpNonBlockingSocket};
 use instant::{Duration, Instant};
 use macroquad::prelude::*;
-use std::net::SocketAddr;
 use structopt::StructOpt;
 
 const FPS: f64 = 60.0;
@@ -35,9 +36,7 @@ struct Opt {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // configure logging: output ggrs and example game logs to standard out
     tracing::subscriber::set_global_default(
-        tracing_subscriber::FmtSubscriber::builder()
-            .with_max_level(tracing::Level::DEBUG)
-            .finish(),
+        tracing_subscriber::FmtSubscriber::builder().with_max_level(tracing::Level::DEBUG).finish(),
     )
     .expect("setting up tracing subscriber failed");
     // forward logs from log crate to the tracing subscriber (allows seeing macroquad logs)
@@ -89,10 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match sess.advance_frame() {
                 Ok(requests) => game.handle_requests(requests, false),
                 Err(GgrsError::PredictionThreshold) => {
-                    info!(
-                        "Frame {} skipped: Waiting for input from host.",
-                        game.current_frame()
-                    );
+                    info!("Frame {} skipped: Waiting for input from host.", game.current_frame());
                 }
                 Err(e) => return Err(Box::new(e)),
             }

@@ -5,7 +5,7 @@ use std::{
 
 use tracing::warn;
 
-use crate::{network::messages::Message, NonBlockingSocket};
+use crate::{NonBlockingSocket, network::messages::Message};
 
 const RECV_BUFFER_SIZE: usize = 4096;
 /// A packet larger than this may be fragmented, so ideally we wouldn't send packets larger than
@@ -26,10 +26,7 @@ impl UdpNonBlockingSocket {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
-        Ok(Self {
-            socket,
-            buffer: [0; RECV_BUFFER_SIZE],
-        })
+        Ok(Self { socket, buffer: [0; RECV_BUFFER_SIZE] })
     }
 }
 
@@ -52,8 +49,8 @@ impl NonBlockingSocket<SocketAddr> for UdpNonBlockingSocket {
         // horrible. So, we'll just log a warning.
         if buf.len() > IDEAL_MAX_UDP_PACKET_SIZE {
             warn!(
-                "Sending UDP packet of size {} bytes, which is \
-                larger than ideal ({IDEAL_MAX_UDP_PACKET_SIZE})",
+                "Sending UDP packet of size {} bytes, which is larger than ideal \
+                 ({IDEAL_MAX_UDP_PACKET_SIZE})",
                 buf.len()
             );
         }

@@ -1,10 +1,11 @@
 mod stubs;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use ggrs::{
     DesyncDetection, GgrsError, GgrsEvent, PlayerType, SessionBuilder, UdpNonBlockingSocket,
 };
 use serial_test::serial;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use stubs::{StubConfig, StubInput};
 
 #[test]

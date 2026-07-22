@@ -14,11 +14,7 @@ pub(crate) struct GameState<S> {
 
 impl<S> Default for GameState<S> {
     fn default() -> Self {
-        Self {
-            frame: NULL_FRAME,
-            data: None,
-            checksum: None,
-        }
+        Self { frame: NULL_FRAME, data: None, checksum: None }
     }
 }
 
@@ -41,10 +37,7 @@ impl<I: Clone + PartialEq + Default> PlayerInput<I> {
     }
 
     pub(crate) fn blank_input(frame: Frame) -> Self {
-        Self {
-            frame,
-            input: I::default(),
-        }
+        Self { frame, input: I::default() }
     }
 
     pub(crate) fn equal(&self, other: &Self, input_only: bool) -> bool {

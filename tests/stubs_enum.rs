@@ -1,6 +1,8 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    net::SocketAddr,
+};
 
 use ggrs::{Config, Frame, GameStateCell, GgrsRequest, InputStatus, PredictRepeatLast};
 use serde::{Deserialize, Serialize};
@@ -36,9 +38,7 @@ impl Config for StubEnumConfig {
 impl GameStubEnum {
     #[allow(dead_code)]
     pub fn new() -> GameStubEnum {
-        GameStubEnum {
-            gs: StateStubEnum { frame: 0, state: 0 },
-        }
+        GameStubEnum { gs: StateStubEnum { frame: 0, state: 0 } }
     }
 
     #[allow(dead_code)]

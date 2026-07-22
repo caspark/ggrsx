@@ -1,11 +1,13 @@
-use parking_lot::{MappedMutexGuard, Mutex};
-use std::ops::Deref;
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
-use crate::frame_info::{GameState, PlayerInput};
-use crate::input_queue::InputQueue;
-use crate::network::messages::ConnectionStatus;
-use crate::{Config, Frame, GgrsRequest, InputStatus, PlayerHandle, NULL_FRAME};
+use parking_lot::{MappedMutexGuard, Mutex};
+
+use crate::{
+    Config, Frame, GgrsRequest, InputStatus, NULL_FRAME, PlayerHandle,
+    frame_info::{GameState, PlayerInput},
+    input_queue::InputQueue,
+    network::messages::ConnectionStatus,
+};
 
 /// An [`Arc<Mutex>`] that you can [`save()`]/[`load()`] a `T` to/from. These will be handed to the user as part of a [`GgrsRequest`].
 ///
@@ -38,7 +40,9 @@ impl<T> GameStateCell<T> {
     /// let frame_num: Frame = 0;
     ///
     /// // The state of our example game will be just a String, and our game state isn't Clone
-    /// struct MyGameState { player_name: String };
+    /// struct MyGameState {
+    ///     player_name: String,
+    /// };
     ///
     /// // Setup you do when GGRS requests you to save game state
     /// {
@@ -208,10 +212,7 @@ impl<T: Config> SyncLayer<T> {
     pub(crate) fn save_current_state(&mut self) -> GgrsRequest<T> {
         self.last_saved_frame = self.current_frame;
         let cell = self.saved_states.get_cell(self.current_frame);
-        GgrsRequest::SaveGameState {
-            cell,
-            frame: self.current_frame,
-        }
+        GgrsRequest::SaveGameState { cell, frame: self.current_frame }
     }
 
     pub(crate) fn set_frame_delay(&mut self, player_handle: PlayerHandle, delay: usize) {
@@ -237,8 +238,8 @@ impl<T: Config> SyncLayer<T> {
         );
         assert!(
             frame_to_load >= self.current_frame - self.max_prediction as i32,
-            "cannot load frame outside of prediction window; \
-            (frame to load is {}, current frame is {}, max prediction is {})",
+            "cannot load frame outside of prediction window; (frame to load is {}, current frame \
+             is {}, max prediction is {})",
             frame_to_load,
             self.current_frame,
             self.max_prediction
@@ -248,10 +249,7 @@ impl<T: Config> SyncLayer<T> {
         assert_eq!(cell.0.lock().frame, frame_to_load);
         self.current_frame = frame_to_load;
 
-        GgrsRequest::LoadGameState {
-            cell,
-            frame: frame_to_load,
-        }
+        GgrsRequest::LoadGameState { cell, frame: frame_to_load }
     }
 
     /// Adds local input to the corresponding input queue. Checks if the prediction threshold has been reached. Returns the frame number where the input is actually added to.
@@ -314,10 +312,8 @@ impl<T: Config> SyncLayer<T> {
         // don't set the last confirmed frame after the first incorrect frame before a rollback has happened
         let mut first_incorrect: Frame = NULL_FRAME;
         for handle in 0..self.num_players {
-            first_incorrect = std::cmp::max(
-                first_incorrect,
-                self.input_queues[handle].first_incorrect_frame(),
-            );
+            first_incorrect =
+                std::cmp::max(first_incorrect, self.input_queues[handle].first_incorrect_frame());
         }
 
         // if sparse saving option is turned on, don't set the last confirmed frame after the last saved frame
@@ -356,11 +352,7 @@ impl<T: Config> SyncLayer<T> {
     pub(crate) fn saved_state_by_frame(&self, frame: Frame) -> Option<GameStateCell<T::State>> {
         let cell = self.saved_states.get_cell(frame);
 
-        if cell.0.lock().frame == frame {
-            Some(cell)
-        } else {
-            None
-        }
+        if cell.0.lock().frame == frame { Some(cell) } else { None }
     }
 
     /// Returns the latest saved frame
@@ -381,10 +373,12 @@ impl<T: Config> SyncLayer<T> {
 #[cfg(test)]
 mod sync_layer_tests {
 
+    use std::net::SocketAddr;
+
+    use serde::{Deserialize, Serialize};
+
     use super::*;
     use crate::PredictRepeatLast;
-    use serde::{Deserialize, Serialize};
-    use std::net::SocketAddr;
 
     #[repr(C)]
     #[derive(Copy, Clone, PartialEq, Default, Serialize, Deserialize)]

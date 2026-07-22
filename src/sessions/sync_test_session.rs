@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use crate::error::GgrsError;
-use crate::frame_info::PlayerInput;
-use crate::network::messages::ConnectionStatus;
-use crate::sync_layer::SyncLayer;
-use crate::{Config, Frame, GgrsRequest, PlayerHandle};
+use crate::{
+    Config, Frame, GgrsRequest, PlayerHandle, error::GgrsError, frame_info::PlayerInput,
+    network::messages::ConnectionStatus, sync_layer::SyncLayer,
+};
 
 /// During a [`SyncTestSession`], GGRS will simulate a rollback every frame and resimulate the last n states, where n is the given check distance.
 /// The resimulated checksums will be compared with the original checksums and report if there was a mismatch.
@@ -95,10 +94,7 @@ impl<T: Config> SyncTestSession<T> {
                 .collect();
 
             if !mismatched_frames.is_empty() {
-                return Err(GgrsError::MismatchedChecksum {
-                    current_frame,
-                    mismatched_frames,
-                });
+                return Err(GgrsError::MismatchedChecksum { current_frame, mismatched_frames });
             }
 
             // simulate rollbacks according to the check_distance
@@ -127,9 +123,7 @@ impl<T: Config> SyncTestSession<T> {
         }
 
         // get the correct inputs for all players from the sync layer
-        let inputs = self
-            .sync_layer
-            .synchronized_inputs(&self.dummy_connect_status);
+        let inputs = self.sync_layer.synchronized_inputs(&self.dummy_connect_status);
 
         // advance the frame
         requests.push(GgrsRequest::AdvanceFrame { inputs });
@@ -173,15 +167,13 @@ impl<T: Config> SyncTestSession<T> {
     fn checksums_consistent(&mut self, frame_to_check: Frame) -> bool {
         // remove entries older than the `check_distance`
         let oldest_allowed_frame = self.sync_layer.current_frame() - self.check_distance as i32;
-        self.checksum_history
-            .retain(|&k, _| k >= oldest_allowed_frame);
+        self.checksum_history.retain(|&k, _| k >= oldest_allowed_frame);
 
         match self.sync_layer.saved_state_by_frame(frame_to_check) {
             Some(latest_cell) => match self.checksum_history.get(&latest_cell.frame()) {
                 Some(&cs) => cs == latest_cell.checksum(),
                 None => {
-                    self.checksum_history
-                        .insert(latest_cell.frame(), latest_cell.checksum());
+                    self.checksum_history.insert(latest_cell.frame(), latest_cell.checksum());
                     true
                 }
             },
@@ -200,9 +192,7 @@ impl<T: Config> SyncTestSession<T> {
 
         // step forward to the previous current state
         for i in 0..count {
-            let inputs = self
-                .sync_layer
-                .synchronized_inputs(&self.dummy_connect_status);
+            let inputs = self.sync_layer.synchronized_inputs(&self.dummy_connect_status);
 
             // first save (except in the first step, because we just loaded that state)
             if i > 0 {

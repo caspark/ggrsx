@@ -24,9 +24,7 @@ pub(crate) fn encode<'a>(reference: &[u8], pending_input: Vec<&[u8]>) -> Vec<u8>
 }
 
 fn delta_encode<'a>(ref_bytes: &[u8], pending_input: Vec<&[u8]>) -> EncodedInputSequence {
-    let input_sizes = if pending_input
-        .iter()
-        .all(|input| input.len() == ref_bytes.len())
+    let input_sizes = if pending_input.iter().all(|input| input.len() == ref_bytes.len())
         && ref_bytes.len() > 0
     {
         // In the common case where all inputs are the same size as a non-zero-sized reference
@@ -74,10 +72,7 @@ fn delta_encode<'a>(ref_bytes: &[u8], pending_input: Vec<&[u8]>) -> EncodedInput
         encoded_bytes
     };
 
-    EncodedInputSequence {
-        input_sizes,
-        encoded_bytes,
-    }
+    EncodedInputSequence { input_sizes, encoded_bytes }
 }
 
 pub(crate) fn decode(
@@ -130,8 +125,7 @@ fn delta_decode(
         if ref_bytes.len() == 0 {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Reference bytes must be > 0 bytes to decode \
-                a sequence of inputs of unknown size",
+                "Reference bytes must be > 0 bytes to decode a sequence of inputs of unknown size",
             )));
         }
         let input_count = encoded.encoded_bytes.len() / ref_bytes.len();
@@ -144,8 +138,8 @@ fn delta_decode(
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "Received input bytes length ({}) that did not \
-                match expected input sizes ({:?}, sum={})",
+                "Received input bytes length ({}) that did not match expected input sizes ({:?}, \
+                 sum={})",
                 encoded.encoded_bytes.len(),
                 input_sizes,
                 total_bytes_expected
@@ -163,9 +157,8 @@ fn delta_decode(
         let mut buffer = input_bytes.to_vec();
 
         // decode those bytes that overlap with our reference
-        for (buffer_byte, (input_byte, base_byte)) in buffer
-            .iter_mut()
-            .zip(input_bytes.iter().zip(base_input_bytes))
+        for (buffer_byte, (input_byte, base_byte)) in
+            buffer.iter_mut().zip(input_bytes.iter().zip(base_input_bytes))
         {
             *buffer_byte = *input_byte ^ *base_byte;
         }
@@ -187,8 +180,9 @@ fn delta_decode(
 
 #[cfg(test)]
 mod compression_tests {
-    use super::*;
     use proptest::prelude::*;
+
+    use super::*;
 
     proptest! {
         #[test]

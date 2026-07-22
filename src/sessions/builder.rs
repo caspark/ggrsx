@@ -2,13 +2,12 @@ use std::collections::HashMap;
 
 use instant::Duration;
 
-use crate::{
-    network::protocol::UdpProtocol, sessions::p2p_session::PlayerRegistry, Config, DesyncDetection,
-    GgrsError, NonBlockingSocket, P2PSession, PlayerHandle, PlayerType, SpectatorSession,
-    SyncTestSession,
-};
-
 use super::p2p_spectator_session::SPECTATOR_BUFFER_SIZE;
+use crate::{
+    Config, DesyncDetection, GgrsError, NonBlockingSocket, P2PSession, PlayerHandle, PlayerType,
+    SpectatorSession, SyncTestSession, network::protocol::UdpProtocol,
+    sessions::p2p_session::PlayerRegistry,
+};
 
 const DEFAULT_PLAYERS: usize = 2;
 const DEFAULT_SAVE_MODE: bool = false;
@@ -104,21 +103,27 @@ impl<T: Config> SessionBuilder<T> {
                 self.local_players += 1;
                 if player_handle >= self.num_players {
                     return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a local player, the handle should be between 0 and num_players".to_owned(),
+                        info: "The player handle you provided is invalid. For a local player, the \
+                               handle should be between 0 and num_players"
+                            .to_owned(),
                     });
                 }
             }
             PlayerType::Remote(_) => {
                 if player_handle >= self.num_players {
                     return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a remote player, the handle should be between 0 and num_players".to_owned(),
+                        info: "The player handle you provided is invalid. For a remote player, \
+                               the handle should be between 0 and num_players"
+                            .to_owned(),
                     });
                 }
             }
             PlayerType::Spectator(_) => {
                 if player_handle < self.num_players {
                     return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a spectator, the handle should be num_players or higher".to_owned(),
+                        info: "The player handle you provided is invalid. For a spectator, the \
+                               handle should be num_players or higher"
+                            .to_owned(),
                     });
                 }
             }
@@ -210,7 +215,6 @@ impl<T: Config> SessionBuilder<T> {
 
     /// Sets the maximum frames behind. If the spectator is more than this amount of frames behind the received inputs,
     /// it will catch up with `catchup_speed` amount of frames per step.
-    ///
     pub fn with_max_frames_behind(mut self, max_frames_behind: usize) -> Result<Self, GgrsError> {
         if max_frames_behind < 1 {
             return Err(GgrsError::InvalidRequest {
@@ -220,7 +224,8 @@ impl<T: Config> SessionBuilder<T> {
 
         if max_frames_behind >= SPECTATOR_BUFFER_SIZE {
             return Err(GgrsError::InvalidRequest {
-                info: "Max frames behind cannot be larger or equal than the Spectator buffer size (60)"
+                info: "Max frames behind cannot be larger or equal than the Spectator buffer size \
+                       (60)"
                     .to_owned(),
             });
         }
@@ -239,7 +244,8 @@ impl<T: Config> SessionBuilder<T> {
 
         if catchup_speed >= self.max_frames_behind {
             return Err(GgrsError::InvalidRequest {
-                info: "Catchup speed cannot be larger or equal than the allowed maximum frames behind host"
+                info: "Catchup speed cannot be larger or equal than the allowed maximum frames \
+                       behind host"
                     .to_owned(),
             });
         }
@@ -259,8 +265,10 @@ impl<T: Config> SessionBuilder<T> {
         // check if all players are added
         for player_handle in 0..self.num_players {
             if !self.player_reg.handles.contains_key(&player_handle) {
-                return Err(GgrsError::InvalidRequest{
-                    info: "Not enough players have been added. Keep registering players up to the defined player number.".to_owned(),
+                return Err(GgrsError::InvalidRequest {
+                    info: "Not enough players have been added. Keep registering players up to the \
+                           defined player number."
+                        .to_owned(),
                 });
             }
         }
@@ -269,10 +277,9 @@ impl<T: Config> SessionBuilder<T> {
         let mut addr_count = HashMap::<PlayerType<T::Address>, Vec<PlayerHandle>>::new();
         for (handle, player_type) in self.player_reg.handles.iter() {
             match player_type {
-                PlayerType::Remote(_) | PlayerType::Spectator(_) => addr_count
-                    .entry(player_type.clone())
-                    .or_insert_with(Vec::new)
-                    .push(*handle),
+                PlayerType::Remote(_) | PlayerType::Spectator(_) => {
+                    addr_count.entry(player_type.clone()).or_insert_with(Vec::new).push(*handle)
+                }
                 PlayerType::Local => (),
             }
         }
@@ -345,9 +352,7 @@ impl<T: Config> SessionBuilder<T> {
     /// After creating the session, add a local player, set input delay for them and then start the session.
     pub fn start_synctest_session(self) -> Result<SyncTestSession<T>, GgrsError> {
         if self.check_dist >= self.max_prediction {
-            return Err(GgrsError::InvalidRequest {
-                info: "Check distance too big.".to_owned(),
-            });
+            return Err(GgrsError::InvalidRequest { info: "Check distance too big.".to_owned() });
         }
         Ok(SyncTestSession::new(
             self.num_players,

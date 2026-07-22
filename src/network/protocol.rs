@@ -1,21 +1,26 @@
-use crate::error::NetworkStatsError;
-use crate::frame_info::PlayerInput;
-use crate::network::compression::{decode, encode};
-use crate::network::messages::{
-    ChecksumReport, ConnectionStatus, Input, InputAck, Message, MessageBody, MessageHeader,
-    QualityReply, QualityReport,
+use std::{
+    collections::{HashMap, VecDeque, vec_deque::Drain},
+    convert::TryFrom,
+    ops::Add,
 };
-use crate::time_sync::TimeSync;
-use crate::{Config, DesyncDetection, Frame, NonBlockingSocket, PlayerHandle, NULL_FRAME};
-use tracing::trace;
 
 use instant::{Duration, Instant};
-use std::collections::vec_deque::Drain;
-use std::collections::{HashMap, VecDeque};
-use std::convert::TryFrom;
-use std::ops::Add;
+use tracing::trace;
 
 use super::network_stats::NetworkStats;
+use crate::{
+    Config, DesyncDetection, Frame, NULL_FRAME, NonBlockingSocket, PlayerHandle,
+    error::NetworkStatsError,
+    frame_info::PlayerInput,
+    network::{
+        compression::{decode, encode},
+        messages::{
+            ChecksumReport, ConnectionStatus, Input, InputAck, Message, MessageBody, MessageHeader,
+            QualityReply, QualityReport,
+        },
+    },
+    time_sync::TimeSync,
+};
 
 const UDP_HEADER_SIZE: usize = 28; // Size of IP + UDP headers
 const UDP_SHUTDOWN_TIMER: u64 = 5000;
@@ -52,10 +57,7 @@ struct InputBytes {
 impl InputBytes {
     fn zeroed<T: Config>(num_players: usize) -> Self {
         let size = core::mem::size_of::<T::Input>() * num_players;
-        Self {
-            frame: NULL_FRAME,
-            bytes: vec![0; size],
-        }
+        Self { frame: NULL_FRAME, bytes: vec![0; size] }
     }
 
     fn from_inputs<T: Config>(
@@ -101,10 +103,7 @@ where
     T: Config,
 {
     /// The session has received an input from the remote client. This event will not be forwarded to the user.
-    Input {
-        input: PlayerInput<T::Input>,
-        player: PlayerHandle,
-    },
+    Input { input: PlayerInput<T::Input>, player: PlayerHandle },
     /// The remote client has disconnected.
     Disconnected,
     /// The session has not received packets from the remote client since `disconnect_timeout` ms.
@@ -326,7 +325,7 @@ impl<T: Config> UdpProtocol<T> {
         self.peer_addr.clone()
     }
 
-    pub(crate) fn poll(&mut self, connect_status: &[ConnectionStatus]) -> Drain<Event<T>> {
+    pub(crate) fn poll(&mut self, connect_status: &[ConnectionStatus]) -> Drain<'_, Event<T>> {
         let now = Instant::now();
         match self.state {
             ProtocolState::Running => {
@@ -379,10 +378,8 @@ impl<T: Config> UdpProtocol<T> {
         while !self.pending_output.is_empty() {
             if let Some(input) = self.pending_output.front() {
                 if input.frame <= ack_frame {
-                    self.last_acked_input = self
-                        .pending_output
-                        .pop_front()
-                        .expect("Expected input to exist");
+                    self.last_acked_input =
+                        self.pending_output.pop_front().expect("Expected input to exist");
                 } else {
                     break;
                 }
@@ -399,10 +396,7 @@ impl<T: Config> UdpProtocol<T> {
         socket: &mut Box<dyn NonBlockingSocket<T::Address>>,
     ) {
         if self.state == ProtocolState::Shutdown {
-            trace!(
-                "Protocol is shutting down; dropping {} messages",
-                self.send_queue.len()
-            );
+            trace!("Protocol is shutting down; dropping {} messages", self.send_queue.len());
             self.send_queue.drain(..);
             return;
         }
@@ -460,10 +454,7 @@ impl<T: Config> UdpProtocol<T> {
             // encode all pending inputs to a byte buffer
             body.bytes = encode(
                 &self.last_acked_input.bytes,
-                self.pending_output
-                    .iter()
-                    .map(|gi| gi.bytes.as_slice())
-                    .collect(),
+                self.pending_output.iter().map(|gi| gi.bytes.as_slice()).collect(),
             );
             trace!(
                 "Encoded {} bytes from {} pending output(s) into {} bytes",
@@ -487,9 +478,7 @@ impl<T: Config> UdpProtocol<T> {
     }
 
     fn send_input_ack(&mut self) {
-        let body = InputAck {
-            ack_frame: self.last_recv_frame(),
-        };
+        let body = InputAck { ack_frame: self.last_recv_frame() };
 
         self.queue_message(MessageBody::InputAck(body));
     }
@@ -502,8 +491,7 @@ impl<T: Config> UdpProtocol<T> {
         self.running_last_quality_report = Instant::now();
         let body = QualityReport {
             frame_advantage: i16::try_from(
-                self.local_frame_advantage
-                    .clamp(i16::MIN as i32, i16::MAX as i32),
+                self.local_frame_advantage.clamp(i16::MIN as i32, i16::MAX as i32),
             )
             .expect("local_frame_advantage should have been clamped into the range of an i16"),
             ping: millis_since_epoch(),
@@ -591,11 +579,8 @@ impl<T: Config> UdpProtocol<T> {
 
         // if we did not receive any input yet, we decode with the blank input,
         // otherwise we use the input previous to the start of the encoded inputs
-        let decode_frame = if self.last_recv_frame() == NULL_FRAME {
-            NULL_FRAME
-        } else {
-            body.start_frame - 1
-        };
+        let decode_frame =
+            if self.last_recv_frame() == NULL_FRAME { NULL_FRAME } else { body.start_frame - 1 };
 
         // if we have the necessary input saved, we decode
         if let Some(recv_inputs) = self
@@ -614,19 +599,14 @@ impl<T: Config> UdpProtocol<T> {
                     continue;
                 }
 
-                let input_data = InputBytes {
-                    frame: inp_frame,
-                    bytes: inp,
-                };
+                let input_data = InputBytes { frame: inp_frame, bytes: inp };
                 // send the input to the session
                 let player_inputs = input_data.to_player_inputs::<T>(self.handles.len());
                 self.recv_inputs.insert(input_data.frame, input_data);
 
                 for (i, player_input) in player_inputs.into_iter().enumerate() {
-                    self.event_queue.push_back(Event::Input {
-                        input: player_input,
-                        player: self.handles[i],
-                    });
+                    self.event_queue
+                        .push_back(Event::Input { input: player_input, player: self.handles[i] });
                 }
             }
 
@@ -635,8 +615,7 @@ impl<T: Config> UdpProtocol<T> {
 
             // delete received inputs that are too old
             let last_recv_frame = self.last_recv_frame();
-            self.recv_inputs
-                .retain(|&k, _| k >= last_recv_frame - 2 * self.max_prediction as i32);
+            self.recv_inputs.retain(|&k, _| k >= last_recv_frame - 2 * self.max_prediction as i32);
         }
     }
 
@@ -675,8 +654,7 @@ impl<T: Config> UdpProtocol<T> {
         if self.pending_checksums.len() >= MAX_CHECKSUM_HISTORY_SIZE {
             let oldest_frame_to_keep =
                 body.frame - (MAX_CHECKSUM_HISTORY_SIZE as i32 - 1) * interval as i32;
-            self.pending_checksums
-                .retain(|&frame, _| frame >= oldest_frame_to_keep);
+            self.pending_checksums.retain(|&frame, _| frame >= oldest_frame_to_keep);
         }
         self.pending_checksums.insert(body.frame, body.checksum);
     }
@@ -690,10 +668,7 @@ impl<T: Config> UdpProtocol<T> {
     }
 
     pub(crate) fn send_checksum_report(&mut self, frame_to_send: Frame, checksum: u128) {
-        let body = ChecksumReport {
-            frame: frame_to_send,
-            checksum,
-        };
+        let body = ChecksumReport { frame: frame_to_send, checksum };
         self.queue_message(MessageBody::ChecksumReport(body));
     }
 }

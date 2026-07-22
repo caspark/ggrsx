@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
 use ggrs::{
-    Config, Frame, GameStateCell, GgrsRequest, InputStatus, PlayerHandle, PredictRepeatLast,
-    NULL_FRAME,
+    Config, Frame, GameStateCell, GgrsRequest, InputStatus, NULL_FRAME, PlayerHandle,
+    PredictRepeatLast,
 };
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -157,24 +157,14 @@ impl Game {
         }
 
         // render checksums
-        let last_checksum_str = format!(
-            "Frame {}: Checksum {}",
-            self.last_checksum.0, self.last_checksum.1
-        );
-        let periodic_checksum_str = format!(
-            "Frame {}: Checksum {}",
-            self.periodic_checksum.0, self.periodic_checksum.1
-        );
+        let last_checksum_str =
+            format!("Frame {}: Checksum {}", self.last_checksum.0, self.last_checksum.1);
+        let periodic_checksum_str =
+            format!("Frame {}: Checksum {}", self.periodic_checksum.0, self.periodic_checksum.1);
         let force_desync_info_str = format!("Press SPACE to trigger a desync");
         draw_text(&last_checksum_str, 20.0, 20.0, 30.0, WHITE);
         draw_text(&periodic_checksum_str, 20.0, 40.0, 30.0, WHITE);
-        draw_text(
-            &force_desync_info_str,
-            90.0,
-            WINDOW_HEIGHT * 9.0 / 10.0,
-            30.0,
-            WHITE,
-        );
+        draw_text(&force_desync_info_str, 90.0, WINDOW_HEIGHT * 9.0 / 10.0, 30.0, WHITE);
     }
 
     #[allow(dead_code)]
@@ -259,13 +249,7 @@ impl State {
             rotations.push((rot + std::f32::consts::PI) % (2.0 * std::f32::consts::PI));
         }
 
-        Self {
-            frame: 0,
-            num_players,
-            positions,
-            velocities,
-            rotations,
-        }
+        Self { frame: 0, num_players, positions, velocities, rotations }
     }
 
     pub fn advance(&mut self, inputs: Vec<(Input, InputStatus)>) {

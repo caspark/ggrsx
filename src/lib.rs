@@ -10,14 +10,14 @@
 use std::{fmt::Debug, hash::Hash};
 
 pub use error::GgrsError;
-pub use network::messages::Message;
-pub use network::network_stats::NetworkStats;
-pub use network::udp_socket::UdpNonBlockingSocket;
-use serde::{de::DeserializeOwned, Serialize};
-pub use sessions::builder::SessionBuilder;
-pub use sessions::p2p_session::P2PSession;
-pub use sessions::p2p_spectator_session::SpectatorSession;
-pub use sessions::sync_test_session::SyncTestSession;
+pub use network::{
+    messages::Message, network_stats::NetworkStats, udp_socket::UdpNonBlockingSocket,
+};
+use serde::{Serialize, de::DeserializeOwned};
+pub use sessions::{
+    builder::SessionBuilder, p2p_session::P2PSession, p2p_spectator_session::SpectatorSession,
+    sync_test_session::SyncTestSession,
+};
 pub use sync_layer::{GameStateAccessor, GameStateCell};
 
 pub(crate) mod error;

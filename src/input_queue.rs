@@ -1,6 +1,6 @@
-use crate::frame_info::PlayerInput;
-use crate::{Config, Frame, InputPredictor, InputStatus, NULL_FRAME};
 use std::cmp;
+
+use crate::{Config, Frame, InputPredictor, InputStatus, NULL_FRAME, frame_info::PlayerInput};
 
 /// The length of the input queue. This describes the number of inputs GGRS can hold at the same time per player.
 const INPUT_QUEUE_LENGTH: usize = 128;
@@ -134,11 +134,7 @@ impl<T: Config> InputQueue<T> {
                         0 => INPUT_QUEUE_LENGTH - 1,
                         _ => self.head - 1,
                     };
-                    Some(
-                        self.inputs
-                            .get(previous_position)
-                            .expect("prediction must be in range"),
-                    )
+                    Some(self.inputs.get(previous_position).expect("prediction must be in range"))
                 };
 
             // Ask the user to predict the input based on the previous input (if any); if we don't
@@ -236,11 +232,8 @@ impl<T: Config> InputQueue<T> {
             _ => self.head - 1,
         };
 
-        let mut expected_frame = if self.first_frame {
-            0
-        } else {
-            self.inputs[previous_position].frame + 1
-        };
+        let mut expected_frame =
+            if self.first_frame { 0 } else { self.inputs[previous_position].frame + 1 };
 
         input_frame += self.frame_delay as i32;
         //  This can occur when the frame delay has dropped since the last time we shoved a frame into the system. In this case, there's no room on the queue. Toss it.
@@ -276,9 +269,8 @@ mod input_queue_tests {
 
     use serde::{Deserialize, Serialize};
 
-    use crate::PredictRepeatLast;
-
     use super::*;
+    use crate::PredictRepeatLast;
 
     #[repr(C)]
     #[derive(Copy, Clone, PartialEq, Default, Serialize, Deserialize)]

@@ -1,10 +1,12 @@
-use rand::{prelude::ThreadRng, thread_rng, Rng};
-use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    net::SocketAddr,
+};
 
 use ggrs::{Config, Frame, GameStateCell, GgrsRequest, InputStatus, PredictRepeatLast};
+use rand::{Rng, prelude::ThreadRng, thread_rng};
+use serde::{Deserialize, Serialize};
 
 fn calculate_hash<T: Hash>(t: &T) -> u64 {
     let mut s = DefaultHasher::new();
@@ -34,9 +36,7 @@ impl Config for StubConfig {
 impl GameStub {
     #[allow(dead_code)]
     pub fn new() -> GameStub {
-        GameStub {
-            gs: StateStub { frame: 0, state: 0 },
-        }
+        GameStub { gs: StateStub { frame: 0, state: 0 } }
     }
 
     #[allow(dead_code)]
@@ -73,10 +73,7 @@ pub struct RandomChecksumGameStub {
 impl RandomChecksumGameStub {
     #[allow(dead_code)]
     pub fn new() -> RandomChecksumGameStub {
-        RandomChecksumGameStub {
-            gs: StateStub { frame: 0, state: 0 },
-            rng: thread_rng(),
-        }
+        RandomChecksumGameStub { gs: StateStub { frame: 0, state: 0 }, rng: thread_rng() }
     }
 
     #[allow(dead_code)]

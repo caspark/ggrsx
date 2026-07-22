@@ -10,10 +10,7 @@ pub(crate) struct ConnectionStatus {
 
 impl Default for ConnectionStatus {
     fn default() -> Self {
-        Self {
-            disconnected: false,
-            last_frame: NULL_FRAME,
-        }
+        Self { disconnected: false, last_frame: NULL_FRAME }
     }
 }
 
@@ -68,9 +65,7 @@ pub(crate) struct InputAck {
 
 impl Default for InputAck {
     fn default() -> Self {
-        Self {
-            ack_frame: NULL_FRAME,
-        }
+        Self { ack_frame: NULL_FRAME }
     }
 }
 

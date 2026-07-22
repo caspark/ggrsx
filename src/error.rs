@@ -1,6 +1,4 @@
-use std::error::Error;
-use std::fmt;
-use std::fmt::Display;
+use std::{error::Error, fmt, fmt::Display};
 
 use crate::Frame;
 
@@ -18,10 +16,7 @@ impl Display for NetworkStatsError {
                 write!(f, "Network statistics are unavailable for this player.")
             }
             NetworkStatsError::BadPlayerHandle => {
-                write!(
-                    f,
-                    "Network statistics were requested for an invalid player handle."
-                )
+                write!(f, "Network statistics were requested for an invalid player handle.")
             }
         }
     }
@@ -58,27 +53,19 @@ impl Display for GgrsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GgrsError::PredictionThreshold => {
-                write!(
-                    f,
-                    "Prediction threshold is reached, cannot proceed without catching up."
-                )
+                write!(f, "Prediction threshold is reached, cannot proceed without catching up.")
             }
             GgrsError::InvalidRequest { info } => {
                 write!(f, "Invalid Request: {}", info)
             }
             GgrsError::NotSynchronized => {
-                write!(
-                    f,
-                    "The session is not yet synchronized with all remote sessions."
-                )
+                write!(f, "The session is not yet synchronized with all remote sessions.")
             }
-            GgrsError::MismatchedChecksum {
-                current_frame,
-                mismatched_frames,
-            } => {
+            GgrsError::MismatchedChecksum { current_frame, mismatched_frames } => {
                 write!(
                     f,
-                    "Detected checksum mismatch during rollback on frame {}, mismatched frames: {:?}",
+                    "Detected checksum mismatch during rollback on frame {}, mismatched frames: \
+                     {:?}",
                     current_frame, mismatched_frames
                 )
             }

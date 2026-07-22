@@ -10,10 +10,7 @@ pub(crate) struct TimeSync {
 
 impl Default for TimeSync {
     fn default() -> Self {
-        Self {
-            local: [0; FRAME_WINDOW_SIZE],
-            remote: [0; FRAME_WINDOW_SIZE],
-        }
+        Self { local: [0; FRAME_WINDOW_SIZE], remote: [0; FRAME_WINDOW_SIZE] }
     }
 }
 

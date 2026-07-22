@@ -1,21 +1,22 @@
-use crate::error::{GgrsError, NetworkStatsError};
-use crate::frame_info::PlayerInput;
-use crate::network::messages::ConnectionStatus;
-use crate::network::network_stats::NetworkStats;
-use crate::network::protocol::{UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE};
-use crate::sync_layer::SyncLayer;
-use crate::DesyncDetection;
-use crate::SessionState;
-use crate::{
-    network::protocol::Event, Config, Frame, GgrsEvent, GgrsRequest, NonBlockingSocket,
-    PlayerHandle, PlayerType, NULL_FRAME,
+use std::{
+    collections::{HashMap, VecDeque, vec_deque::Drain},
+    convert::TryInto,
 };
+
 use tracing::{debug, trace, warn};
 
-use std::collections::vec_deque::Drain;
-use std::collections::HashMap;
-use std::collections::VecDeque;
-use std::convert::TryInto;
+use crate::{
+    Config, DesyncDetection, Frame, GgrsEvent, GgrsRequest, NULL_FRAME, NonBlockingSocket,
+    PlayerHandle, PlayerType, SessionState,
+    error::{GgrsError, NetworkStatsError},
+    frame_info::PlayerInput,
+    network::{
+        messages::ConnectionStatus,
+        network_stats::NetworkStats,
+        protocol::{Event, MAX_CHECKSUM_HISTORY_SIZE, UdpProtocol},
+    },
+    sync_layer::SyncLayer,
+};
 
 const RECOMMENDATION_INTERVAL: Frame = 60;
 const MIN_RECOMMENDATION: u32 = 3;
@@ -45,11 +46,7 @@ where
 
 impl<T: Config> PlayerRegistry<T> {
     pub(crate) fn new() -> Self {
-        Self {
-            handles: HashMap::new(),
-            remotes: HashMap::new(),
-            spectators: HashMap::new(),
-        }
+        Self { handles: HashMap::new(), remotes: HashMap::new(), spectators: HashMap::new() }
     }
 
     pub(crate) fn local_player_handles(&self) -> Vec<PlayerHandle> {
@@ -93,10 +90,7 @@ impl<T: Config> PlayerRegistry<T> {
     }
 
     pub(crate) fn num_spectators(&self) -> usize {
-        self.handles
-            .iter()
-            .filter(|(_, v)| matches!(v, PlayerType::Spectator(_)))
-            .count()
+        self.handles.iter().filter(|(_, v)| matches!(v, PlayerType::Spectator(_))).count()
     }
 
     pub fn handles_by_address(&self, addr: T::Address) -> Vec<PlayerHandle> {
@@ -189,8 +183,8 @@ impl<T: Config> P2PSession<T> {
             // control marking frames confirmed, so we need to turn off sparse saving to ensure that
             // frames are marked as confirmed - otherwise we will never advance the game state.
             warn!(
-                "Sparse saving setting is ignored because lockstep mode is on \
-                (max_prediction set to 0), so no saving will take place"
+                "Sparse saving setting is ignored because lockstep mode is on (max_prediction set \
+                 to 0), so no saving will take place"
             );
             false
         } else {
@@ -231,11 +225,7 @@ impl<T: Config> P2PSession<T> {
         input: T::Input,
     ) -> Result<(), GgrsError> {
         // make sure the input is for a registered local player
-        if !self
-            .player_reg
-            .local_player_handles()
-            .contains(&player_handle)
-        {
+        if !self.player_reg.local_player_handles().contains(&player_handle) {
             return Err(GgrsError::InvalidRequest {
                 info: "The player handle you provided is not referring to a local player."
                     .to_owned(),
@@ -319,9 +309,8 @@ impl<T: Config> P2PSession<T> {
         if !lockstep {
             // the disconnect frame indicates if a rollback is necessary due to a previously
             // disconnected player (whose input would have been incorrectly predicted).
-            let first_incorrect = self
-                .sync_layer
-                .check_simulation_consistency(self.disconnect_frame);
+            let first_incorrect =
+                self.sync_layer.check_simulation_consistency(self.disconnect_frame);
             // if we have an incorrect frame, then we need to rollback
             if first_incorrect != NULL_FRAME {
                 self.adjust_gamestate(first_incorrect, confirmed_frame, &mut requests);
@@ -346,8 +335,7 @@ impl<T: Config> P2PSession<T> {
         self.send_confirmed_inputs_to_spectators(confirmed_frame);
 
         // set the last confirmed frame and discard all saved inputs before that frame
-        self.sync_layer
-            .set_last_confirmed_frame(confirmed_frame, self.sparse_saving);
+        self.sync_layer.set_last_confirmed_frame(confirmed_frame, self.sparse_saving);
 
         /*
          *  WAIT RECOMMENDATION
@@ -368,9 +356,7 @@ impl<T: Config> P2PSession<T> {
                 .get_mut(&handle)
                 .expect("Missing local input while calling advance_frame().");
             // send the input into the sync layer
-            let actual_frame = self
-                .sync_layer
-                .add_local_input(handle, player_input.clone());
+            let actual_frame = self.sync_layer.add_local_input(handle, player_input.clone());
             player_input.frame = actual_frame;
             // if the input has not been dropped
             if actual_frame != NULL_FRAME {
@@ -407,9 +393,7 @@ impl<T: Config> P2PSession<T> {
         };
         if can_advance {
             // get correct inputs for the current frame
-            let inputs = self
-                .sync_layer
-                .synchronized_inputs(&self.local_connect_status);
+            let inputs = self.sync_layer.synchronized_inputs(&self.local_connect_status);
             // advance the frame count
             self.sync_layer.advance_frame();
             // clear the local inputs after advancing the frame to allow new inputs to be ingested
@@ -485,9 +469,7 @@ impl<T: Config> P2PSession<T> {
     pub fn disconnect_player(&mut self, player_handle: PlayerHandle) -> Result<(), GgrsError> {
         match self.player_reg.handles.get(&player_handle) {
             // the local player cannot be disconnected
-            None => Err(GgrsError::InvalidRequest {
-                info: "Invalid Player Handle.".to_owned(),
-            }),
+            None => Err(GgrsError::InvalidRequest { info: "Invalid Player Handle.".to_owned() }),
             Some(PlayerType::Local) => Err(GgrsError::InvalidRequest {
                 info: "Local Player cannot be disconnected.".to_owned(),
             }),
@@ -498,9 +480,7 @@ impl<T: Config> P2PSession<T> {
                     self.disconnect_player_at_frame(player_handle, last_frame);
                     return Ok(());
                 }
-                Err(GgrsError::InvalidRequest {
-                    info: "Player already disconnected.".to_owned(),
-                })
+                Err(GgrsError::InvalidRequest { info: "Player already disconnected.".to_owned() })
             }
             // disconnecting spectators is simpler
             Some(PlayerType::Spectator(_)) => {
@@ -571,7 +551,7 @@ impl<T: Config> P2PSession<T> {
     }
 
     /// Returns all events that happened since last queried for events. If the number of stored events exceeds `MAX_EVENT_QUEUE_SIZE`, the oldest events will be discarded.
-    pub fn events(&mut self) -> Drain<GgrsEvent<T>> {
+    pub fn events(&mut self) -> Drain<'_, GgrsEvent<T>> {
         self.event_queue.drain(..)
     }
 
@@ -617,12 +597,7 @@ impl<T: Config> P2PSession<T> {
 
     fn disconnect_player_at_frame(&mut self, player_handle: PlayerHandle, last_frame: Frame) {
         // disconnect the remote player
-        match self
-            .player_reg
-            .handles
-            .get(&player_handle)
-            .expect("Invalid player handle")
-        {
+        match self.player_reg.handles.get(&player_handle).expect("Invalid player handle") {
             PlayerType::Remote(addr) => {
                 let endpoint = self
                     .player_reg
@@ -676,10 +651,7 @@ impl<T: Config> P2PSession<T> {
         let count = current_frame - frame_to_load;
 
         // request to load that frame
-        debug!(
-            "Pushing request to load frame {} (current frame {})",
-            frame_to_load, current_frame
-        );
+        debug!("Pushing request to load frame {} (current frame {})", frame_to_load, current_frame);
         requests.push(self.sync_layer.load_frame(frame_to_load));
 
         // we are now at the desired frame
@@ -688,9 +660,7 @@ impl<T: Config> P2PSession<T> {
 
         // step forward to the previous current state, but with updated inputs
         for i in 0..count {
-            let inputs = self
-                .sync_layer
-                .synchronized_inputs(&self.local_connect_status);
+            let inputs = self.sync_layer.synchronized_inputs(&self.local_connect_status);
 
             // decide whether to request a state save
             if self.sparse_saving {
@@ -852,15 +822,12 @@ impl<T: Config> P2PSession<T> {
         match event {
             // forward to user
             Event::NetworkInterrupted { disconnect_timeout } => {
-                self.event_queue.push_back(GgrsEvent::NetworkInterrupted {
-                    addr,
-                    disconnect_timeout,
-                });
+                self.event_queue
+                    .push_back(GgrsEvent::NetworkInterrupted { addr, disconnect_timeout });
             }
             // forward to user
             Event::NetworkResumed => {
-                self.event_queue
-                    .push_back(GgrsEvent::NetworkResumed { addr });
+                self.event_queue.push_back(GgrsEvent::NetworkResumed { addr });
             }
             // disconnect the player, then forward to user
             Event::Disconnected => {

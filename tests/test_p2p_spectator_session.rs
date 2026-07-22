@@ -1,8 +1,9 @@
 mod stubs;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use ggrs::{GgrsError, PlayerType, SessionBuilder, UdpNonBlockingSocket};
 use serial_test::serial;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use stubs::{StubConfig, StubInput};
 
 #[test]
@@ -20,7 +21,7 @@ fn test_can_follow_host() -> Result<(), GgrsError> {
 
     let socket2 = UdpNonBlockingSocket::bind_to_port(8888).unwrap();
     let mut spec_sess =
-        SessionBuilder::<StubConfig>::new().start_spectator_session(host_addr, socket2);
+        SessionBuilder::<StubConfig>::new().with_num_players(1).start_spectator_session(host_addr, socket2);
 
     //FIXME figure out why this test is panicking
     let mut host_game = stubs::GameStub::new();

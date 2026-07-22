@@ -1,6 +1,8 @@
-use std::collections::{vec_deque::Drain, VecDeque};
+use std::collections::{VecDeque, vec_deque::Drain};
 
 use crate::{
+    Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputStatus, NULL_FRAME, NetworkStats,
+    NonBlockingSocket,
     error::NetworkStatsError,
     frame_info::PlayerInput,
     network::{
@@ -8,8 +10,6 @@ use crate::{
         protocol::{Event, UdpProtocol},
     },
     sessions::builder::MAX_EVENT_QUEUE_SIZE,
-    Config, Frame, GgrsError, GgrsEvent, GgrsRequest, InputStatus, NetworkStats, NonBlockingSocket,
-    NULL_FRAME,
 };
 
 // The amount of frames the spectator advances in a single step if not too far behind
@@ -87,7 +87,7 @@ impl<T: Config> SpectatorSession<T> {
     }
 
     /// Returns all events that happened since last queried for events. If the number of stored events exceeds `MAX_EVENT_QUEUE_SIZE`, the oldest events will be discarded.
-    pub fn events(&mut self) -> Drain<GgrsEvent<T>> {
+    pub fn events(&mut self) -> Drain<'_, GgrsEvent<T>> {
         self.event_queue.drain(..)
     }
 
@@ -117,9 +117,7 @@ impl<T: Config> SpectatorSession<T> {
             let frame_to_grab = self.current_frame + 1;
             let synced_inputs = self.inputs_at_frame(frame_to_grab)?;
 
-            requests.push(GgrsRequest::AdvanceFrame {
-                inputs: synced_inputs,
-            });
+            requests.push(GgrsRequest::AdvanceFrame { inputs: synced_inputs });
 
             // advance the frame, but only if grabbing the inputs succeeded
             self.current_frame += 1;
@@ -200,15 +198,12 @@ impl<T: Config> SpectatorSession<T> {
         match event {
             // forward to user
             Event::NetworkInterrupted { disconnect_timeout } => {
-                self.event_queue.push_back(GgrsEvent::NetworkInterrupted {
-                    addr,
-                    disconnect_timeout,
-                });
+                self.event_queue
+                    .push_back(GgrsEvent::NetworkInterrupted { addr, disconnect_timeout });
             }
             // forward to user
             Event::NetworkResumed => {
-                self.event_queue
-                    .push_back(GgrsEvent::NetworkResumed { addr });
+                self.event_queue.push_back(GgrsEvent::NetworkResumed { addr });
             }
             // disconnect the player, then forward to user
             Event::Disconnected => {
