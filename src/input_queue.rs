@@ -60,6 +60,24 @@ impl<T: Config> InputQueue<T> {
         self.frame_delay = delay;
     }
 
+    pub(crate) fn frame_delay(&self) -> usize {
+        self.frame_delay
+    }
+
+    pub(crate) fn input_for_frame(&self, frame: Frame) -> Option<&T::Input> {
+        if self.length == 0 || frame < self.inputs[self.tail].frame {
+            return None;
+        }
+
+        let offset = (frame - self.inputs[self.tail].frame) as usize;
+        if offset >= self.length {
+            return None;
+        }
+
+        let input = &self.inputs[(self.tail + offset) % INPUT_QUEUE_LENGTH];
+        (input.frame == frame).then_some(&input.input)
+    }
+
     pub(crate) fn reset_prediction(&mut self) {
         self.prediction.frame = NULL_FRAME;
         self.first_incorrect_frame = NULL_FRAME;

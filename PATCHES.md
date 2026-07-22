@@ -16,5 +16,7 @@
 - `7802ee0b22b60d62a500bbf139806d7a156d7c36` - Make network input compression support inputs whose serialized sizes vary between frames, reject malformed size data without panicking, and add property tests for round trips and arbitrary input.
 - Make returned `Drain` lifetimes explicit to satisfy current Rust's `mismatched_lifetime_syntaxes` lint without suppressing warnings, and remove upstream trailing whitespace required by repository checks.
 - Omit upstream CI/community files, artwork, and stored proptest regression seeds from the vendored package payload.
+- Isolate the vendored crate as its own workspace so its upstream tests can run from this repository without joining workspace-wide checks.
+- Expose each local player's configured input delay and immutable frame-addressed buffered inputs. Presentation prediction uses these getters without mutating GGRS prediction state.
 
 These changes provide the input prediction hooks and transport behavior required by the game while retaining the exact dependency revision previously selected from the patched Git fork.

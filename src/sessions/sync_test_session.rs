@@ -153,6 +153,20 @@ impl<T: Config> SyncTestSession<T> {
         self.num_players
     }
 
+    /// Returns the configured input delay for a local player handle.
+    pub fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        self.sync_layer.input_delay(player_handle)
+    }
+
+    /// Returns the accepted local input assigned to `frame`, if it is still buffered.
+    pub fn local_input_for_frame(
+        &self,
+        player_handle: PlayerHandle,
+        frame: Frame,
+    ) -> Option<&T::Input> {
+        self.sync_layer.input_for_frame(player_handle, frame)
+    }
+
     /// Returns the maximum prediction window of a session.
     pub fn max_prediction(&self) -> usize {
         self.max_prediction

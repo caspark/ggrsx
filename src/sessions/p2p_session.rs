@@ -542,6 +542,26 @@ impl<T: Config> P2PSession<T> {
         self.max_prediction
     }
 
+    /// Returns the configured input delay for a local player handle.
+    pub fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        if !matches!(self.player_reg.handles.get(&player_handle), Some(PlayerType::Local)) {
+            return None;
+        }
+        self.sync_layer.input_delay(player_handle)
+    }
+
+    /// Returns the accepted local input assigned to `frame`, if it is still buffered.
+    pub fn local_input_for_frame(
+        &self,
+        player_handle: PlayerHandle,
+        frame: Frame,
+    ) -> Option<&T::Input> {
+        if !matches!(self.player_reg.handles.get(&player_handle), Some(PlayerType::Local)) {
+            return None;
+        }
+        self.sync_layer.input_for_frame(player_handle, frame)
+    }
+
     /// Returns true if the session is running in lockstep mode.
     ///
     /// In lockstep mode, a session will only advance if the current frame has inputs confirmed from

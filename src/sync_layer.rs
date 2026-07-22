@@ -220,6 +220,18 @@ impl<T: Config> SyncLayer<T> {
         self.input_queues[player_handle].set_frame_delay(delay);
     }
 
+    pub(crate) fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        self.input_queues.get(player_handle).map(InputQueue::frame_delay)
+    }
+
+    pub(crate) fn input_for_frame(
+        &self,
+        player_handle: PlayerHandle,
+        frame: Frame,
+    ) -> Option<&T::Input> {
+        self.input_queues.get(player_handle)?.input_for_frame(frame)
+    }
+
     pub(crate) fn reset_prediction(&mut self) {
         for i in 0..self.num_players {
             self.input_queues[i].reset_prediction();

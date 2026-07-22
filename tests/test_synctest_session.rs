@@ -61,6 +61,47 @@ fn test_advance_frame_with_rollbacks() -> Result<(), GgrsError> {
 }
 
 #[test]
+fn delayed_local_input_can_be_inspected_at_its_assigned_frame() -> Result<(), GgrsError> {
+    let mut sess =
+        SessionBuilder::<StubConfig>::new().with_input_delay(2).start_synctest_session()?;
+
+    sess.add_local_input(0, StubInput { inp: 42 })?;
+    sess.add_local_input(1, StubInput { inp: 84 })?;
+    sess.advance_frame()?;
+
+    assert_eq!(sess.input_delay(0), Some(2));
+    assert_eq!(sess.local_input_for_frame(0, 0).map(|input| input.inp), Some(0));
+    assert_eq!(sess.local_input_for_frame(0, 1).map(|input| input.inp), Some(0));
+    assert_eq!(sess.local_input_for_frame(0, 2).map(|input| input.inp), Some(42));
+    assert_eq!(sess.local_input_for_frame(0, 3).map(|input| input.inp), None);
+
+    Ok(())
+}
+
+#[test]
+fn delayed_local_input_remains_inspectable_after_queue_wraparound() -> Result<(), GgrsError> {
+    let mut sess = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(3)
+        .with_check_distance(0)
+        .start_synctest_session()?;
+
+    for frame in 0..180 {
+        sess.add_local_input(0, StubInput { inp: frame })?;
+        sess.add_local_input(1, StubInput { inp: frame })?;
+        sess.advance_frame()?;
+    }
+
+    for frame in 179..=182 {
+        assert_eq!(
+            sess.local_input_for_frame(0, frame).map(|input| input.inp),
+            Some((frame - 3) as u32),
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn test_advance_frames_with_delayed_input() -> Result<(), GgrsError> {
     let check_distance = 7;
     let mut stub = stubs::GameStub::new();

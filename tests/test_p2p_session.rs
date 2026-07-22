@@ -30,6 +30,30 @@ fn test_add_more_players() -> Result<(), GgrsError> {
 
 #[test]
 #[serial]
+fn delayed_local_input_can_be_inspected_at_its_assigned_frame() -> Result<(), GgrsError> {
+    let socket = UdpNonBlockingSocket::bind_to_port(0).unwrap();
+    let mut sess = SessionBuilder::<StubConfig>::new()
+        .with_num_players(1)
+        .with_input_delay(2)
+        .add_player(PlayerType::Local, 0)?
+        .start_p2p_session(socket)?;
+
+    sess.add_local_input(0, StubInput { inp: 42 })?;
+    sess.advance_frame()?;
+
+    assert_eq!(sess.input_delay(0), Some(2));
+    assert_eq!(sess.local_input_for_frame(0, 0).map(|input| input.inp), Some(0));
+    assert_eq!(sess.local_input_for_frame(0, 1).map(|input| input.inp), Some(0));
+    assert_eq!(sess.local_input_for_frame(0, 2).map(|input| input.inp), Some(42));
+    assert_eq!(sess.local_input_for_frame(0, 3).map(|input| input.inp), None);
+    assert_eq!(sess.input_delay(1), None);
+    assert_eq!(sess.local_input_for_frame(1, 2).map(|input| input.inp), None);
+
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn test_start_session() -> Result<(), GgrsError> {
     let socket = UdpNonBlockingSocket::bind_to_port(7777).unwrap();
     let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
