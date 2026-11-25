@@ -19,4 +19,6 @@
 - Isolate the vendored crate as its own workspace so its upstream tests can run from this repository without joining workspace-wide checks.
 - Expose each local player's configured input delay and immutable frame-addressed buffered inputs. Presentation prediction uses these getters without mutating GGRS prediction state.
 
+- Validate compressed input runs, frame ranges, status count and nested player inputs before changing the receive baseline, delivering input events or acknowledging the batch. Bound decompressed input to 8 MiB per packet. Wire encoding is unchanged.
+
 These changes provide the input prediction hooks and transport behavior required by the game while retaining the exact dependency revision previously selected from the patched Git fork.

@@ -1,3 +1,4 @@
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,10 +81,44 @@ pub(crate) fn decode(
     data: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
     // deserialize the encoded input sequence
-    let mut encoded: EncodedInputSequence = bincode::deserialize(data)?;
+    let mut encoded: EncodedInputSequence = bincode::options()
+        .with_fixint_encoding()
+        .with_limit(data.len() as u64)
+        .deserialize(data)?;
 
-    // decode the RLE encoding first
-    encoded.encoded_bytes = bitfield_rle::decode(encoded.encoded_bytes)?;
+    // The upstream RLE decoder trusts varint lengths when indexing and allocating. Decode
+    // the same runs from checked slices instead. Limit expanded data, not just wire bytes.
+    let mut runs = encoded.encoded_bytes.as_slice();
+    let mut bytes = Vec::new();
+    while !runs.is_empty() {
+        let mut tag = 0u32;
+        let mut shift = 0;
+        loop {
+            let (&byte, rest) = runs.split_first().ok_or("truncated RLE run")?;
+            runs = rest;
+            if shift == 28 && byte > 15 {
+                return Err("oversized RLE run".into());
+            }
+            tag |= u32::from(byte & 127) << shift;
+            if byte < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        let repeated = tag & 1 != 0;
+        let len = (tag >> if repeated { 2 } else { 1 }) as usize;
+        if len > 8 * 1024 * 1024 - bytes.len() {
+            return Err("expanded input too large".into());
+        }
+        if repeated {
+            bytes.resize(bytes.len() + len, if tag & 2 != 0 { 255 } else { 0 });
+        } else {
+            let (literal, rest) = runs.split_at_checked(len).ok_or("truncated literal run")?;
+            bytes.extend_from_slice(literal);
+            runs = rest;
+        }
+    }
+    encoded.encoded_bytes = bytes;
 
     // decode the delta-encoding
     delta_decode(reference, &encoded)
@@ -96,6 +131,9 @@ fn delta_decode(
     // decode expected input sizes, which will tell us how to break up the bytes (and also how many
     // inputs there will be)
     let input_sizes = if let Some(input_sizes_rel) = &encoded.input_sizes {
+        if input_sizes_rel.len() > super::protocol::PENDING_OUTPUT_SIZE + 1 {
+            return Err("too many pending inputs".into());
+        }
         let mut input_sizes = Vec::with_capacity(input_sizes_rel.len());
 
         // probably we'd run out of memory anyway when dealing with a reference input this large,
@@ -110,7 +148,7 @@ fn delta_decode(
         };
 
         for input_size_rel in input_sizes_rel {
-            let input_size = base_size as i32 + input_size_rel;
+            let input_size = base_size.checked_add(*input_size_rel).ok_or("input size overflow")?;
             if input_size < 0 {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -129,11 +167,17 @@ fn delta_decode(
             )));
         }
         let input_count = encoded.encoded_bytes.len() / ref_bytes.len();
+        if input_count > super::protocol::PENDING_OUTPUT_SIZE + 1 {
+            return Err("too many pending inputs".into());
+        }
         vec![ref_bytes.len(); input_count]
     };
 
     // make sure input sizes is consistent with how many bytes we have to decode
-    let total_bytes_expected = input_sizes.iter().sum::<usize>();
+    let total_bytes_expected = input_sizes
+        .iter()
+        .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        .ok_or("input size overflow")?;
     if total_bytes_expected != encoded.encoded_bytes.len() {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

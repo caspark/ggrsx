@@ -4,6 +4,7 @@ use std::{
     ops::Add,
 };
 
+use bincode::Options;
 use instant::{Duration, Instant};
 use tracing::trace;
 
@@ -24,7 +25,7 @@ use crate::{
 
 const UDP_HEADER_SIZE: usize = 28; // Size of IP + UDP headers
 const UDP_SHUTDOWN_TIMER: u64 = 5000;
-const PENDING_OUTPUT_SIZE: usize = 128;
+pub(super) const PENDING_OUTPUT_SIZE: usize = 128;
 const RUNNING_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(200);
 const QUALITY_REPORT_INTERVAL: Duration = Duration::from_millis(200);
@@ -81,19 +82,21 @@ impl InputBytes {
         Self { frame, bytes }
     }
 
-    fn to_player_inputs<T: Config>(&self, num_players: usize) -> Vec<PlayerInput<T::Input>> {
-        let mut player_inputs = Vec::new();
-        assert!(self.bytes.len() % num_players == 0);
-        let size = self.bytes.len() / num_players;
-        for p in 0..num_players {
-            let start = p * size;
-            let end = start + size;
-            let player_byte_slice = &self.bytes[start..end];
-            let input: T::Input =
-                bincode::deserialize(player_byte_slice).expect("input deserialization failed");
-            player_inputs.push(PlayerInput::new(self.frame, input));
+    fn to_player_inputs<T: Config>(&self, count: usize) -> Option<Vec<PlayerInput<T::Input>>> {
+        let size = self.bytes.len().checked_div(count)?;
+        if size.checked_mul(count)? != self.bytes.len() {
+            return None;
         }
-        player_inputs
+        (0..count)
+            .map(|i| {
+                let input = bincode::options()
+                    .with_fixint_encoding()
+                    .with_limit(size as u64)
+                    .deserialize(&self.bytes[i * size..(i + 1) * size])
+                    .ok()?;
+                Some(PlayerInput::new(self.frame, input))
+            })
+            .collect()
     }
 }
 
@@ -550,9 +553,36 @@ impl<T: Config> UdpProtocol<T> {
     }
 
     fn on_input(&mut self, body: &Input) {
-        // drop pending outputs until the ack frame
+        if body.peer_connect_status.len() != self.peer_connect_status.len()
+            || body.start_frame < 0
+            || body
+                .peer_connect_status
+                .iter()
+                .any(|s| s.last_frame < NULL_FRAME || s.last_frame == Frame::MAX)
+        {
+            return;
+        }
+        let last = self.last_recv_frame();
+        if last == NULL_FRAME && body.start_frame > u8::MAX as Frame {
+            return;
+        }
+        let base_frame = if last == NULL_FRAME { NULL_FRAME } else { body.start_frame - 1 };
+        let Some(base) = self.recv_inputs.get(&base_frame) else { return };
+        let Ok(inputs) = decode(&base.bytes, &body.bytes) else { return };
+        if inputs.is_empty() || body.start_frame.checked_add(inputs.len() as i32).is_none() {
+            return;
+        }
+        // Validate the entire batch before advancing any baseline or publishing events.
+        let mut validated = Vec::new();
+        for (i, bytes) in inputs.into_iter().enumerate() {
+            let frame = body.start_frame + i as i32;
+            if frame > last {
+                let input = InputBytes { frame, bytes };
+                let Some(players) = input.to_player_inputs::<T>(self.handles.len()) else { return };
+                validated.push((input, players));
+            }
+        }
         self.pop_pending_output(body.ack_frame);
-
         // update the peer connection status
         if body.disconnect_requested {
             // if a disconnect is requested, disconnect now
@@ -572,51 +602,16 @@ impl<T: Config> UdpProtocol<T> {
             }
         }
 
-        // if the encoded packet is decoded with an input we did not receive yet, we cannot recover
-        assert!(
-            self.last_recv_frame() == NULL_FRAME || self.last_recv_frame() + 1 >= body.start_frame
-        );
-
-        // if we did not receive any input yet, we decode with the blank input,
-        // otherwise we use the input previous to the start of the encoded inputs
-        let decode_frame =
-            if self.last_recv_frame() == NULL_FRAME { NULL_FRAME } else { body.start_frame - 1 };
-
-        // if we have the necessary input saved, we decode
-        if let Some(recv_inputs) = self
-            .recv_inputs
-            .get(&decode_frame)
-            // silently drop invalid inputs (don't assert since we don't want to panic on input
-            // sent by malicious clients)
-            .and_then(|base| decode(&base.bytes, body.bytes.as_slice()).ok())
-        {
-            self.running_last_input_recv = Instant::now();
-
-            for (i, inp) in recv_inputs.into_iter().enumerate() {
-                let inp_frame = body.start_frame + i as i32;
-                // skip inputs that we don't need
-                if inp_frame <= self.last_recv_frame() {
-                    continue;
-                }
-
-                let input_data = InputBytes { frame: inp_frame, bytes: inp };
-                // send the input to the session
-                let player_inputs = input_data.to_player_inputs::<T>(self.handles.len());
-                self.recv_inputs.insert(input_data.frame, input_data);
-
-                for (i, player_input) in player_inputs.into_iter().enumerate() {
-                    self.event_queue
-                        .push_back(Event::Input { input: player_input, player: self.handles[i] });
-                }
+        for (input, players) in validated {
+            self.recv_inputs.insert(input.frame, input);
+            for (&player, input) in self.handles.iter().zip(players) {
+                self.event_queue.push_back(Event::Input { input, player });
             }
-
-            // send an input ack
-            self.send_input_ack();
-
-            // delete received inputs that are too old
-            let last_recv_frame = self.last_recv_frame();
-            self.recv_inputs.retain(|&k, _| k >= last_recv_frame - 2 * self.max_prediction as i32);
         }
+        self.running_last_input_recv = Instant::now();
+        self.send_input_ack();
+        let last = self.last_recv_frame();
+        self.recv_inputs.retain(|&frame, _| frame >= last - 2 * self.max_prediction as i32);
     }
 
     /// Upon receiving a `InputAck`, discard the oldest buffered input including the acked input.
@@ -634,8 +629,11 @@ impl<T: Config> UdpProtocol<T> {
     /// Upon receiving a `QualityReply`, update network stats.
     fn on_quality_reply(&mut self, body: &QualityReply) {
         let millis = millis_since_epoch();
-        assert!(millis >= body.pong);
-        self.round_trip_time = millis - body.pong;
+        if let Some(rtt) = millis.checked_sub(body.pong) {
+            if rtt <= self.disconnect_timeout.as_millis() {
+                self.round_trip_time = rtt;
+            }
+        }
     }
 
     /// Upon receiving a `ChecksumReport`, add it to the checksum history
@@ -643,14 +641,12 @@ impl<T: Config> UdpProtocol<T> {
         let interval = if let DesyncDetection::On { interval } = self.desync_detection {
             interval
         } else {
-            debug_assert!(
-                false,
-                "Received checksum report, but desync detection is off. Check
-                that configuration is consistent between peers."
-            );
-            1
+            return;
         };
 
+        if body.frame < 0 {
+            return;
+        }
         if self.pending_checksums.len() >= MAX_CHECKSUM_HISTORY_SIZE {
             let oldest_frame_to_keep =
                 body.frame - (MAX_CHECKSUM_HISTORY_SIZE as i32 - 1) * interval as i32;
