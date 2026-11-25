@@ -122,7 +122,7 @@ where
     /// With sparse saving, the session will only request to save the minimum confirmed frame.
     sparse_saving: bool,
 
-    /// If we receive a disconnect from another client, we have to rollback from that frame on in order to prevent wrong predictions
+    /// Earliest simulated frame to replay with corrected disconnect flags, or NULL_FRAME.
     disconnect_frame: Frame,
 
     /// The [`P2PSession`] uses this socket to send and receive all messages for remote players.
@@ -631,10 +631,14 @@ impl<T: Config> P2PSession<T> {
                 }
                 endpoint.disconnect();
 
-                if self.sync_layer.current_frame() > last_frame {
-                    // remember to adjust simulation to account for the fact that the player disconnected a few frames ago,
-                    // resimulating with correct disconnect flags (to account for user having some AI kick in).
-                    self.disconnect_frame = last_frame + 1;
+                // last_frame is inclusive; the current frame has not been simulated yet
+                let first_disconnected = last_frame + 1;
+                if first_disconnected < self.sync_layer.current_frame()
+                    && (self.disconnect_frame == NULL_FRAME
+                        || first_disconnected < self.disconnect_frame)
+                {
+                    // A single replay must cover all departures pending this advance
+                    self.disconnect_frame = first_disconnected;
                 }
             }
             PlayerType::Spectator(addr) => {
