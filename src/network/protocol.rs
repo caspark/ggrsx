@@ -611,7 +611,7 @@ impl<T: Config> UdpProtocol<T> {
         self.running_last_input_recv = Instant::now();
         self.send_input_ack();
         let last = self.last_recv_frame();
-        self.recv_inputs.retain(|&frame, _| frame >= last - 2 * self.max_prediction as i32);
+        self.recv_inputs.retain(|&frame, _| frame >= last - (2 * self.max_prediction).max(PENDING_OUTPUT_SIZE) as i32);
     }
 
     /// Upon receiving a `InputAck`, discard the oldest buffered input including the acked input.
