@@ -37,6 +37,8 @@ fn start_peers<const N: usize>(sparse_saving: bool) -> [P2PSession<StubConfig>; 
     std::array::from_fn(|local| {
         let mut builder = SessionBuilder::new()
             .with_num_players(N)
+            .expect("a peer group needs at least one player")
+            .with_preconnected_peers()
             .with_sparse_saving_mode(sparse_saving)
             .with_disconnect_timeout(Duration::from_secs(3600))
             .with_disconnect_notify_delay(Duration::from_secs(3600));

@@ -1,11 +1,10 @@
 mod ex_game;
 
-use std::net::SocketAddr;
-
 use ex_game::{GGRSConfig, Game};
-use ggrs::{GgrsError, GgrsEvent, SessionBuilder, UdpNonBlockingSocket};
+use ggrs::{GgrsError, GgrsEvent, SessionBuilder, SessionState, UdpNonBlockingSocket};
 use instant::{Duration, Instant};
 use macroquad::prelude::*;
+use std::net::SocketAddr;
 use structopt::StructOpt;
 
 const FPS: f64 = 60.0;
@@ -36,7 +35,9 @@ struct Opt {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // configure logging: output ggrs and example game logs to standard out
     tracing::subscriber::set_global_default(
-        tracing_subscriber::FmtSubscriber::builder().with_max_level(tracing::Level::DEBUG).finish(),
+        tracing_subscriber::FmtSubscriber::builder()
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
     )
     .expect("setting up tracing subscriber failed");
     // forward logs from log crate to the tracing subscriber (allows seeing macroquad logs)
@@ -48,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // create a GGRS session for a spectator
     let socket = UdpNonBlockingSocket::bind_to_port(opt.local_port)?;
     let mut sess = SessionBuilder::<GGRSConfig>::new()
-        .with_num_players(opt.num_players)
+        .with_num_players(opt.num_players)?
         .with_max_frames_behind(5)? // (optional) when the spectator is more than this amount of frames behind, it will catch up
         .with_catchup_speed(2)? // (optional) set this to 1 if you don't want any catch-ups
         .start_spectator_session(opt.host, socket);
@@ -85,12 +86,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             accumulator = accumulator.saturating_sub(Duration::from_secs_f64(fps_delta));
 
             // execute a frame
-            match sess.advance_frame() {
-                Ok(requests) => game.handle_requests(requests, false),
-                Err(GgrsError::PredictionThreshold) => {
-                    info!("Frame {} skipped: Waiting for input from host.", game.current_frame());
+            if sess.current_state() == SessionState::Running {
+                match sess.advance_frame() {
+                    Ok(requests) => game.handle_requests(requests),
+                    Err(GgrsError::PredictionThreshold) => {
+                        info!(
+                            "Frame {} skipped: Waiting for input from host.",
+                            game.current_frame()
+                        );
+                    }
+                    Err(e) => return Err(Box::new(e)),
                 }
-                Err(e) => return Err(Box::new(e)),
             }
         }
 

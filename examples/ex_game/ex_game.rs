@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
 use ggrs::{
-    Config, Frame, GameStateCell, GgrsRequest, InputStatus, NULL_FRAME, PlayerHandle,
-    PredictRepeatLast,
+    Config, Frame, GameStateCell, GgrsRequest, InputStatus, PlayerHandle, PredictRepeatLast,
+    NULL_FRAME,
 };
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,8 @@ fn fletcher16(data: &[u8]) -> u16 {
     let mut sum1: u16 = 0;
     let mut sum2: u16 = 0;
 
-    for index in 0..data.len() {
-        sum1 = (sum1 + data[index] as u16) % 255;
+    for &byte in data {
+        sum1 = (sum1 + byte as u16) % 255;
         sum2 = (sum2 + sum1) % 255;
     }
 
@@ -76,23 +76,11 @@ impl Game {
     }
 
     // for each request, call the appropriate function
-    pub fn handle_requests(&mut self, requests: Vec<GgrsRequest<GGRSConfig>>, in_lockstep: bool) {
+    pub fn handle_requests(&mut self, requests: Vec<GgrsRequest<GGRSConfig>>) {
         for request in requests {
             match request {
-                GgrsRequest::LoadGameState { cell, .. } => {
-                    if in_lockstep {
-                        unreachable!("Should never get a load request if running in lockstep")
-                    } else {
-                        self.load_game_state(cell)
-                    }
-                }
-                GgrsRequest::SaveGameState { cell, frame } => {
-                    if in_lockstep {
-                        unreachable!("Should never get a save request if running in lockstep")
-                    } else {
-                        self.save_game_state(cell, frame)
-                    }
-                }
+                GgrsRequest::LoadGameState { cell, .. } => self.load_game_state(cell),
+                GgrsRequest::SaveGameState { cell, frame } => self.save_game_state(cell, frame),
                 GgrsRequest::AdvanceFrame { inputs } => self.advance_frame(inputs),
             }
         }
@@ -157,14 +145,24 @@ impl Game {
         }
 
         // render checksums
-        let last_checksum_str =
-            format!("Frame {}: Checksum {}", self.last_checksum.0, self.last_checksum.1);
-        let periodic_checksum_str =
-            format!("Frame {}: Checksum {}", self.periodic_checksum.0, self.periodic_checksum.1);
-        let force_desync_info_str = format!("Press SPACE to trigger a desync");
+        let last_checksum_str = format!(
+            "Frame {}: Checksum {}",
+            self.last_checksum.0, self.last_checksum.1
+        );
+        let periodic_checksum_str = format!(
+            "Frame {}: Checksum {}",
+            self.periodic_checksum.0, self.periodic_checksum.1
+        );
+        let force_desync_info_str = "Press SPACE to trigger a desync".to_string();
         draw_text(&last_checksum_str, 20.0, 20.0, 30.0, WHITE);
         draw_text(&periodic_checksum_str, 20.0, 40.0, 30.0, WHITE);
-        draw_text(&force_desync_info_str, 90.0, WINDOW_HEIGHT * 9.0 / 10.0, 30.0, WHITE);
+        draw_text(
+            &force_desync_info_str,
+            90.0,
+            WINDOW_HEIGHT * 9.0 / 10.0,
+            30.0,
+            WHITE,
+        );
     }
 
     #[allow(dead_code)]
@@ -249,18 +247,24 @@ impl State {
             rotations.push((rot + std::f32::consts::PI) % (2.0 * std::f32::consts::PI));
         }
 
-        Self { frame: 0, num_players, positions, velocities, rotations }
+        Self {
+            frame: 0,
+            num_players,
+            positions,
+            velocities,
+            rotations,
+        }
     }
 
     pub fn advance(&mut self, inputs: Vec<(Input, InputStatus)>) {
         // increase the frame counter
         self.frame += 1;
 
-        for i in 0..self.num_players {
+        for (i, player_input) in inputs.iter().enumerate().take(self.num_players) {
             // get input of that player
-            let input = match inputs[i].1 {
-                InputStatus::Confirmed => inputs[i].0.inp,
-                InputStatus::Predicted => inputs[i].0.inp,
+            let input = match player_input.1 {
+                InputStatus::Confirmed => player_input.0.inp,
+                InputStatus::Predicted => player_input.0.inp,
                 InputStatus::Disconnected => 4, // disconnected players spin
             };
 

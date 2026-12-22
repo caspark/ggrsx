@@ -1,95 +1,50 @@
-use bincode::Options;
-use serde::{Deserialize, Serialize};
+// special thanks to james7132
 
-#[derive(Debug, Serialize, Deserialize)]
-struct EncodedInputSequence {
-    /// Size of each input in the sequence relative to the reference input for the first input, and
-    /// relative input N-1 for input N for all inputs after the first.
-    ///
-    /// If None, then all inputs are the same size as the reference input (and hence the length of
-    /// [Self::input_bytes] must be a multiple of the length of the reference input).
-    input_sizes: Option<Vec<i32>>,
-    encoded_bytes: Vec<u8>,
-}
+use super::protocol::PENDING_OUTPUT_SIZE;
 
-pub(crate) fn encode<'a>(reference: &[u8], pending_input: Vec<&[u8]>) -> Vec<u8> {
-    // first, do a XOR encoding to the reference input (will probably lead to a lot of same bits in
-    // sequence)
-    let mut encoded = delta_encode(reference, pending_input);
+const MAX_DECODED_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES: usize = MAX_DECODED_INPUT_BYTES + 4 * PENDING_OUTPUT_SIZE;
 
+pub(crate) fn encode<'a>(
+    reference: &'a [u8],
+    pending_input: impl Iterator<Item = &'a Vec<u8>>,
+) -> Vec<u8> {
+    // first, do a XOR encoding to the reference input (will probably lead to a lot of same bits in sequence)
+    let buf = delta_encode(reference, pending_input);
     // then, RLE encode the buffer (making use of the property mentioned above)
-    encoded.encoded_bytes = bitfield_rle::encode(encoded.encoded_bytes);
-
-    // then serialize the encoded input sequence
-    bincode::serialize(&encoded).expect("input serialization failed")
+    bitfield_rle::encode(buf)
 }
 
-fn delta_encode<'a>(ref_bytes: &[u8], pending_input: Vec<&[u8]>) -> EncodedInputSequence {
-    let input_sizes = if pending_input.iter().all(|input| input.len() == ref_bytes.len())
-        && ref_bytes.len() > 0
-    {
-        // In the common case where all inputs are the same size as a non-zero-sized reference
-        // input, we can leave the input sizes out to allow the receiver to infer the size from the
-        // reference and save a bit of space.
-        None
-    } else {
-        // We encode the inputs relative to the reference input for the first input, and relative
-        // input N-1 for input N for all inputs after the first; assuming that inputs are likely to
-        // be close in size to each previous input, this should bring each individual input size to
-        // be stored closer to 0, which will in turn allow these to be serialized using fewer bytes
-        // when a varint encoding scheme is used by the serde serializer.
-        let mut input_sizes = Vec::with_capacity(pending_input.len());
-        let mut base_size = ref_bytes.len();
-        for input_size in pending_input.iter().map(|input| input.len()) {
-            assert!(
-                input_size <= i32::MAX as usize,
-                "each pending input must be less than 2^31 bytes in size"
-            );
-            input_sizes.push(input_size as i32 - base_size as i32);
-            base_size = input_size;
+fn delta_encode<'a>(ref_bytes: &'a [u8], pending_input: impl Iterator<Item = &'a Vec<u8>>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut base = ref_bytes;
+
+    for input in pending_input {
+        // Write the length of this input so the decoder can split correctly.
+        // A serialized input can exceed the u16 range even if the compressed packet fits in UDP.
+        bytes.extend_from_slice(&(input.len() as u32).to_le_bytes());
+
+        // XOR against the base up to the shorter of the two, append remainder as-is
+        for (b1, b2) in base.iter().zip(input.iter()) {
+            bytes.push(b1 ^ b2);
         }
-        Some(input_sizes)
-    };
-
-    let encoded_bytes = {
-        let mut encoded_bytes = Vec::with_capacity(pending_input.iter().map(|inp| inp.len()).sum());
-
-        // We encode the first pending input relative to the reference input, and then encode each
-        // subsequent pending input N relative to (the encoded) pending input N-1.
-        let mut base = ref_bytes;
-        for input in pending_input.iter() {
-            for (base_byte, input_byte) in base.iter().zip(input.iter()) {
-                encoded_bytes.push(base_byte ^ input_byte);
-            }
-
-            // Append remaining bytes from the input if it's longer than the base
-            if input.len() > base.len() {
-                encoded_bytes.extend_from_slice(&input[base.len()..]);
-            }
-
-            // use the current input as the base for the next input to be encoded against
-            base = input;
+        if input.len() > base.len() {
+            bytes.extend_from_slice(&input[base.len()..]);
         }
-        encoded_bytes
-    };
 
-    EncodedInputSequence { input_sizes, encoded_bytes }
+        base = input;
+    }
+    bytes
 }
 
 pub(crate) fn decode(
     reference: &[u8],
     data: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
-    // deserialize the encoded input sequence
-    let mut encoded: EncodedInputSequence = bincode::options()
-        .with_fixint_encoding()
-        .with_limit(data.len() as u64)
-        .deserialize(data)?;
-
     // The upstream RLE decoder trusts varint lengths when indexing and allocating. Decode
     // the same runs from checked slices instead. Limit expanded data, not just wire bytes.
-    let mut runs = encoded.encoded_bytes.as_slice();
-    let mut bytes = Vec::new();
+    let mut runs = data;
+    let mut buf = Vec::new();
     while !runs.is_empty() {
         let mut tag = 0u32;
         let mut shift = 0;
@@ -107,115 +62,52 @@ pub(crate) fn decode(
         }
         let repeated = tag & 1 != 0;
         let len = (tag >> if repeated { 2 } else { 1 }) as usize;
-        if len > 8 * 1024 * 1024 - bytes.len() {
+        if len > MAX_STREAM_BYTES - buf.len() {
             return Err("expanded input too large".into());
         }
         if repeated {
-            bytes.resize(bytes.len() + len, if tag & 2 != 0 { 255 } else { 0 });
+            buf.resize(buf.len() + len, if tag & 2 != 0 { 255 } else { 0 });
         } else {
             let (literal, rest) = runs.split_at_checked(len).ok_or("truncated literal run")?;
-            bytes.extend_from_slice(literal);
+            buf.extend_from_slice(literal);
             runs = rest;
         }
     }
-    encoded.encoded_bytes = bytes;
 
     // decode the delta-encoding
-    delta_decode(reference, &encoded)
+    delta_decode(reference, &buf)
 }
 
 fn delta_decode(
     ref_bytes: &[u8],
-    encoded: &EncodedInputSequence,
+    data: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
-    // decode expected input sizes, which will tell us how to break up the bytes (and also how many
-    // inputs there will be)
-    let input_sizes = if let Some(input_sizes_rel) = &encoded.input_sizes {
-        if input_sizes_rel.len() > super::protocol::PENDING_OUTPUT_SIZE + 1 {
+    let mut output: Vec<Vec<u8>> = Vec::new();
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        if output.len() == PENDING_OUTPUT_SIZE {
             return Err("too many pending inputs".into());
         }
-        let mut input_sizes = Vec::with_capacity(input_sizes_rel.len());
+        let (prefix, rest) = remaining.split_first_chunk::<4>().ok_or("truncated length prefix")?;
+        let len = u32::from_le_bytes(*prefix) as usize;
+        let (encoded, rest) = rest.split_at_checked(len).ok_or("truncated input data")?;
+        remaining = rest;
+        let base = output.last().map_or(ref_bytes, Vec::as_slice);
 
-        // probably we'd run out of memory anyway when dealing with a reference input this large,
-        // but it doesn't hurt to check - better to bail out with an error than panic on bad inputs.
-        let mut base_size = if ref_bytes.len() > i32::MAX as usize {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Reference input is too large: {} bytes", ref_bytes.len()),
-            )));
-        } else {
-            ref_bytes.len() as i32
-        };
+        // XOR against the base up to the shorter of the two, append remainder as-is
+        let mut decoded = encoded.to_vec();
+        for (d, b) in decoded.iter_mut().zip(base.iter()) {
+            *d ^= b;
+        }
 
-        for input_size_rel in input_sizes_rel {
-            let input_size = base_size.checked_add(*input_size_rel).ok_or("input size overflow")?;
-            if input_size < 0 {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Input size is negative: {input_size}"),
-                )));
-            }
-            input_sizes.push(input_size as usize);
-            base_size = input_size;
-        }
-        input_sizes
-    } else {
-        if ref_bytes.len() == 0 {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Reference bytes must be > 0 bytes to decode a sequence of inputs of unknown size",
-            )));
-        }
-        let input_count = encoded.encoded_bytes.len() / ref_bytes.len();
-        if input_count > super::protocol::PENDING_OUTPUT_SIZE + 1 {
-            return Err("too many pending inputs".into());
-        }
-        vec![ref_bytes.len(); input_count]
-    };
-
-    // make sure input sizes is consistent with how many bytes we have to decode
-    let total_bytes_expected = input_sizes
-        .iter()
-        .try_fold(0usize, |sum, &n| sum.checked_add(n))
-        .ok_or("input size overflow")?;
-    if total_bytes_expected != encoded.encoded_bytes.len() {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Received input bytes length ({}) that did not match expected input sizes ({:?}, \
-                 sum={})",
-                encoded.encoded_bytes.len(),
-                input_sizes,
-                total_bytes_expected
-            ),
-        )));
+        output.push(decoded);
     }
 
-    // use the input sizes to actually decode the inputs
-    let mut decoded_inputs = Vec::with_capacity(input_sizes.len());
-    let mut pos = 0;
-    let mut base_input_bytes = ref_bytes;
-    for input_size in input_sizes {
-        let input_bytes = &encoded.encoded_bytes[pos..pos + input_size];
-
-        let mut buffer = input_bytes.to_vec();
-
-        // decode those bytes that overlap with our reference
-        for (buffer_byte, (input_byte, base_byte)) in
-            buffer.iter_mut().zip(input_bytes.iter().zip(base_input_bytes))
-        {
-            *buffer_byte = *input_byte ^ *base_byte;
-        }
-
-        // if the input size is larger than the base, we expect the remaining bytes to be unencoded
-        // and we've already copied from base_input_bytes to buffer, so there's nothing to do
-        decoded_inputs.push(buffer);
-
-        pos += input_size;
-        base_input_bytes = decoded_inputs.last().unwrap();
+    // Only the length prefixes of frames actually present are exempt from the payload limit
+    if data.len() - 4 * output.len() > MAX_DECODED_INPUT_BYTES {
+        return Err("expanded input too large".into());
     }
-
-    Ok(decoded_inputs)
+    Ok(output)
 }
 
 // #########
@@ -224,9 +116,8 @@ fn delta_decode(
 
 #[cfg(test)]
 mod compression_tests {
-    use proptest::prelude::*;
-
     use super::*;
+    use proptest::prelude::*;
 
     proptest! {
         #[test]
@@ -234,9 +125,8 @@ mod compression_tests {
             reference in prop::collection::vec(any::<u8>(), 0..32),
             inputs in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..32), 0..32)
         ) {
-            let encoded = encode(&reference, inputs.iter().map(|x| x.as_slice()).collect());
+            let encoded = encode(&reference, inputs.iter());
             let decoded = decode(&reference, &encoded).unwrap();
-
             assert_eq!(inputs, decoded, "original input (left) should match decoded (right)");
         }
 
@@ -245,8 +135,6 @@ mod compression_tests {
             reference in prop::collection::vec(any::<u8>(), 0..2048),
             bytes in prop::collection::vec(any::<u8>(), 0..2048)
         ) {
-            // it's important that we never panic when decoding arbitrary input since input bytes
-            // can be received from attackers - we should just return an error instead
             let _ = decode(&reference, &bytes);
         }
     }
@@ -262,9 +150,162 @@ mod compression_tests {
 
         let pend_inp = vec![inp0, inp1, inp2, inp3, inp4];
 
-        let encoded = encode(&ref_input, pend_inp.iter().map(|x| x.as_slice()).collect());
+        let encoded = encode(&ref_input, pend_inp.iter());
         let decoded = decode(&ref_input, &encoded).unwrap();
 
         assert!(pend_inp == decoded);
+    }
+
+    #[test]
+    fn test_encode_decode_identical_to_reference() {
+        let reference = vec![1, 2, 3, 4];
+        let inputs = vec![reference.clone(), reference.clone()];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_single_input() {
+        let reference = vec![0u8; 4];
+        let inputs = vec![vec![1u8, 2, 3, 4]];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_all_zeros() {
+        let reference = vec![0u8; 4];
+        let inputs = vec![vec![0u8; 4], vec![0u8; 4], vec![0u8; 4]];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_variable_size() {
+        // simulate an enum whose variants serialize to different sizes
+        let reference = vec![0u8; 1];
+        let inputs = vec![
+            vec![1u8],                // 1 byte variant
+            vec![2u8, 10, 20],        // 3 byte variant
+            vec![1u8],                // back to 1 byte
+            vec![3u8, 1, 2, 3, 4, 5], // 6 byte variant
+        ];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_empty_inputs() {
+        let reference = vec![1u8, 2, 3, 4];
+        let inputs: Vec<Vec<u8>> = vec![];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_input_shorter_than_reference() {
+        let reference = vec![1u8, 2, 3, 4];
+        let inputs = vec![vec![0u8, 1], vec![5u8, 6, 7, 8]];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_encode_decode_input_size_alternating() {
+        // each input is delta-encoded against the previous input, not the reference —
+        // this verifies that the base advances correctly through the sequence
+        let reference = vec![0u8; 2];
+        let inputs = vec![
+            vec![1u8, 2, 3, 4, 5, 6],
+            vec![7u8, 8],
+            vec![9u8, 10, 11, 12, 13, 14],
+            vec![15u8, 16],
+        ];
+        let encoded = encode(&reference, inputs.iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, inputs);
+    }
+
+    #[test]
+    fn test_decode_garbage_bytes_never_panics() {
+        let reference = vec![0u8; 4];
+        // pre-RLE-encode each garbage payload so bitfield_rle::decode succeeds and our
+        // delta_decode layer receives the raw garbage — none of these should panic
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0xFF],
+            &[0x00, 0x00],
+            &[0xFF, 0xFF, 0xFF, 0xFF],
+            &[0x01, 0x00, 0x00],
+            &[0x00, 0x01, 0x00],
+        ];
+        for &garbage in cases {
+            let rle_encoded = bitfield_rle::encode(garbage);
+            let _ = decode(&reference, &rle_encoded);
+        }
+    }
+
+    #[test]
+    fn test_decode_truncated_length_prefix_returns_error() {
+        let reference = vec![0u8; 4];
+        // only 1 byte — not enough for a length prefix
+        let bad_data = bitfield_rle::encode(vec![0x01]);
+        assert!(decode(&reference, &bad_data).is_err());
+    }
+
+    #[test]
+    fn test_decode_truncated_varint_returns_error() {
+        let reference = vec![0u8; 4];
+        assert!(decode(&reference, &[0x80]).is_err());
+        assert!(decode(&reference, &[0xFF, 0x80]).is_err());
+    }
+
+    #[test]
+    fn test_decode_huge_rle_length_returns_error_without_allocating() {
+        fn varint(mut value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            while value > 0x7f {
+                out.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+            out
+        }
+
+        let reference = vec![0u8; 4];
+        // repeat run of 2^40 zero bytes: (len << 2) | 1
+        let huge = varint((1u64 << 40) << 2 | 1);
+        assert!(decode(&reference, &huge).is_err());
+
+        // non-repeat run declaring four literal bytes but providing two
+        let mut truncated = varint(4 << 1);
+        truncated.extend_from_slice(&[1, 2]);
+        assert!(decode(&reference, &truncated).is_err());
+    }
+
+    #[test]
+    fn test_encode_decode_input_larger_than_u16() {
+        let reference = vec![0u8; 70_000];
+        let input = vec![0xA5u8; 70_000];
+        let encoded = encode(&reference, [&input].into_iter());
+        let decoded = decode(&reference, &encoded).unwrap();
+        assert_eq!(decoded, vec![input]);
+    }
+
+    #[test]
+    fn test_decode_truncated_input_data_returns_error() {
+        let reference = vec![0u8; 4];
+        // length prefix says 10 bytes but only 2 follow
+        let mut raw = vec![];
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&[0x01, 0x02]);
+        let bad_data = bitfield_rle::encode(raw);
+        assert!(decode(&reference, &bad_data).is_err());
     }
 }

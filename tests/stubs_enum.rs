@@ -1,8 +1,6 @@
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    net::SocketAddr,
-};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ggrs::{Config, Frame, GameStateCell, GgrsRequest, InputStatus, PredictRepeatLast};
 use serde::{Deserialize, Serialize};
@@ -35,10 +33,18 @@ impl Config for StubEnumConfig {
     type Address = SocketAddr;
 }
 
+impl Default for GameStubEnum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GameStubEnum {
     #[allow(dead_code)]
     pub fn new() -> GameStubEnum {
-        GameStubEnum { gs: StateStubEnum { frame: 0, state: 0 } }
+        GameStubEnum {
+            gs: StateStubEnum { frame: 0, state: 0 },
+        }
     }
 
     #[allow(dead_code)]
@@ -71,6 +77,12 @@ impl GameStubEnum {
 pub struct StateStubEnum {
     pub frame: i32,
     pub state: i32,
+}
+
+/// Shorthand for a loopback `SocketAddr` on the given port.
+#[allow(dead_code)]
+pub fn localhost(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port)
 }
 
 impl StateStubEnum {

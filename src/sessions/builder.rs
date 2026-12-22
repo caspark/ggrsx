@@ -2,11 +2,10 @@ use std::collections::HashMap;
 
 use instant::Duration;
 
-use super::p2p_spectator_session::SPECTATOR_BUFFER_SIZE;
 use crate::{
-    Config, DesyncDetection, GgrsError, NonBlockingSocket, P2PSession, PlayerHandle, PlayerType,
-    SpectatorSession, SyncTestSession, network::protocol::UdpProtocol,
-    sessions::p2p_session::PlayerRegistry,
+    input_queue::MAX_INPUT_DELAY, network::protocol::UdpProtocol,
+    sessions::p2p_session::PlayerRegistry, Config, DesyncDetection, GgrsError, NonBlockingSocket,
+    P2PSession, PlayerHandle, PlayerType, SpectatorSession, SyncTestSession,
 };
 
 const DEFAULT_PLAYERS: usize = 2;
@@ -18,15 +17,18 @@ const DEFAULT_DISCONNECT_NOTIFY_START: Duration = Duration::from_millis(500);
 const DEFAULT_FPS: usize = 60;
 const DEFAULT_MAX_PREDICTION_FRAMES: usize = 8;
 const DEFAULT_CHECK_DISTANCE: usize = 2;
-// If the spectator is more than this amount of frames behind, it will advance the game two steps at a time to catch up
+// If the spectator is more than this amount of frames behind, it will use catch-up speed.
 const DEFAULT_MAX_FRAMES_BEHIND: usize = 10;
 // The amount of frames the spectator advances in a single step if too far behind
 const DEFAULT_CATCHUP_SPEED: usize = 1;
+/// Prediction/check windows are converted to the signed `Frame` type.
+const MAX_FRAME_WINDOW: usize = i32::MAX as usize;
 // The amount of events a spectator can buffer; should never be an issue if the user polls the events at every step
 pub(crate) const MAX_EVENT_QUEUE_SIZE: usize = 100;
 
 /// The [`SessionBuilder`] builds all GGRS Sessions. After setting all appropriate values, use `SessionBuilder::start_yxz_session(...)`
 /// to consume the builder and create a Session of desired type.
+#[must_use]
 #[derive(Debug)]
 pub struct SessionBuilder<T>
 where
@@ -48,6 +50,8 @@ where
     check_dist: usize,
     max_frames_behind: usize,
     catchup_speed: usize,
+    late_spectators: bool,
+    preconnected_peers: bool,
 }
 
 impl<T: Config> Default for SessionBuilder<T> {
@@ -73,11 +77,13 @@ impl<T: Config> SessionBuilder<T> {
             check_dist: DEFAULT_CHECK_DISTANCE,
             max_frames_behind: DEFAULT_MAX_FRAMES_BEHIND,
             catchup_speed: DEFAULT_CATCHUP_SPEED,
+            late_spectators: false,
+            preconnected_peers: false,
         }
     }
 
     /// Must be called for each player in the session (e.g. in a 3 player session, must be called 3 times) before starting the session.
-    /// Player handles for players should be between 0 and `num_players`, spectator handles should be higher than `num_players`.
+    /// Local and remote player handles must be in `0..num_players`, while spectator handles must be `>= num_players`.
     /// Later, you will need the player handle to add input, change parameters or disconnect the player or spectator.
     ///
     /// # Errors
@@ -97,70 +103,111 @@ impl<T: Config> SessionBuilder<T> {
                 info: "Player handle already in use.".to_owned(),
             });
         }
-        // check if the player handle is valid for the given player type
-        match player_type {
-            PlayerType::Local => {
-                self.local_players += 1;
-                if player_handle >= self.num_players {
-                    return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a local player, the \
-                               handle should be between 0 and num_players"
-                            .to_owned(),
-                    });
-                }
-            }
-            PlayerType::Remote(_) => {
-                if player_handle >= self.num_players {
-                    return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a remote player, \
-                               the handle should be between 0 and num_players"
-                            .to_owned(),
-                    });
-                }
-            }
-            PlayerType::Spectator(_) => {
-                if player_handle < self.num_players {
-                    return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a spectator, the \
-                               handle should be num_players or higher"
-                            .to_owned(),
-                    });
-                }
-            }
+        Self::validate_player_handle(&player_type, player_handle, self.num_players)?;
+
+        if matches!(player_type, PlayerType::Local) {
+            self.local_players += 1;
         }
         self.player_reg.handles.insert(player_handle, player_type);
         Ok(self)
     }
 
-    /// Change the maximum prediction window. Default is 8.
+    fn validate_player_handle(
+        player_type: &PlayerType<T::Address>,
+        player_handle: PlayerHandle,
+        num_players: usize,
+    ) -> Result<(), GgrsError> {
+        match player_type {
+            PlayerType::Local => {
+                if player_handle >= num_players {
+                    return Err(GgrsError::InvalidRequest {
+                        info: "The player handle you provided is invalid. For a local player, the handle should be between 0 and num_players".to_owned(),
+                    });
+                }
+            }
+            PlayerType::Remote(_) => {
+                if player_handle >= num_players {
+                    return Err(GgrsError::InvalidRequest {
+                        info: "The player handle you provided is invalid. For a remote player, the handle should be between 0 and num_players".to_owned(),
+                    });
+                }
+            }
+            PlayerType::Spectator(_) => {
+                if player_handle < num_players {
+                    return Err(GgrsError::InvalidRequest {
+                        info: "The player handle you provided is invalid. For a spectator, the handle should be num_players or higher".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Change the maximum prediction window. Default is 8. Values larger than
+    /// `i32::MAX` are rejected when the session starts.
     ///
     /// ## Lockstep mode
     ///
-    /// As a special case, if you set this to 0, GGRS will run in lockstep mode:
-    /// * ggrs will only request that you advance the gamestate if the current frame has inputs
-    ///   confirmed from all other clients.
-    /// * ggrs will never request you to save or roll back the gamestate.
+    /// Setting this to 0 enables lockstep mode:
+    /// - `AdvanceFrame` is only emitted once all remote inputs for the current frame are confirmed.
+    /// - `SaveGameState` and `LoadGameState` are never emitted — no rollback occurs.
     ///
-    /// Lockstep mode can significantly reduce the (GGRS) framerate of your game, but may be
-    /// appropriate for games where a GGRS frame does not correspond to a rendered frame, such as a
-    /// game where GGRS frames are only advanced once a second; with input delay set to zero, the
-    /// framerate impact is approximately equivalent to taking the highest latency client and adding
-    /// its latency to the current time to tick a frame.
+    /// Plain lockstep mode is conservative: the game stalls until remote inputs are observed by
+    /// the next call to [`P2PSession::advance_frame`]. Smooth playback may therefore require input
+    /// delay that covers network latency plus polling/scheduling jitter. For a bounded wait that
+    /// polls during the current tick, use [`P2PSession::advance_frame_with_wait`].
+    ///
+    /// Input-delay semantics match rollback mode: input pressed on frame `F` takes effect on frame
+    /// `F + D`.
     pub fn with_max_prediction_window(mut self, window: usize) -> Self {
         self.max_prediction = window;
         self
     }
 
-    /// Change the amount of frames GGRS will delay the inputs for local players.
+    /// Change the amount of frames GGRS will delay the inputs for local players. Default is 0.
+    ///
+    /// In rollback mode, input delay (typically 2–4 frames) reduces rollbacks by letting remote
+    /// inputs arrive before they are needed, at the cost of constant perceived latency.
+    ///
+    /// In lockstep mode, input delay determines how far ahead local input is scheduled, but the
+    /// public session frame remains the game frame. Without [`P2PSession::advance_frame_with_wait`],
+    /// smooth playback may require enough delay to cover network latency plus polling/scheduling
+    /// jitter.
+    ///
+    /// Values above ~8 frames will produce noticeable input lag. In rollback mode, setting this
+    /// higher than `max_prediction_window` is not recommended because inputs delayed beyond the
+    /// prediction window will stall the session. Values larger than the internal input queue are
+    /// rejected when the session starts.
     pub fn with_input_delay(mut self, delay: usize) -> Self {
         self.input_delay = delay;
         self
     }
 
     /// Change number of total players. Default is 2.
-    pub fn with_num_players(mut self, num_players: usize) -> Self {
+    ///
+    /// Must be at least 1. This value determines valid player handle ranges: local and remote
+    /// player handles must be in `0..num_players`, and spectator handles must be `>= num_players`.
+    ///
+    /// If called after [`add_player()`], already-registered handles are revalidated against the
+    /// new value.
+    ///
+    /// # Errors
+    /// - Returns [`InvalidRequest`] if `num_players` is 0.
+    /// - Returns [`InvalidRequest`] if already-registered player handles would become invalid.
+    ///
+    /// [`add_player()`]: Self::add_player
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
+    pub fn with_num_players(mut self, num_players: usize) -> Result<Self, GgrsError> {
+        if num_players == 0 {
+            return Err(GgrsError::InvalidRequest {
+                info: "Number of players must be at least 1.".to_owned(),
+            });
+        }
+        for (&player_handle, player_type) in &self.player_reg.handles {
+            Self::validate_player_handle(player_type, player_handle, num_players)?;
+        }
         self.num_players = num_players;
-        self
+        Ok(self)
     }
 
     /// Sets the sparse saving mode. With sparse saving turned on, only the minimum confirmed frame
@@ -173,8 +220,8 @@ impl<T: Config> SessionBuilder<T> {
         self
     }
 
-    /// Sets the desync detection mode. With desync detection, the session will compare checksums for all peers to detect discrepancies / desyncs between peers
-    /// If a desync is found the session will send a DesyncDetected event.
+    /// Sets the desync detection mode. With desync detection, the session compares checksums for all peers to detect desyncs.
+    /// If a desync is found, the session sends a `DesyncDetected` event. `DesyncDetection::On` requires an interval higher than 0 when starting a P2P session.
     pub fn with_desync_detection_mode(mut self, desync_detection: DesyncDetection) -> Self {
         self.desync_detection = desync_detection;
         self
@@ -207,14 +254,32 @@ impl<T: Config> SessionBuilder<T> {
         Ok(self)
     }
 
-    /// Change the check distance. Default is 2.
+    /// Change the check distance for [`SyncTestSession`]. Default is 2.
+    ///
+    /// The check distance is the number of frames that will be rolled back and re-simulated each
+    /// update. After re-simulation, the resulting checksums are compared against the originals. A
+    /// mismatch indicates a non-determinism bug. Higher values catch more bugs but increase CPU
+    /// cost.
+    ///
+    /// Must be **less than** `max_prediction_window` (default 8). A value of 0 or 1 disables
+    /// checksum comparison — use 2 or higher to actually catch non-determinism.
+    /// [`start_synctest_session()`] returns [`GgrsError::InvalidRequest`] if this constraint
+    /// is violated.
+    ///
+    /// [`start_synctest_session()`]: Self::start_synctest_session
+    /// [`GgrsError::InvalidRequest`]: GgrsError::InvalidRequest
     pub fn with_check_distance(mut self, check_distance: usize) -> Self {
         self.check_dist = check_distance;
         self
     }
 
-    /// Sets the maximum frames behind. If the spectator is more than this amount of frames behind the received inputs,
-    /// it will catch up with `catchup_speed` amount of frames per step.
+    /// Sets the spectator catch-up threshold. If the spectator is more than this amount of frames behind the received inputs,
+    /// it will advance up to `catchup_speed` frames per step.
+    ///
+    /// # Errors
+    /// - Returns [`InvalidRequest`] if `max_frames_behind` is 0.
+    ///
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn with_max_frames_behind(mut self, max_frames_behind: usize) -> Result<Self, GgrsError> {
         if max_frames_behind < 1 {
             return Err(GgrsError::InvalidRequest {
@@ -222,19 +287,18 @@ impl<T: Config> SessionBuilder<T> {
             });
         }
 
-        if max_frames_behind >= SPECTATOR_BUFFER_SIZE {
-            return Err(GgrsError::InvalidRequest {
-                info: "Max frames behind cannot be larger or equal than the Spectator buffer size \
-                       (60)"
-                    .to_owned(),
-            });
-        }
         self.max_frames_behind = max_frames_behind;
         Ok(self)
     }
 
-    /// Sets the catchup speed. Per default, this is set to 1, so the spectator never catches up.
-    /// If you want the spectator to catch up to the host if `max_frames_behind` is surpassed, set this to a value higher than 1.
+    /// Sets the spectator catch-up speed. By default, this is set to 1, so the spectator never catches up faster than normal.
+    /// If you want the spectator to catch up to the host once `max_frames_behind` is surpassed, set this to a value higher than 1.
+    /// The actual number of frames advanced is capped by the number of confirmed frames available from the host.
+    ///
+    /// # Errors
+    /// - Returns [`InvalidRequest`] if `catchup_speed` is 0.
+    ///
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn with_catchup_speed(mut self, catchup_speed: usize) -> Result<Self, GgrsError> {
         if catchup_speed < 1 {
             return Err(GgrsError::InvalidRequest {
@@ -242,15 +306,23 @@ impl<T: Config> SessionBuilder<T> {
             });
         }
 
-        if catchup_speed >= self.max_frames_behind {
-            return Err(GgrsError::InvalidRequest {
-                info: "Catchup speed cannot be larger or equal than the allowed maximum frames \
-                       behind host"
-                    .to_owned(),
-            });
-        }
         self.catchup_speed = catchup_speed;
         Ok(self)
+    }
+
+    /// Sets whether the session retains all confirmed inputs since frame 0, allowing spectators
+    /// to be added while the session is running.
+    /// Such spectators receive the whole input history and can catch up to the live session.
+    pub fn with_late_spectators(mut self, late_spectators: bool) -> Self {
+        self.late_spectators = late_spectators;
+        self
+    }
+
+    /// Skip the UDP handshake for remote players, but not spectators.
+    /// Use only if the transport already identifies peers and rejects packets from other sessions.
+    pub fn with_preconnected_peers(mut self) -> Self {
+        self.preconnected_peers = true;
+        self
     }
 
     /// Consumes the builder to construct a [`P2PSession`] and starts synchronization of endpoints.
@@ -262,42 +334,66 @@ impl<T: Config> SessionBuilder<T> {
         mut self,
         socket: impl NonBlockingSocket<T::Address> + 'static,
     ) -> Result<P2PSession<T>, GgrsError> {
+        if self.max_prediction > MAX_FRAME_WINDOW {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Max prediction window {} exceeds the maximum of {MAX_FRAME_WINDOW} frames.",
+                    self.max_prediction
+                ),
+            });
+        }
+        if self.input_delay > MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} exceeds the maximum of {MAX_INPUT_DELAY} frames.",
+                    self.input_delay
+                ),
+            });
+        }
+        if let DesyncDetection::On { interval: 0 } = self.desync_detection {
+            return Err(GgrsError::InvalidRequest {
+                info: "Desync detection interval must be higher than 0.".to_owned(),
+            });
+        }
+
         // check if all players are added
         for player_handle in 0..self.num_players {
             if !self.player_reg.handles.contains_key(&player_handle) {
-                return Err(GgrsError::InvalidRequest {
-                    info: "Not enough players have been added. Keep registering players up to the \
-                           defined player number."
-                        .to_owned(),
+                return Err(GgrsError::InvalidRequest{
+                    info: "Not enough players have been added. Keep registering players up to the defined player number.".to_owned(),
                 });
             }
         }
 
         // count the number of players per address
         let mut addr_count = HashMap::<PlayerType<T::Address>, Vec<PlayerHandle>>::new();
-        for (handle, player_type) in self.player_reg.handles.iter() {
+        for (handle, player_type) in &self.player_reg.handles {
             match player_type {
-                PlayerType::Remote(_) | PlayerType::Spectator(_) => {
-                    addr_count.entry(player_type.clone()).or_insert_with(Vec::new).push(*handle)
-                }
+                PlayerType::Remote(_) | PlayerType::Spectator(_) => addr_count
+                    .entry(player_type.clone())
+                    .or_insert_with(Vec::new)
+                    .push(*handle),
                 PlayerType::Local => (),
             }
         }
 
         // for each unique address, create an endpoint
-        for (player_type, handles) in addr_count.into_iter() {
+        for (player_type, handles) in addr_count {
             match player_type {
                 PlayerType::Remote(peer_addr) => {
-                    self.player_reg.remotes.insert(
-                        peer_addr.clone(),
-                        self.create_endpoint(handles, peer_addr.clone(), self.local_players),
-                    );
+                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone(), self.local_players);
+                    if self.preconnected_peers {
+                        endpoint.start_preconnected();
+                    } else {
+                        endpoint.synchronize();
+                    }
+                    self.player_reg.remotes.insert(peer_addr, endpoint);
                 }
                 PlayerType::Spectator(peer_addr) => {
-                    self.player_reg.spectators.insert(
-                        peer_addr.clone(),
-                        self.create_endpoint(handles, peer_addr.clone(), self.num_players), // the host of the spectator sends inputs for all players
-                    );
+                    // The host sends inputs for all players to the spectator
+                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone(), self.num_players);
+                    endpoint.synchronize();
+                    self.player_reg.spectators.insert(peer_addr, endpoint);
                 }
                 PlayerType::Local => (),
             }
@@ -311,6 +407,10 @@ impl<T: Config> SessionBuilder<T> {
             self.sparse_saving,
             self.desync_detection,
             self.input_delay,
+            self.fps,
+            self.late_spectators,
+            self.disconnect_timeout,
+            self.disconnect_notify_start,
         ))
     }
 
@@ -324,17 +424,17 @@ impl<T: Config> SessionBuilder<T> {
         socket: impl NonBlockingSocket<T::Address> + 'static,
     ) -> SpectatorSession<T> {
         // create host endpoint
-        let host = UdpProtocol::new(
+        let mut host = UdpProtocol::new(
             (0..self.num_players).collect(),
             host_addr,
             self.num_players,
             1, //should not matter since the spectator is never sending
-            self.max_prediction,
             self.disconnect_timeout,
             self.disconnect_notify_start,
             self.fps,
             DesyncDetection::Off,
         );
+        host.synchronize();
         SpectatorSession::new(
             self.num_players,
             Box::new(socket),
@@ -344,15 +444,45 @@ impl<T: Config> SessionBuilder<T> {
         )
     }
 
-    /// Consumes the builder to construct a new [`SyncTestSession`]. During a [`SyncTestSession`], GGRS will simulate a rollback every frame
-    /// and resimulate the last n states, where n is the given `check_distance`.
-    /// The resimulated checksums will be compared with the original checksums and report if there was a mismatch.
-    /// Due to the decentralized nature of saving and loading gamestates, checksum comparisons can only be made if `check_distance` is 2 or higher.
-    /// This is a great way to test if your system runs deterministically.
-    /// After creating the session, add a local player, set input delay for them and then start the session.
+    /// Consumes the builder to construct a new [`SyncTestSession`].
+    ///
+    /// During a [`SyncTestSession`], GGRS simulates a rollback every frame and re-simulates the
+    /// last `check_distance` frames, then compares checksums against the originals. A mismatch
+    /// indicates a non-determinism bug in your save/load/advance logic. No network is involved.
+    ///
+    /// Checksum comparisons require a `check_distance` of 2 or higher (the default).
+    ///
+    /// # Errors
+    /// - Returns [`InvalidRequest`] if `check_distance` is greater than or equal to `max_prediction_window`.
+    /// - Returns [`InvalidRequest`] if sparse saving is enabled — synctest must save every frame
+    ///   to compare checksums across the full check window, so sparse saving is incompatible.
+    ///
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn start_synctest_session(self) -> Result<SyncTestSession<T>, GgrsError> {
+        if self.max_prediction > MAX_FRAME_WINDOW || self.check_dist > MAX_FRAME_WINDOW {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Prediction/check window exceeds the maximum of {MAX_FRAME_WINDOW} frames."
+                ),
+            });
+        }
+        if self.input_delay > MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} exceeds the maximum of {MAX_INPUT_DELAY} frames.",
+                    self.input_delay
+                ),
+            });
+        }
         if self.check_dist >= self.max_prediction {
-            return Err(GgrsError::InvalidRequest { info: "Check distance too big.".to_owned() });
+            return Err(GgrsError::InvalidRequest {
+                info: "Check distance too big.".to_owned(),
+            });
+        }
+        if self.sparse_saving {
+            return Err(GgrsError::InvalidRequest {
+                info: "Sparse saving is not supported for synctest sessions.".to_owned(),
+            });
         }
         Ok(SyncTestSession::new(
             self.num_players,
@@ -373,7 +503,6 @@ impl<T: Config> SessionBuilder<T> {
             peer_addr,
             self.num_players,
             local_players,
-            self.max_prediction,
             self.disconnect_timeout,
             self.disconnect_notify_start,
             self.fps,

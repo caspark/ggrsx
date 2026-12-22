@@ -1,12 +1,44 @@
 use std::collections::HashMap;
 
-use crate::{
-    Config, Frame, GgrsRequest, PlayerHandle, error::GgrsError, frame_info::PlayerInput,
-    network::messages::ConnectionStatus, sync_layer::SyncLayer,
-};
+use crate::error::GgrsError;
+use crate::frame_info::PlayerInput;
+use crate::network::messages::ConnectionStatus;
+use crate::sync_layer::SyncLayer;
+use crate::{Config, Frame, GgrsRequest, PlayerHandle};
 
-/// During a [`SyncTestSession`], GGRS will simulate a rollback every frame and resimulate the last n states, where n is the given check distance.
-/// The resimulated checksums will be compared with the original checksums and report if there was a mismatch.
+/// A session for verifying that your game logic is deterministic, without any network involvement.
+///
+/// # How it works
+///
+/// Every call to [`advance_frame()`] performs the following sequence:
+///
+/// 1. **Save** — the current game state is saved.
+/// 2. **Advance** — your game logic runs for one frame with the inputs you provided.
+/// 3. **Roll back** — GGRS rewinds `check_distance` frames and re-simulates forward,
+///    requesting a [`Load`] followed by `check_distance` × [`Advance`] requests.
+/// 4. **Compare** — the checksums produced during re-simulation are compared against those
+///    saved during the original run. A mismatch means your game is **not deterministic**:
+///    the same inputs from the same state produced different results on separate runs.
+///
+/// If a checksum mismatch is detected, [`advance_frame()`] **panics** — this is intentional.
+/// `SyncTestSession` is a development tool; a mismatch is a bug that must be fixed before shipping.
+///
+/// # All players are local
+///
+/// There is no network in a sync test. You must call [`add_local_input()`] for **every** player
+/// handle (0 through `num_players - 1`) before each [`advance_frame()`] call, even in a
+/// multi-player configuration.
+///
+/// # Limitations
+///
+/// - Sparse saving is incompatible with `SyncTestSession`: the session must save every frame
+///   to have checksums available for the full check window.
+/// - The `check_distance` must be less than `max_prediction_window`.
+///
+/// [`advance_frame()`]: Self::advance_frame
+/// [`add_local_input()`]: Self::add_local_input
+/// [`Load`]: crate::GgrsRequest::LoadGameState
+/// [`Advance`]: crate::GgrsRequest::AdvanceFrame
 pub struct SyncTestSession<T>
 where
     T: Config,
@@ -94,7 +126,10 @@ impl<T: Config> SyncTestSession<T> {
                 .collect();
 
             if !mismatched_frames.is_empty() {
-                return Err(GgrsError::MismatchedChecksum { current_frame, mismatched_frames });
+                return Err(GgrsError::MismatchedChecksum {
+                    current_frame,
+                    mismatched_frames,
+                });
             }
 
             // simulate rollbacks according to the check_distance
@@ -109,12 +144,9 @@ impl<T: Config> SyncTestSession<T> {
             });
         }
         // pass all inputs into the sync layer
-        for (&handle, input) in self.local_inputs.iter() {
-            // send the input into the sync layer
-            self.sync_layer.add_local_input(handle, input.clone());
+        for (handle, input) in self.local_inputs.drain() {
+            self.sync_layer.add_local_input(handle, input);
         }
-        // clear local inputs after using them
-        self.local_inputs.clear();
 
         // save the current frame in the synchronization layer
         // we can skip all the saving if the check_distance is 0
@@ -123,7 +155,9 @@ impl<T: Config> SyncTestSession<T> {
         }
 
         // get the correct inputs for all players from the sync layer
-        let inputs = self.sync_layer.synchronized_inputs(&self.dummy_connect_status);
+        let inputs = self
+            .sync_layer
+            .synchronized_inputs(&self.dummy_connect_status);
 
         // advance the frame
         requests.push(GgrsRequest::AdvanceFrame { inputs });
@@ -181,17 +215,18 @@ impl<T: Config> SyncTestSession<T> {
     fn checksums_consistent(&mut self, frame_to_check: Frame) -> bool {
         // remove entries older than the `check_distance`
         let oldest_allowed_frame = self.sync_layer.current_frame() - self.check_distance as i32;
-        self.checksum_history.retain(|&k, _| k >= oldest_allowed_frame);
+        self.checksum_history
+            .retain(|&k, _| k >= oldest_allowed_frame);
 
-        match self.sync_layer.saved_state_by_frame(frame_to_check) {
-            Some(latest_cell) => match self.checksum_history.get(&latest_cell.frame()) {
-                Some(&cs) => cs == latest_cell.checksum(),
-                None => {
-                    self.checksum_history.insert(latest_cell.frame(), latest_cell.checksum());
-                    true
-                }
-            },
-            None => true,
+        let Some(latest_cell) = self.sync_layer.saved_state_by_frame(frame_to_check) else {
+            return true;
+        };
+        if let Some(&cs) = self.checksum_history.get(&latest_cell.frame()) {
+            cs == latest_cell.checksum()
+        } else {
+            self.checksum_history
+                .insert(latest_cell.frame(), latest_cell.checksum());
+            true
         }
     }
 
@@ -206,7 +241,9 @@ impl<T: Config> SyncTestSession<T> {
 
         // step forward to the previous current state
         for i in 0..count {
-            let inputs = self.sync_layer.synchronized_inputs(&self.dummy_connect_status);
+            let inputs = self
+                .sync_layer
+                .synchronized_inputs(&self.dummy_connect_status);
 
             // first save (except in the first step, because we just loaded that state)
             if i > 0 {

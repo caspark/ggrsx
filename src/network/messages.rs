@@ -10,8 +10,21 @@ pub(crate) struct ConnectionStatus {
 
 impl Default for ConnectionStatus {
     fn default() -> Self {
-        Self { disconnected: false, last_frame: NULL_FRAME }
+        Self {
+            disconnected: false,
+            last_frame: NULL_FRAME,
+        }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(crate) struct SyncRequest {
+    pub random_request: u32, // please reply back with this random data
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(crate) struct SyncReply {
+    pub random_reply: u32, // here's your random data back
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +33,8 @@ pub(crate) struct Input {
     pub disconnect_requested: bool,
     pub start_frame: Frame,
     pub ack_frame: Frame,
+    /// The frame the inputs are delta-encoded against, or `NULL_FRAME` for the blank input.
+    pub base_frame: Frame,
     pub bytes: Vec<u8>,
 }
 
@@ -30,6 +45,7 @@ impl Default for Input {
             disconnect_requested: false,
             start_frame: NULL_FRAME,
             ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
             bytes: Vec::new(),
         }
     }
@@ -42,17 +58,18 @@ impl std::fmt::Debug for Input {
             .field("disconnect_requested", &self.disconnect_requested)
             .field("start_frame", &self.start_frame)
             .field("ack_frame", &self.ack_frame)
+            .field("base_frame", &self.base_frame)
             .field("bytes", &BytesDebug(&self.bytes))
             .finish()
     }
 }
 struct BytesDebug<'a>(&'a [u8]);
 
-impl<'a> std::fmt::Debug for BytesDebug<'a> {
+impl std::fmt::Debug for BytesDebug<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("0x")?;
         for byte in self.0 {
-            write!(f, "{:02x}", byte)?;
+            write!(f, "{byte:02x}")?;
         }
         Ok(())
     }
@@ -65,7 +82,9 @@ pub(crate) struct InputAck {
 
 impl Default for InputAck {
     fn default() -> Self {
-        Self { ack_frame: NULL_FRAME }
+        Self {
+            ack_frame: NULL_FRAME,
+        }
     }
 }
 
@@ -105,6 +124,8 @@ pub(crate) struct MessageHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum MessageBody {
+    SyncRequest(SyncRequest),
+    SyncReply(SyncReply),
     Input(Input),
     InputAck(InputAck),
     QualityReport(QualityReport),

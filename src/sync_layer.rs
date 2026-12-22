@@ -1,13 +1,11 @@
-use std::{ops::Deref, sync::Arc};
-
 use parking_lot::{MappedMutexGuard, Mutex};
+use std::ops::Deref;
+use std::sync::Arc;
 
-use crate::{
-    Config, Frame, GgrsRequest, InputStatus, NULL_FRAME, PlayerHandle,
-    frame_info::{GameState, PlayerInput},
-    input_queue::InputQueue,
-    network::messages::ConnectionStatus,
-};
+use crate::frame_info::{GameState, PlayerInput};
+use crate::input_queue::InputQueue;
+use crate::network::messages::ConnectionStatus;
+use crate::{Config, Frame, GgrsRequest, InputStatus, PlayerHandle, NULL_FRAME};
 
 /// An [`Arc<Mutex>`] that you can [`save()`]/[`load()`] a `T` to/from. These will be handed to the user as part of a [`GgrsRequest`].
 ///
@@ -28,7 +26,7 @@ impl<T> GameStateCell<T> {
     /// Provides direct access to the `T` that the user previously saved into the cell (if there was
     /// one previously saved), without cloning it.
     ///
-    /// You probably want to use [load()](Self::load) instead to clone the data; this function is
+    /// You probably want to use [`load()`](Self::load) instead to clone the data; this function is
     /// useful only in niche use cases.
     ///
     /// # Example usage
@@ -40,9 +38,7 @@ impl<T> GameStateCell<T> {
     /// let frame_num: Frame = 0;
     ///
     /// // The state of our example game will be just a String, and our game state isn't Clone
-    /// struct MyGameState {
-    ///     player_name: String,
-    /// };
+    /// struct MyGameState { player_name: String };
     ///
     /// // Setup you do when GGRS requests you to save game state
     /// {
@@ -62,15 +58,11 @@ impl<T> GameStateCell<T> {
     /// ```
     ///
     /// If you really, really need mutable access to the `T`, then consider using the aptly named
-    /// [GameStateAccessor::as_mut_dangerous()].
+    /// [`GameStateAccessor::as_mut_dangerous()`].
     pub fn data(&self) -> Option<GameStateAccessor<'_, T>> {
-        if let Ok(mapped_data) =
-            parking_lot::MutexGuard::try_map(self.0.lock(), |state| state.data.as_mut())
-        {
-            return Some(GameStateAccessor(mapped_data));
-        } else {
-            None
-        }
+        parking_lot::MutexGuard::try_map(self.0.lock(), |state| state.data.as_mut())
+            .ok()
+            .map(GameStateAccessor)
     }
 
     pub(crate) fn frame(&self) -> Frame {
@@ -85,7 +77,7 @@ impl<T> GameStateCell<T> {
 impl<T: Clone> GameStateCell<T> {
     /// Loads a `T` that the user previously saved into this cell, by cloning the `T`.
     ///
-    /// See also [data()](Self::data) if you want a reference to the `T` without cloning it.
+    /// See also [`data()`](Self::data) if you want a reference to the `T` without cloning it.
     pub fn load(&self) -> Option<T> {
         let data = self.data()?;
         Some(data.clone())
@@ -114,28 +106,28 @@ impl<T> std::fmt::Debug for GameStateCell<T> {
     }
 }
 
-/// A read-only accessor for the `T` that the user previously saved into a [GameStateCell].
+/// A read-only accessor for the `T` that the user previously saved into a [`GameStateCell`].
 ///
-/// You can use [deref()](Deref::deref) to access the `T` without cloning it; see
-/// [GameStateCell::data()](GameStateCell::data) for a usage example.
+/// You can use [`deref()`](Deref::deref) to access the `T` without cloning it; see
+/// [`GameStateCell::data()`](GameStateCell::data) for a usage example.
 ///
 /// This type exists to A) hide the type of the lock guard that allows thread-safe access to the
 ///  saved `T` so that it does not form part of GGRS API and B) make dangerous mutable access to the
-///  `T` very explicit (see [as_mut_dangerous()](Self::as_mut_dangerous)).
+///  `T` very explicit (see [`as_mut_dangerous()`](Self::as_mut_dangerous)).
 pub struct GameStateAccessor<'c, T>(MappedMutexGuard<'c, T>);
 
-impl<'c, T> Deref for GameStateAccessor<'c, T> {
+impl<T> Deref for GameStateAccessor<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl<'c, T> GameStateAccessor<'c, T> {
-    /// Get mutable access to the `T` that the user previously saved into a [GameStateCell].
+impl<T> GameStateAccessor<'_, T> {
+    /// Get mutable access to the `T` that the user previously saved into a [`GameStateCell`].
     ///
-    /// You probably do not need this! It's safer to use [Self::deref()](Deref::deref) instead;
-    /// see [GameStateCell::data()](GameStateCell::data) for a usage example.
+    /// You probably do not need this! It's safer to use [`Self::deref()`](Deref::deref) instead;
+    /// see [`GameStateCell::data()`](GameStateCell::data) for a usage example.
     ///
     /// **Danger**: the underlying `T` must _not_ be modified in any way that affects (or may ever
     /// in future affect) game logic. If this invariant is violated, you will almost certainly get
@@ -206,18 +198,28 @@ impl<T: Config> SyncLayer<T> {
     }
 
     pub(crate) fn advance_frame(&mut self) {
-        self.current_frame += 1;
+        // Saturating here keeps a very long-running session from wrapping the
+        // frame counter into negative values; callers should end the match
+        // long before i32::MAX.
+        self.current_frame = self.current_frame.saturating_add(1);
     }
 
     pub(crate) fn save_current_state(&mut self) -> GgrsRequest<T> {
         self.last_saved_frame = self.current_frame;
         let cell = self.saved_states.get_cell(self.current_frame);
-        GgrsRequest::SaveGameState { cell, frame: self.current_frame }
+        GgrsRequest::SaveGameState {
+            cell,
+            frame: self.current_frame,
+        }
     }
 
-    pub(crate) fn set_frame_delay(&mut self, player_handle: PlayerHandle, delay: usize) {
+    pub(crate) fn set_frame_delay(
+        &mut self,
+        player_handle: PlayerHandle,
+        delay: usize,
+    ) -> Vec<PlayerInput<T::Input>> {
         assert!(player_handle < self.num_players as PlayerHandle);
-        self.input_queues[player_handle].set_frame_delay(delay);
+        self.input_queues[player_handle].set_frame_delay(delay)
     }
 
     pub(crate) fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
@@ -250,8 +252,8 @@ impl<T: Config> SyncLayer<T> {
         );
         assert!(
             frame_to_load >= self.current_frame - self.max_prediction as i32,
-            "cannot load frame outside of prediction window; (frame to load is {}, current frame \
-             is {}, max prediction is {})",
+            "cannot load frame outside of prediction window; \
+            (frame to load is {}, current frame is {}, max prediction is {})",
             frame_to_load,
             self.current_frame,
             self.max_prediction
@@ -261,7 +263,10 @@ impl<T: Config> SyncLayer<T> {
         assert_eq!(cell.0.lock().frame, frame_to_load);
         self.current_frame = frame_to_load;
 
-        GgrsRequest::LoadGameState { cell, frame: frame_to_load }
+        GgrsRequest::LoadGameState {
+            cell,
+            frame: frame_to_load,
+        }
     }
 
     /// Adds local input to the corresponding input queue. Checks if the prediction threshold has been reached. Returns the frame number where the input is actually added to.
@@ -282,8 +287,13 @@ impl<T: Config> SyncLayer<T> {
         &mut self,
         player_handle: PlayerHandle,
         input: PlayerInput<T::Input>,
-    ) {
-        self.input_queues[player_handle].add_input(input);
+    ) -> Frame {
+        self.input_queues[player_handle].add_input(input)
+    }
+
+    /// Returns the newest input actually stored for a player.
+    pub(crate) fn last_added_frame(&self, player_handle: PlayerHandle) -> Frame {
+        self.input_queues[player_handle].last_added_frame()
     }
 
     /// Returns inputs for all players for the current frame of the sync layer. If there are none for a specific player, return predictions.
@@ -323,9 +333,8 @@ impl<T: Config> SyncLayer<T> {
     pub(crate) fn set_last_confirmed_frame(&mut self, mut frame: Frame, sparse_saving: bool) {
         // don't set the last confirmed frame after the first incorrect frame before a rollback has happened
         let mut first_incorrect: Frame = NULL_FRAME;
-        for handle in 0..self.num_players {
-            first_incorrect =
-                std::cmp::max(first_incorrect, self.input_queues[handle].first_incorrect_frame());
+        for queue in self.input_queues.iter().take(self.num_players) {
+            first_incorrect = std::cmp::max(first_incorrect, queue.first_incorrect_frame());
         }
 
         // if sparse saving option is turned on, don't set the last confirmed frame after the last saved frame
@@ -341,16 +350,16 @@ impl<T: Config> SyncLayer<T> {
 
         self.last_confirmed_frame = frame;
         if self.last_confirmed_frame > 0 {
-            for i in 0..self.num_players {
-                self.input_queues[i].discard_confirmed_frames(frame - 1);
+            for queue in self.input_queues.iter_mut().take(self.num_players) {
+                queue.discard_confirmed_frames(frame - 1);
             }
         }
     }
 
     /// Finds the earliest incorrect frame detected by the individual input queues
     pub(crate) fn check_simulation_consistency(&self, mut first_incorrect: Frame) -> Frame {
-        for handle in 0..self.num_players {
-            let incorrect = self.input_queues[handle].first_incorrect_frame();
+        for queue in self.input_queues.iter().take(self.num_players) {
+            let incorrect = queue.first_incorrect_frame();
             if incorrect != NULL_FRAME
                 && (first_incorrect == NULL_FRAME || incorrect < first_incorrect)
             {
@@ -364,7 +373,32 @@ impl<T: Config> SyncLayer<T> {
     pub(crate) fn saved_state_by_frame(&self, frame: Frame) -> Option<GameStateCell<T::State>> {
         let cell = self.saved_states.get_cell(frame);
 
-        if cell.0.lock().frame == frame { Some(cell) } else { None }
+        if cell.0.lock().frame == frame {
+            Some(cell)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the latest saved state whose frame falls within the given inclusive range.
+    pub(crate) fn latest_saved_state_in_range(
+        &self,
+        start: Frame,
+        end: Frame,
+    ) -> Option<GameStateCell<T::State>> {
+        if start > end {
+            return None;
+        }
+
+        self.saved_states
+            .states
+            .iter()
+            .filter_map(|cell| {
+                let frame = cell.frame();
+                (frame >= start && frame <= end).then_some((frame, cell.clone()))
+            })
+            .max_by_key(|(frame, _)| *frame)
+            .map(|(_, cell)| cell)
     }
 
     /// Returns the latest saved frame
@@ -385,12 +419,10 @@ impl<T: Config> SyncLayer<T> {
 #[cfg(test)]
 mod sync_layer_tests {
 
-    use std::net::SocketAddr;
-
-    use serde::{Deserialize, Serialize};
-
     use super::*;
     use crate::PredictRepeatLast;
+    use serde::{Deserialize, Serialize};
+    use std::net::SocketAddr;
 
     #[repr(C)]
     #[derive(Copy, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -405,6 +437,74 @@ mod sync_layer_tests {
         type InputPredictor = PredictRepeatLast;
         type State = u8;
         type Address = SocketAddr;
+    }
+
+    // GameStateCell tests
+
+    #[test]
+    fn test_cell_default_frame_is_null() {
+        let cell = GameStateCell::<u8>::default();
+        assert_eq!(cell.frame(), NULL_FRAME);
+    }
+
+    #[test]
+    fn test_cell_save_and_frame() {
+        let cell = GameStateCell::<u8>::default();
+        cell.save(5, Some(42u8), None);
+        assert_eq!(cell.frame(), 5);
+    }
+
+    #[test]
+    fn test_cell_save_and_checksum() {
+        let cell = GameStateCell::<u8>::default();
+        cell.save(1, Some(0u8), Some(0xDEADBEEF));
+        assert_eq!(cell.checksum(), Some(0xDEADBEEF));
+    }
+
+    #[test]
+    fn test_cell_data_returns_none_before_save() {
+        let cell = GameStateCell::<u8>::default();
+        assert!(cell.data().is_none());
+    }
+
+    #[test]
+    fn test_cell_data_returns_some_after_save() {
+        let cell = GameStateCell::<u8>::default();
+        cell.save(1, Some(99u8), None);
+        let accessor = cell.data().expect("should have data");
+        assert_eq!(*accessor, 99u8);
+    }
+
+    #[test]
+    fn test_cell_load_clones_value() {
+        let cell = GameStateCell::<u8>::default();
+        cell.save(1, Some(77u8), None);
+        assert_eq!(cell.load(), Some(77u8));
+    }
+
+    #[test]
+    fn test_cell_clone_shares_state() {
+        let cell = GameStateCell::<u8>::default();
+        let clone = cell.clone();
+        cell.save(3, Some(55u8), None);
+        // clone shares the Arc, so it should see the saved state
+        assert_eq!(clone.frame(), 3);
+        assert_eq!(clone.load(), Some(55u8));
+    }
+
+    // SyncLayer tests
+
+    #[test]
+    fn test_rejected_remote_input_returns_null_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        assert_eq!(
+            sync_layer.add_remote_input(0, PlayerInput::new(0, TestInput { inp: 1 })),
+            0
+        );
+        assert_eq!(
+            sync_layer.add_remote_input(0, PlayerInput::new(1000, TestInput { inp: 2 })),
+            NULL_FRAME
+        );
     }
 
     #[test]
@@ -438,5 +538,169 @@ mod sync_layer_tests {
 
             sync_layer.advance_frame();
         }
+    }
+
+    fn make_connect_status(n: usize) -> Vec<ConnectionStatus> {
+        vec![ConnectionStatus::default(); n]
+    }
+
+    #[test]
+    fn test_advance_frame_saturates_at_frame_limit() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        sync_layer.current_frame = Frame::MAX;
+        sync_layer.advance_frame();
+        assert_eq!(sync_layer.current_frame(), Frame::MAX);
+    }
+
+    #[test]
+    fn test_advance_frame_increments_current_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        assert_eq!(sync_layer.current_frame(), 0);
+        sync_layer.advance_frame();
+        assert_eq!(sync_layer.current_frame(), 1);
+    }
+
+    #[test]
+    fn test_save_current_state_updates_last_saved_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        let req = sync_layer.save_current_state();
+        assert_eq!(sync_layer.last_saved_frame(), 0);
+        // fulfill the save request so the cell contains frame 0
+        if let GgrsRequest::SaveGameState { cell, frame } = req {
+            cell.save(frame, Some(0u8), None);
+        }
+    }
+
+    #[test]
+    fn test_saved_state_by_frame_returns_none_before_save() {
+        let sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        assert!(sync_layer.saved_state_by_frame(0).is_none());
+    }
+
+    #[test]
+    fn test_saved_state_by_frame_returns_some_after_save() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        let req = sync_layer.save_current_state();
+        if let GgrsRequest::SaveGameState { cell, frame } = req {
+            cell.save(frame, Some(7u8), None);
+        }
+        assert!(sync_layer.saved_state_by_frame(0).is_some());
+    }
+
+    #[test]
+    fn test_latest_saved_state_in_range_returns_latest_matching_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        for target_frame in [0, 4, 7] {
+            while sync_layer.current_frame() < target_frame {
+                sync_layer.advance_frame();
+            }
+
+            let req = sync_layer.save_current_state();
+            if let GgrsRequest::SaveGameState { cell, frame } = req {
+                cell.save(frame, Some(frame as u8), None);
+            }
+        }
+
+        let cell = sync_layer.latest_saved_state_in_range(1, 6).unwrap();
+        assert_eq!(cell.frame(), 4);
+
+        let cell = sync_layer.latest_saved_state_in_range(0, 3).unwrap();
+        assert_eq!(cell.frame(), 0);
+
+        assert!(sync_layer.latest_saved_state_in_range(1, 3).is_none());
+    }
+
+    #[test]
+    fn test_load_frame_rewinds_current_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        // save frame 0
+        let req = sync_layer.save_current_state();
+        if let GgrsRequest::SaveGameState { cell, frame } = req {
+            cell.save(frame, Some(0u8), None);
+        }
+        // advance to frame 3
+        sync_layer.advance_frame();
+        sync_layer.advance_frame();
+        sync_layer.advance_frame();
+        assert_eq!(sync_layer.current_frame(), 3);
+        // load frame 0
+        let _req = sync_layer.load_frame(0);
+        assert_eq!(sync_layer.current_frame(), 0);
+    }
+
+    #[test]
+    fn test_check_simulation_consistency_no_mismatch() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(2, 8);
+        let connect_status = make_connect_status(2);
+        for i in 0..5 {
+            let inp = PlayerInput::new(i, TestInput { inp: i as u8 });
+            sync_layer.add_remote_input(0, inp);
+            sync_layer.add_remote_input(1, inp);
+            sync_layer.synchronized_inputs(&connect_status);
+            sync_layer.advance_frame();
+        }
+        assert_eq!(
+            sync_layer.check_simulation_consistency(NULL_FRAME),
+            NULL_FRAME
+        );
+    }
+
+    #[test]
+    fn test_check_simulation_consistency_finds_mismatch() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        // Add frame 0, then request frame 1 to trigger a prediction
+        sync_layer.add_remote_input(0, PlayerInput::new(0, TestInput { inp: 5 }));
+        let connect_status = make_connect_status(1);
+        sync_layer.synchronized_inputs(&connect_status); // requests frame 0
+        sync_layer.advance_frame();
+        sync_layer.synchronized_inputs(&connect_status); // requests frame 1 → prediction
+                                                         // Now add real frame 1 (player 0) with a different value to cause a mismatch
+        sync_layer.add_remote_input(0, PlayerInput::new(1, TestInput { inp: 99 }));
+        assert_eq!(sync_layer.check_simulation_consistency(NULL_FRAME), 1);
+    }
+
+    #[test]
+    fn test_set_last_confirmed_frame_updates_last_confirmed() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        for i in 0..10 {
+            sync_layer.add_remote_input(0, PlayerInput::new(i, TestInput { inp: i as u8 }));
+            sync_layer.advance_frame();
+        }
+        sync_layer.set_last_confirmed_frame(5, false);
+        assert_eq!(sync_layer.last_confirmed_frame(), 5);
+    }
+
+    #[test]
+    fn test_set_last_confirmed_frame_sparse_saving_caps_at_last_saved() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        // save frame 0
+        let req = sync_layer.save_current_state();
+        if let GgrsRequest::SaveGameState { cell, frame } = req {
+            cell.save(frame, Some(0u8), None);
+        }
+        // advance several frames without saving
+        for i in 0..5 {
+            sync_layer.add_remote_input(0, PlayerInput::new(i, TestInput { inp: 0 }));
+            sync_layer.advance_frame();
+        }
+        // with sparse_saving=true, confirmed frame should be capped at last_saved_frame (0)
+        sync_layer.set_last_confirmed_frame(4, true);
+        assert_eq!(sync_layer.last_confirmed_frame(), 0);
+    }
+
+    #[test]
+    fn test_disconnected_player_returns_default_input() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(2, 8);
+        let mut connect_status = make_connect_status(2);
+        // mark player 1 as disconnected before frame 0
+        connect_status[1].disconnected = true;
+        connect_status[1].last_frame = -1;
+        // provide input only for player 0
+        sync_layer.add_remote_input(0, PlayerInput::new(0, TestInput { inp: 42 }));
+
+        let inputs = sync_layer.synchronized_inputs(&connect_status);
+        assert_eq!(inputs[0].1, InputStatus::Confirmed);
+        assert_eq!(inputs[1].1, InputStatus::Disconnected);
+        assert_eq!(inputs[1].0.inp, 0); // default
     }
 }

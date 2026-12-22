@@ -1,11 +1,10 @@
 mod ex_game;
 
-use std::net::SocketAddr;
-
 use ex_game::{GGRSConfig, Game};
-use ggrs::{PlayerType, SessionBuilder, UdpNonBlockingSocket};
+use ggrs::{PlayerType, SessionBuilder, SessionState, UdpNonBlockingSocket};
 use instant::{Duration, Instant};
 use macroquad::prelude::*;
+use std::net::SocketAddr;
 use structopt::StructOpt;
 
 const FPS: f64 = 60.0;
@@ -36,7 +35,9 @@ struct Opt {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // configure logging: output ggrs and example game logs to standard out
     tracing::subscriber::set_global_default(
-        tracing_subscriber::FmtSubscriber::builder().with_max_level(tracing::Level::DEBUG).finish(),
+        tracing_subscriber::FmtSubscriber::builder()
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
     )
     .expect("setting up tracing subscriber failed");
     // forward logs from log crate to the tracing subscriber (allows seeing macroquad logs)
@@ -49,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // create a GGRS session
     let mut sess_build = SessionBuilder::<GGRSConfig>::new()
-        .with_num_players(num_players)
+        .with_num_players(num_players)?
         // (optional) exchange and validate state checksums
         .with_desync_detection_mode(ggrs::DesyncDetection::On { interval: 100 })
         // (optional) set expected update frequency
@@ -83,11 +84,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // start the GGRS session
-    info!("binding to port");
     let socket = UdpNonBlockingSocket::bind_to_port(opt.local_port)?;
-    info!("binding to port done");
     let mut sess = sess_build.start_p2p_session(socket)?;
-    info!("session created");
 
     // Create a new box game
     let mut game = Game::new(num_players);
@@ -121,16 +119,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // if enough time is accumulated, we run a frame
         while accumulator.as_secs_f64() > fps_delta {
             // decrease accumulator
-            accumulator = accumulator.saturating_sub(Duration::from_secs_f64(fps_delta));
+            let frame_duration = Duration::from_secs_f64(fps_delta);
+            accumulator = accumulator.saturating_sub(frame_duration);
 
-            // add input for all local  players
-            for handle in sess.local_player_handles() {
-                sess.add_local_input(handle, game.local_input(handle))?;
-            }
+            // frames are only happening if the sessions are synchronized
+            if sess.current_state() == SessionState::Running {
+                // add input for all local  players
+                for handle in sess.local_player_handles() {
+                    sess.add_local_input(handle, game.local_input(handle))?;
+                }
 
-            match sess.advance_frame() {
-                Ok(requests) => game.handle_requests(requests, sess.in_lockstep_mode()),
-                Err(e) => return Err(Box::new(e)),
+                match sess.advance_frame() {
+                    Ok(requests) => {
+                        if requests.is_empty() && sess.in_lockstep_mode() {
+                            accumulator = accumulator.saturating_add(frame_duration);
+                            break;
+                        }
+                        game.handle_requests(requests);
+                    }
+                    Err(e) => return Err(Box::new(e)),
+                }
             }
         }
 
