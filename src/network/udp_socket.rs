@@ -3,7 +3,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
 };
 
-use bincode::Options as _;
 use tracing::warn;
 
 use crate::{network::messages::Message, NonBlockingSocket};
@@ -22,7 +21,9 @@ const IDEAL_MAX_UDP_PACKET_SIZE: usize = 508;
 #[derive(Debug)]
 pub struct UdpNonBlockingSocket {
     socket: UdpSocket,
-    buffer: [u8; RECV_BUFFER_SIZE],
+    // recv_from can silently truncate a datagram to the buffer length. The extra byte
+    // distinguishes an oversized datagram from a valid one of exactly RECV_BUFFER_SIZE bytes.
+    buffer: [u8; RECV_BUFFER_SIZE + 1],
 }
 
 impl UdpNonBlockingSocket {
@@ -47,7 +48,7 @@ impl UdpNonBlockingSocket {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
-            buffer: [0; RECV_BUFFER_SIZE],
+            buffer: [0; RECV_BUFFER_SIZE + 1],
         })
     }
 
@@ -62,7 +63,7 @@ impl UdpNonBlockingSocket {
 
 impl NonBlockingSocket<SocketAddr> for UdpNonBlockingSocket {
     fn send_to(&mut self, msg: &Message, addr: &SocketAddr) {
-        let buf = match bincode::serialize(msg) {
+        let buf = match postcard::to_allocvec(msg) {
             Ok(buf) => buf,
             Err(err) => {
                 warn!("Failed to serialize UDP packet to {addr}: {err}");
@@ -101,13 +102,10 @@ impl NonBlockingSocket<SocketAddr> for UdpNonBlockingSocket {
         loop {
             match self.socket.recv_from(&mut self.buffer) {
                 Ok((number_of_bytes, src_addr)) => {
-                    assert!(number_of_bytes <= RECV_BUFFER_SIZE);
-                    // Bound allocations: a malicious datagram can declare huge
-                    // string/vector lengths before the payload is read.
-                    let decoder = bincode::DefaultOptions::new()
-                        .with_fixint_encoding()
-                        .with_limit(RECV_BUFFER_SIZE as u64);
-                    if let Ok(msg) = decoder.deserialize(&self.buffer[0..number_of_bytes]) {
+                    if number_of_bytes > RECV_BUFFER_SIZE {
+                        continue;
+                    }
+                    if let Ok((msg, [])) = postcard::take_from_bytes(&self.buffer[..number_of_bytes]) {
                         received_messages.push((src_addr, msg));
                     }
                 }

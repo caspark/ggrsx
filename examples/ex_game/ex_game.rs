@@ -90,7 +90,7 @@ impl Game {
     // creating a checksum here is only relevant for SyncTestSessions
     fn save_game_state(&mut self, cell: GameStateCell<State>, frame: Frame) {
         assert_eq!(self.game_state.frame, frame);
-        let buffer = bincode::serialize(&self.game_state).unwrap();
+        let buffer = postcard::to_allocvec(&self.game_state).unwrap();
         let checksum = fletcher16(&buffer) as u128;
         cell.save(frame, Some(self.game_state.clone()), Some(checksum));
     }
@@ -106,7 +106,7 @@ impl Game {
 
         // remember checksum to render it later
         // it is very inefficient to serialize the gamestate here just for the checksum
-        let buffer = bincode::serialize(&self.game_state).unwrap();
+        let buffer = postcard::to_allocvec(&self.game_state).unwrap();
         let checksum = fletcher16(&buffer) as u64;
         self.last_checksum = (self.game_state.frame, checksum);
         if self.game_state.frame % CHECKSUM_PERIOD == 0 {

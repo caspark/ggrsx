@@ -347,6 +347,9 @@ pub trait Config: 'static + Send + Sync {
     ///
     /// The implementation of [Default] is used for representing "no input" for
     /// a player, including when a player is disconnected.
+    ///
+    /// Postcard decodes inputs from untrusted packets. Bound collections in the input
+    /// type, including nested collections. A byte limit does not bound allocations.
     type Input: Clone + PartialEq + Default + Serialize + DeserializeOwned + Send + Sync;
 
     /// How GGRS should predict the next input for a player when their input hasn't arrived yet.
@@ -383,14 +386,14 @@ pub trait Config: 'static + Send + Sync {
 ///
 /// impl NonBlockingSocket<PeerId> for MatchboxSocket {
 ///     fn send_to(&mut self, msg: &Message, addr: &PeerId) {
-///         let encoded = bincode::serialize(msg).expect("serialization failed");
+///         let encoded = postcard::to_allocvec(msg).expect("serialization failed");
 ///         self.0.send(encoded.into(), *addr);
 ///     }
 ///
 ///     fn receive_all_messages(&mut self) -> Vec<(PeerId, Message)> {
-///         self.0.receive()
+///         self.0.receive().into_iter()
 ///             .filter_map(|(peer, packet)| {
-///                 let msg = bincode::deserialize(&packet).ok()?;
+///                 let (msg, []) = postcard::take_from_bytes(&packet).ok()? else { return None };
 ///                 Some((peer, msg))
 ///             })
 ///             .collect()
@@ -423,6 +426,9 @@ pub trait Config: 'static {
     ///
     /// The implementation of [Default] is used for representing "no input" for
     /// a player, including when a player is disconnected.
+    ///
+    /// Postcard decodes inputs from untrusted packets. Bound collections in the input
+    /// type, including nested collections. A byte limit does not bound allocations.
     type Input: Clone + PartialEq + Default + Serialize + DeserializeOwned;
 
     /// How GGRS should predict the next input for a player when their input hasn't arrived yet.
@@ -459,14 +465,14 @@ pub trait Config: 'static {
 ///
 /// impl NonBlockingSocket<PeerId> for MatchboxSocket {
 ///     fn send_to(&mut self, msg: &Message, addr: &PeerId) {
-///         let encoded = bincode::serialize(msg).expect("serialization failed");
+///         let encoded = postcard::to_allocvec(msg).expect("serialization failed");
 ///         self.0.send(encoded.into(), *addr);
 ///     }
 ///
 ///     fn receive_all_messages(&mut self) -> Vec<(PeerId, Message)> {
-///         self.0.receive()
+///         self.0.receive().into_iter()
 ///             .filter_map(|(peer, packet)| {
-///                 let msg = bincode::deserialize(&packet).ok()?;
+///                 let (msg, []) = postcard::take_from_bytes(&packet).ok()? else { return None };
 ///                 Some((peer, msg))
 ///             })
 ///             .collect()

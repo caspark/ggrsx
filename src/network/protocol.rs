@@ -1,5 +1,3 @@
-use bincode::Options as _;
-
 use crate::frame_info::PlayerInput;
 use crate::network::compression::{decode, encode};
 use crate::network::messages::{
@@ -67,14 +65,9 @@ pub(crate) struct InputBytes {
 }
 
 impl InputBytes {
-    fn zeroed<T: Config>(num_players: usize) -> Self {
-        let input_size =
-            bincode::serialized_size(&T::Input::default()).expect("input serialization failed");
-        let size = (input_size as usize) * num_players;
-        Self {
-            frame: NULL_FRAME,
-            bytes: vec![0; size],
-        }
+    fn blank() -> Self {
+        // Delta coding treats bytes past the end of the reference as zero
+        Self { frame: NULL_FRAME, bytes: Vec::new() }
     }
 
     pub(crate) fn from_inputs<T: Config>(
@@ -91,8 +84,7 @@ impl InputBytes {
                     frame = input.frame;
                 }
 
-                bincode::serialize_into(&mut bytes, &input.input)
-                    .expect("input serialization failed");
+                bytes = postcard::to_extend(&input.input, bytes).expect("input serialization failed");
             }
         }
         Self { frame, bytes }
@@ -105,27 +97,18 @@ impl InputBytes {
         if num_players == 0 {
             return Err("packet has no player inputs to decode".to_owned());
         }
-        if !self.bytes.len().is_multiple_of(num_players) {
-            return Err(format!(
-                "input byte length {} is not divisible by player count {num_players}",
-                self.bytes.len()
-            ));
-        }
 
-        let mut player_inputs = Vec::new();
-        let size = self.bytes.len() / num_players;
+        // Even two integers of the same type can have different Postcard lengths
+        let mut remaining = self.bytes.as_slice();
+        let mut player_inputs = Vec::with_capacity(num_players);
         for p in 0..num_players {
-            let start = p * size;
-            let end = start + size;
-            let player_byte_slice = &self.bytes[start..end];
-            // Each slice must contain exactly one input
-            let decoder = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .with_limit(player_byte_slice.len() as u64);
-            let input: T::Input = decoder
-                .deserialize(player_byte_slice)
+            let (input, rest) = postcard::take_from_bytes(remaining)
                 .map_err(|e| format!("failed to deserialize input for player {p}: {e}"))?;
             player_inputs.push(PlayerInput::new(self.frame, input));
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return Err(format!("{} trailing input bytes", remaining.len()));
         }
         Ok(player_inputs)
     }
@@ -223,12 +206,10 @@ impl<T: Config> PartialEq for UdpProtocol<T> {
 }
 
 impl<T: Config> UdpProtocol<T> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mut handles: Vec<PlayerHandle>,
         peer_addr: T::Address,
         num_players: usize,
-        local_players: usize,
         disconnect_timeout: Duration,
         disconnect_notify_start: Duration,
         fps: usize,
@@ -240,7 +221,6 @@ impl<T: Config> UdpProtocol<T> {
         }
 
         handles.sort_unstable();
-        let recv_player_num = handles.len();
 
         // peer connection status
         let mut peer_connect_status = Vec::new();
@@ -250,7 +230,7 @@ impl<T: Config> UdpProtocol<T> {
 
         // received input history
         let mut recv_inputs = HashMap::new();
-        recv_inputs.insert(NULL_FRAME, InputBytes::zeroed::<T>(recv_player_num));
+        recv_inputs.insert(NULL_FRAME, InputBytes::blank());
 
         Self {
             num_players,
@@ -281,7 +261,7 @@ impl<T: Config> UdpProtocol<T> {
 
             // input compression
             pending_output: VecDeque::with_capacity(PENDING_OUTPUT_SIZE),
-            last_acked_input: InputBytes::zeroed::<T>(local_players),
+            last_acked_input: InputBytes::blank(),
             recv_inputs,
             last_recv_frame: NULL_FRAME,
 
@@ -927,34 +907,37 @@ mod protocol_tests {
         type Address = SocketAddr;
     }
 
-    /// A Copy input with a deliberately fallible, allocating deserializer, used
-    /// to verify that per-player decoding is bounded.
-    #[derive(Copy, Clone, PartialEq, Default)]
-    struct AllocInput(u8);
-
-    impl Serialize for AllocInput {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            serializer.serialize_u8(self.0)
-        }
-    }
+    #[derive(Clone, PartialEq, Default, Serialize)]
+    struct AllocInput(Vec<u8>);
 
     impl<'de> Deserialize<'de> for AllocInput {
         fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
         where
             D: serde::Deserializer<'de>,
         {
-            let bytes = Vec::<u8>::deserialize(deserializer)?;
-            Ok(Self(bytes.first().copied().unwrap_or(0)))
+            struct CheckLengthHint;
+
+            impl<'de> serde::de::Visitor<'de> for CheckLengthHint {
+                type Value = AllocInput;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a byte sequence")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<AllocInput, A::Error> {
+                    // An error after Vec reserves space for a bogus length is too late
+                    assert_eq!(seq.size_hint(), None, "truncated sequence must not hint a capacity");
+                    Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(seq)).map(AllocInput)
+                }
+            }
+            deserializer.deserialize_seq(CheckLengthHint)
         }
     }
 
     struct AllocConfig;
 
     impl Config for AllocConfig {
-        type Input = AllocInput;
+        type Input = Vec<AllocInput>;
         type InputPredictor = PredictRepeatLast;
         type State = ();
         type Address = SocketAddr;
@@ -969,7 +952,6 @@ mod protocol_tests {
             handles,
             localhost(9000),
             num_players,
-            1,
             Duration::from_millis(2000),
             Duration::from_millis(500),
             60,
@@ -1033,8 +1015,8 @@ mod protocol_tests {
     fn per_player_input_decode_is_bounded() {
         let input = InputBytes {
             frame: 0,
-            // A Vec length prefix of u64::MAX with no payload.
-            bytes: u64::MAX.to_le_bytes().to_vec(),
+            // One outer element, then an excessive nested length with no payload
+            bytes: postcard::to_allocvec(&(1usize, usize::MAX)).unwrap(),
         };
         assert!(input.to_player_inputs::<AllocConfig>(1).is_err());
     }
@@ -1155,7 +1137,7 @@ mod protocol_tests {
     #[test]
     fn input_packet_without_reference_frame_is_ignored() {
         let mut protocol = running_protocol(vec![0], 2);
-        let frame_zero = bincode::serialize(&TestInput { inp: 7 }).unwrap();
+        let frame_zero = test_input(7);
         protocol.recv_inputs.insert(
             0,
             InputBytes {
@@ -1184,7 +1166,7 @@ mod protocol_tests {
     }
 
     fn test_input(inp: u8) -> Vec<u8> {
-        bincode::serialize(&TestInput { inp }).unwrap()
+        postcard::to_allocvec(&TestInput { inp }).unwrap()
     }
 
     #[test]
@@ -1334,20 +1316,24 @@ mod protocol_tests {
     fn input_packet_with_wrong_player_byte_shape_is_dropped() {
         let mut protocol = running_protocol(vec![0, 1], 2);
         let blank = blank_input(&protocol);
-        let decoded_inputs = [vec![1_u8]];
-        let encoded = encode(&blank, decoded_inputs.iter());
-        let msg = input_message(Input {
-            peer_connect_status: vec![ConnectionStatus::default(); 2],
-            disconnect_requested: false,
-            start_frame: 0,
-            ack_frame: NULL_FRAME,
-            base_frame: NULL_FRAME,
-            bytes: encoded,
-        });
+        protocol.pending_output.push_back(InputBytes { frame: 0, bytes: test_input(0) });
 
-        protocol.handle_message(&msg);
+        // A missing or extra player in the second frame must invalidate the entire batch
+        for invalid in [vec![1], vec![1, 2, 3]] {
+            let decoded_inputs = [vec![1, 2], invalid];
+            let msg = input_message(Input {
+                peer_connect_status: vec![ConnectionStatus::default(); 2],
+                start_frame: 0,
+                ack_frame: 0,
+                bytes: encode(&blank, decoded_inputs.iter()),
+                ..Input::default()
+            });
 
-        assert_eq!(protocol.last_recv_frame, NULL_FRAME);
-        assert!(protocol.event_queue.is_empty());
+            protocol.handle_message(&msg);
+
+            assert_eq!(protocol.last_recv_frame, NULL_FRAME);
+            assert_eq!(protocol.pending_output.len(), 1);
+            assert!(protocol.event_queue.is_empty());
+        }
     }
 }

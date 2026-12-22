@@ -338,7 +338,6 @@ mod tests {
             vec![0],
             addr,
             1,
-            1,
             Duration::from_millis(2000),
             Duration::from_millis(500),
             60,

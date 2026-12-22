@@ -585,7 +585,8 @@ fn test_input_delay_change_with_multiple_local_players() -> Result<(), GgrsError
         sess2.poll_remote_clients();
 
         sess1.add_local_input(0, StubInput { inp: i }).unwrap();
-        sess1.add_local_input(1, StubInput { inp: i + 10 }).unwrap();
+        // The two local inputs must occupy different numbers of bytes in the same frame
+        sess1.add_local_input(1, StubInput { inp: i + 128 }).unwrap();
         sess2.add_local_input(2, StubInput { inp: i }).unwrap();
 
         stub1.handle_requests(sess1.advance_frame().unwrap());
@@ -601,7 +602,7 @@ fn test_input_delay_change_with_multiple_local_players() -> Result<(), GgrsError
         sess2.poll_remote_clients();
 
         sess1.add_local_input(0, StubInput { inp: i }).unwrap();
-        sess1.add_local_input(1, StubInput { inp: i + 10 }).unwrap();
+        sess1.add_local_input(1, StubInput { inp: i + 128 }).unwrap();
         sess2.add_local_input(2, StubInput { inp: i }).unwrap();
 
         stub1.handle_requests(sess1.advance_frame().unwrap());

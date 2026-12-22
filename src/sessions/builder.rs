@@ -35,7 +35,6 @@ where
     T: Config,
 {
     num_players: usize,
-    local_players: usize,
     max_prediction: usize,
     /// FPS defines the expected update frequency of this session.
     fps: usize,
@@ -65,7 +64,6 @@ impl<T: Config> SessionBuilder<T> {
     pub fn new() -> Self {
         Self {
             player_reg: PlayerRegistry::new(),
-            local_players: 0,
             num_players: DEFAULT_PLAYERS,
             max_prediction: DEFAULT_MAX_PREDICTION_FRAMES,
             fps: DEFAULT_FPS,
@@ -105,9 +103,6 @@ impl<T: Config> SessionBuilder<T> {
         }
         Self::validate_player_handle(&player_type, player_handle, self.num_players)?;
 
-        if matches!(player_type, PlayerType::Local) {
-            self.local_players += 1;
-        }
         self.player_reg.handles.insert(player_handle, player_type);
         Ok(self)
     }
@@ -381,7 +376,7 @@ impl<T: Config> SessionBuilder<T> {
         for (player_type, handles) in addr_count {
             match player_type {
                 PlayerType::Remote(peer_addr) => {
-                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone(), self.local_players);
+                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone());
                     if self.preconnected_peers {
                         endpoint.start_preconnected();
                     } else {
@@ -390,8 +385,7 @@ impl<T: Config> SessionBuilder<T> {
                     self.player_reg.remotes.insert(peer_addr, endpoint);
                 }
                 PlayerType::Spectator(peer_addr) => {
-                    // The host sends inputs for all players to the spectator
-                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone(), self.num_players);
+                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone());
                     endpoint.synchronize();
                     self.player_reg.spectators.insert(peer_addr, endpoint);
                 }
@@ -428,7 +422,6 @@ impl<T: Config> SessionBuilder<T> {
             (0..self.num_players).collect(),
             host_addr,
             self.num_players,
-            1, //should not matter since the spectator is never sending
             self.disconnect_timeout,
             self.disconnect_notify_start,
             self.fps,
@@ -496,13 +489,11 @@ impl<T: Config> SessionBuilder<T> {
         &self,
         handles: Vec<PlayerHandle>,
         peer_addr: T::Address,
-        local_players: usize,
     ) -> UdpProtocol<T> {
         UdpProtocol::new(
             handles,
             peer_addr,
             self.num_players,
-            local_players,
             self.disconnect_timeout,
             self.disconnect_notify_start,
             self.fps,

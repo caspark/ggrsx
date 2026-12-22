@@ -10,6 +10,7 @@ All peers must use the same wire format. Upstream `main` sends the delta referen
 ## Local changes
 
 - `SessionBuilder::with_preconnected_peers()` skips the UDP handshake for remote players. Direct Connect and Matchbox already establish peer identities before play. The default UDP path and spectators still synchronize.
+- Use Postcard instead of bincode for player inputs and the built-in UDP socket. Each frame contains one value per handle in ascending order. Decode them sequentially because the encoded lengths can differ. An empty initial XOR reference is equivalent to any number of zero bytes.
 - `Config::Input` requires `Clone` but not `Copy`. `InputPredictor` borrows the previous input. Game inputs own variable-size player lists and commands. The queues and sessions move inputs where possible and clone them when they must retain a copy.
 - P2P and sync-test sessions expose `input_delay` and `local_input_for_frame`. Presentation can inspect accepted local inputs without changing prediction state.
 - The codec borrows delta references and decodes checked RLE runs in one pass. It allows 8 MiB of input data plus length prefixes instead of PR #127's 1 MiB stream limit. It checks the frame count during expansion into frames and uses checked slices on 32-bit targets. Keep the variable-size round-trip and arbitrary-byte property tests.
