@@ -1,5 +1,7 @@
 //! Datagram framing and predecessor-relative records. No application or transport types here.
-use super::*;
+use crate::{ClientId, Input, Tick};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
 
 pub const WINDOW: u32 = 128;
 pub const MAX_DECODED: usize = 8 * 1024 * 1024;
@@ -91,15 +93,24 @@ fn decode(base: &[u8], data: &[u8], limit: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+#[derive(Debug)]
+pub(super) struct InputTooLarge;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EncodingError {
+    InvalidInput,
+    InputTooLarge,
+}
+
 pub struct Record {
     bytes: Vec<u8>,
     decoded_len: usize,
 }
 
 impl Record {
-    pub fn new(tick: Tick, base: &[u8], input: &[u8], max: usize) -> Result<Self, Error> {
+    pub fn new(tick: Tick, base: &[u8], input: &[u8], max: usize) -> Result<Self, InputTooLarge> {
         if input.len() > MAX_DECODED {
-            return Err(Error::InputTooLarge);
+            return Err(InputTooLarge);
         }
 
         let encoded = encode(base, input);
@@ -112,7 +123,7 @@ impl Record {
         }
         .bytes();
         if header.len() + bytes.len() + encoded.len() > max {
-            return Err(Error::InputTooLarge);
+            return Err(InputTooLarge);
         }
 
         bytes.extend_from_slice(&encoded);
@@ -133,12 +144,12 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn append(&mut self, values: &[(Tick, impl Serialize)], max: usize) -> Result<(), Error> {
+    pub fn append(&mut self, values: &[(Tick, impl Serialize)], max: usize) -> Result<(), EncodingError> {
         let mut last = None;
         let mut additions = Vec::with_capacity(values.len());
         for (tick, value) in values {
-            let bytes = postcard::to_allocvec(value).map_err(|_| Error::InvalidInput)?;
-            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max)?;
+            let bytes = postcard::to_allocvec(value).map_err(|_| EncodingError::InvalidInput)?;
+            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max).map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
             last = Some(bytes);
             additions.push((*tick, record));
         }
@@ -386,7 +397,7 @@ mod tests {
         );
         assert!(matches!(
             Record::new(start, &[], &bytes, required - 1),
-            Err(Error::InputTooLarge)
+            Err(InputTooLarge)
         ));
     }
 
@@ -443,7 +454,7 @@ mod tests {
         assert!(decode(&[], encoded, MAX_DECODED - 1).is_none());
         assert!(matches!(
             Record::new(Tick(0), &[], &vec![0; MAX_DECODED + 1], 64),
-            Err(Error::InputTooLarge)
+            Err(InputTooLarge)
         ));
     }
 }

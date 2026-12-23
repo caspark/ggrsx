@@ -1,4 +1,5 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 use hegel::{TestCase, generators as gs};
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -227,7 +228,7 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     assert_eq!(s.requested[&Tick(2)], Some(5));
     assert_eq!(
         s.submit_checksum(Tick(2), 0),
-        Err(Error::ReplayMismatch(Tick(2)))
+        Err(ChecksumError::ReplayMismatch(Tick(2)))
     );
 }
 
@@ -293,7 +294,7 @@ fn departure_cannot_revoke_confirmation() {
     );
     assert!(matches!(
         s.advance_tick(|| unreachable!()),
-        Err(Error::HistoryUnavailable)
+        Err(AdvanceError::HistoryUnavailable(Tick(0)))
     ));
 }
 
@@ -341,7 +342,7 @@ fn tick_arithmetic_matches_wide_integers(tc: TestCase) {
         Tick(a).checked_add(b),
         u32::try_from(sum)
             .map(Tick)
-            .map_err(|_| Error::TickExhausted)
+            .map_err(|_| TickExhausted)
     );
 }
 
@@ -365,7 +366,17 @@ fn valid_limits_and_roster(tc: TestCase) {
         && options.max_bytes < 65536
         && options.disconnect_timeout > Duration::from_millis(500);
     if !valid {
-        assert!(matches!(session, Err(Error::InvalidOptions)));
+        let error = session.err().expect("invalid options must reject session creation");
+        match error {
+            SessionCreationError::PredictionWindowTooLarge(ticks) => assert!(ticks > 127),
+            SessionCreationError::ReplayDistanceTooLarge(ticks) => assert!(ticks > 65535),
+            SessionCreationError::ZeroChecksumInterval => assert_eq!(options.checksum_interval, Some(0)),
+            SessionCreationError::InvalidPacketLimits { target_bytes, max_bytes } => {
+                assert!(target_bytes < 64 || target_bytes > max_bytes || max_bytes > 65535);
+            }
+            SessionCreationError::DisconnectTimeoutTooShort(timeout) => assert!(timeout <= Duration::from_millis(500)),
+            SessionCreationError::DuplicateClient(id) => panic!("unexpected duplicate {id:?} in an offline session"),
+        }
         return;
     }
 
@@ -396,7 +407,7 @@ fn sorted_unique_machine_ids(tc: TestCase) {
 
     let result = Session::new(A, reversed, Options::default());
     if expected.len() != ids.len() + 3 {
-        assert!(matches!(result, Err(Error::InvalidClient)));
+        assert!(matches!(result, Err(SessionCreationError::DuplicateClient(_))));
         return;
     }
     let batch = result
@@ -502,7 +513,7 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 
             assert_eq!(
                 s.submit_checksum(Tick(t), 0),
-                Err(Error::UnexpectedChecksum(Tick(t)))
+                Err(ChecksumError::UnexpectedChecksum(Tick(t)))
             );
         }
     }
@@ -636,7 +647,7 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
 
     assert_eq!(s.network_stats(B).unwrap().send_queue_len, expected);
     assert_eq!(s.network_stats(c).unwrap().send_queue_len, sent);
-    assert_eq!(s.set_input_delay(128), Err(Error::InvalidOptions));
+    assert_eq!(s.set_input_delay(128), Err(InvalidInputDelay(128)));
     assert_eq!(s.target_input_delay(), delay);
 }
 
@@ -698,4 +709,97 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
         assert_eq!(batch.inputs[0].clients[1].input, expected);
         assert!(!batch.inputs[0].clients[1].predicted);
     }
+}
+
+#[hegel::test]
+fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
+    let received = tc.draw(gs::integers::<u32>().max_value(127));
+    let confirmed = tc.draw(gs::integers::<u32>().max_value(received));
+    let mut session = new();
+    if received > 0 {
+        session.receive(Duration::ZERO, B, &inputs(0, 0, &vec![1; received as usize]));
+    }
+    for _ in 0..confirmed {
+        session.advance_tick(Byte::default).unwrap().unwrap();
+    }
+    assert_eq!(session.confirmed_until(), Tick(confirmed));
+
+    for client in [A, ClientId(999)] {
+        assert_eq!(session.disconnect(client), Err(NotActivePeer { client }));
+    }
+    assert_eq!(session.disconnect(B), Ok(()));
+    assert_eq!(session.disconnect(B), Err(NotActivePeer { client: B }));
+    assert!(matches!(session.pop_event(), Some(Event::Disconnected(B))));
+    assert!(session.pop_event().is_none());
+
+    for tick in confirmed..=received {
+        let batch = session.advance_tick(Byte::default).unwrap().unwrap();
+        assert_eq!(batch.inputs[0].clients.len(), if tick == received { 1 } else { 2 });
+        assert_eq!(batch.inputs[0].membership_changes.is_empty(), tick != received);
+    }
+}
+
+#[hegel::test]
+fn rejected_delay_preserves_the_previous_target(tc: TestCase) {
+    let mut session = new();
+    let previous = tc.draw(gs::integers::<u32>().max_value(127));
+    session.set_input_delay(previous).unwrap();
+    let invalid = tc.draw(gs::integers::<u32>().min_value(128));
+
+    assert_eq!(session.set_input_delay(invalid), Err(InvalidInputDelay(invalid)));
+    assert_eq!(session.target_input_delay(), previous);
+    assert_eq!(session.input_delay(), previous);
+}
+
+#[test]
+fn a_failed_sample_cannot_be_collected_again() {
+    let mut session = new();
+    session.next = Tick(u32::MAX);
+    session.output.until = session.next;
+    session.peers.get_mut(&B).unwrap().acked = session.next;
+    assert_eq!(session.advance_tick(Byte::default).unwrap_err(), AdvanceError::TickExhausted);
+    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::TickExhausted);
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+struct Unencodable;
+
+impl Serialize for Unencodable {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("test serialization failure"))
+    }
+}
+
+impl Input for Unencodable {
+    fn predict(&self) -> Self {
+        Self
+    }
+
+    fn pad(&self) -> Self {
+        Self
+    }
+
+    fn can_skip(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn serialization_failure_is_terminal_and_publishes_nothing() {
+    let mut session = Session::new(A, [B], Options::default()).unwrap();
+    let failure = session.advance_tick(|| Unencodable).unwrap_err();
+    assert_eq!(failure, AdvanceError::InvalidInput);
+    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), failure);
+    assert!(session.pop_outgoing().is_none());
+    assert!(session.local_input(Tick(0)).is_none());
+}
+
+#[test]
+fn event_overflow_is_not_a_stall() {
+    let mut session = new();
+    for _ in 0..=4096 {
+        session.events.push_back(Event::Resumed(B));
+    }
+
+    assert_eq!(session.advance_tick(|| panic!("sampled")).unwrap_err(), AdvanceError::EventOverflow);
 }

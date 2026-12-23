@@ -121,6 +121,9 @@ async fn play() -> Result<()> {
 
         if Instant::now() >= due {
             let tip = session.next_tick();
+            // This loop submits every requested checksum before the next call.
+            // A missing one is a timeline bug here, so surface it along with
+            // terminal advance failures rather than retrying without a result.
             if let Some(batch) = session.advance_tick(controls)? {
                 timeline.execute(&mut session, batch)?;
             }

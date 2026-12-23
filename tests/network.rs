@@ -220,13 +220,13 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
 
     assert!(matches!(
         s.advance_tick(|| unreachable!()),
-        Err(Error::MissingChecksum(Tick(1)))
+        Err(AdvanceError::MissingChecksum(Tick(1)))
     ));
     s.submit_checksum(Tick(1), 7).unwrap();
 
     assert_eq!(
         s.submit_checksum(Tick(1), 7),
-        Err(Error::UnexpectedChecksum(Tick(1)))
+        Err(ChecksumError::UnexpectedChecksum(Tick(1)))
     );
 
     let batch = s.advance_tick(Pad::default).unwrap().unwrap();
@@ -234,8 +234,9 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
     assert_eq!(batch.start, Tick(0));
     assert_eq!(
         s.submit_checksum(Tick(1), 8),
-        Err(Error::ReplayMismatch(Tick(1)))
+        Err(ChecksumError::ReplayMismatch(Tick(1)))
     );
+    assert_eq!(s.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::ReplayMismatch(Tick(1)));
 }
 
 #[test]
@@ -297,7 +298,7 @@ fn replay_uses_departure_tick_instead_of_current_membership() {
 
 #[test]
 fn ticks_never_wrap() {
-    assert_eq!(Tick(u32::MAX).checked_add(1), Err(Error::TickExhausted));
+    assert_eq!(Tick(u32::MAX).checked_add(1), Err(TickExhausted));
     assert_eq!(Tick(0) - Tick(u32::MAX), -i64::from(u32::MAX));
 }
 

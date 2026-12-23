@@ -119,7 +119,7 @@ fn hard_limit_includes_headers_but_a_single_record_may_exceed_the_target() {
     assert!((65..=256).contains(&packet.bytes.len()));
     assert!(matches!(
         s.advance_tick(|| input(700)),
-        Err(Error::InputTooLarge)
+        Err(AdvanceError::InputTooLarge)
     ));
 }
 
@@ -319,7 +319,7 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
 
     assert!(matches!(
         s.advance_tick(|| oversized),
-        Err(Error::InputTooLarge)
+        Err(AdvanceError::InputTooLarge)
     ));
 
     assert_eq!(s.local_input(Tick(0)), None);
