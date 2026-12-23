@@ -1,13 +1,14 @@
-//! Run two copies: `cargo run --example box_game -- 7000 7001` and
-//! `cargo run --example box_game -- 7001 7000`. Use WASD to move.
-use ggrsx::{ClientId, Input, Options, Session, Tick};
+//! Two local processes, one box each. See examples/README.md for launch commands.
+#[path = "box_game/link.rs"]
+mod link;
+
+use ggrsx::{ClientId, Event, Input, Options, Session, SimulationBatch, Tick, TickInputs};
+use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    net::{SocketAddr, UdpSocket},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::{Duration, Instant}};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Controls {
@@ -36,118 +37,146 @@ fn controls() -> Controls {
     }
 }
 
-#[macroquad::main("ggrsx boxes")]
-async fn main() {
-    let ports: Vec<u16> = std::env::args()
-        .skip(1)
-        .map(|p| p.parse().unwrap())
-        .collect();
-    let local = ClientId(ports[0].into());
-    let remote = ClientId(ports[1].into());
-    let address = SocketAddr::from(([127, 0, 0, 1], ports[1]));
-    let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, ports[0])).unwrap();
-    socket.set_nonblocking(true).unwrap();
+// Integer movement and a fixed playfield keep the simulation independent of
+// window dimensions, rendering speed and which player owns this process.
+#[derive(Clone)]
+struct World(BTreeMap<ClientId, (i32, i32)>);
 
-    let mut session = Session::<Controls>::new(
-        local,
-        [remote],
-        Options {
-            checksum_interval: Some(60),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    session.set_input_delay(3).unwrap();
+impl World {
+    fn initial(a: ClientId, b: ClientId) -> Self {
+        Self(BTreeMap::from([(a.min(b), (100, 100)), (a.max(b), (300, 100))]))
+    }
 
-    let mut timeline = BTreeMap::from([(Tick(0), BTreeMap::new())]);
-    let mut due = Instant::now();
-    let interval = Duration::from_secs_f64(1. / 60.);
-    let origin = Instant::now();
-
-    loop {
-        let mut buf = [0; 65536];
-        for _ in 0..256 {
-            let (len, from) = match socket.recv_from(&mut buf) {
-                Ok(p) => p,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("{e}"),
-            };
-            if from == address {
-                session.receive(origin.elapsed(), remote, &buf[..len]);
-            }
+    fn step(&mut self, inputs: TickInputs<Controls>) {
+        for ggrsx::MembershipChange::Left(id) in inputs.membership_changes {
+            self.0.remove(&id);
         }
 
-        session.handle_timeout(origin.elapsed());
+        for entry in inputs.clients {
+            let (x, y) = self.0.get_mut(&entry.client).expect("active client has a box");
+            *x = (*x + i32::from(entry.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
+            *y = (*y + i32::from(entry.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
+        }
+    }
 
-        // Replay changes snapshots, but only a new tick consumes wall time.
+    fn checksum(&self) -> u128 {
+        self.0.iter().fold(0u128, |h, (id, &(x, y))| {
+            h.wrapping_mul(31) ^ ((id.0 as u128) << 64) ^ ((x as u128) << 32) ^ y as u128
+        })
+    }
+}
+
+struct Timeline(BTreeMap<Tick, World>);
+
+impl Timeline {
+    fn execute(&mut self, session: &mut Session<Controls>, batch: SimulationBatch<Controls>) -> Result<()> {
+        // Snapshot N precedes input N. Restore once and replace every affected
+        // result, including any speculative checksums requested again.
+        let mut tick = batch.start;
+        let mut world = self.0.get(&tick).ok_or("Missing rollback snapshot")?.clone();
+        for inputs in batch.inputs {
+            world.step(inputs);
+            tick = tick.checked_add(1)?;
+            if session.needs_checksum(tick) {
+                session.submit_checksum(tick, world.checksum())?;
+            }
+            self.0.insert(tick, world.clone());
+        }
+
+        self.0.retain(|&t, _| tick - t <= session.rollback_need() as i64);
+        Ok(())
+    }
+}
+
+fn draw(world: &World, local: ClientId, status: &str) {
+    clear_background(BLACK);
+    for (&id, &(x, y)) in &world.0 {
+        draw_rectangle(x as f32, y as f32, 24., 24., if id == local { GREEN } else { BLUE });
+    }
+    draw_text(status, 16., 28., 22., WHITE);
+}
+
+async fn play() -> Result<()> {
+    let mut link = Link::bind()?;
+    eprintln!("Waiting for peer on port {}", link.remote.0);
+    while !link.poll(|_| {})? {
+        clear_background(BLACK);
+        draw_text("Waiting for the other player...", 16., 32., 26., WHITE);
+        next_frame().await;
+    }
+
+    // Only connected players have a timeout, a simulation clock or a world.
+    let remote = link.remote;
+    let options = Options { checksum_interval: Some(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
+    let mut session = Session::new(link.local, [remote], options)?;
+    session.set_input_delay(3)?;
+    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, remote))]));
+    let origin = Instant::now();
+    let mut due = origin;
+    let mut interrupted = false;
+    let mut next_report = Tick(120);
+
+    loop {
+        let now = origin.elapsed();
+        link.poll(|bytes| session.receive(now, remote, bytes))?;
+        session.handle_timeout(now);
+
         if Instant::now() >= due {
             let tip = session.next_tick();
-            if let Some(batch) = session.advance_tick(controls).unwrap() {
-                let mut tick = batch.start;
-                let mut world = timeline[&tick].clone();
-
-                for inputs in batch.inputs {
-                    for change in inputs.membership_changes {
-                        let ggrsx::MembershipChange::Left(id) = change;
-                        world.remove(&id);
-                    }
-
-                    for v in inputs.clients {
-                        let (x, y) = world.entry(v.client).or_insert((
-                            if v.client == local.min(remote) {
-                                100i32
-                            } else {
-                                300i32
-                            },
-                            100i32,
-                        ));
-                        *x = (*x + i32::from(v.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
-                        *y = (*y + i32::from(v.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
-                    }
-
-                    tick = tick.checked_add(1).unwrap();
-                    if session.needs_checksum(tick) {
-                        let sum = world.iter().fold(0u128, |h, (id, &(x, y))| {
-                            h.wrapping_mul(31)
-                                ^ ((id.0 as u128) << 64)
-                                ^ ((x as u128) << 32)
-                                ^ y as u128
-                        });
-                        session.submit_checksum(tick, sum).unwrap();
-                    }
-                    timeline.insert(tick, world.clone());
-                }
-
-                timeline.retain(|&t, _| tick - t <= session.rollback_need() as i64);
+            if let Some(batch) = session.advance_tick(controls)? {
+                timeline.execute(&mut session, batch)?;
             }
 
-            if session.next_tick() > tip {
-                let lead = session.tick_advantage();
-                let slowdown = if lead >= 2. { lead / 60. } else { 0. };
-                due = (due + interval.mul_f64(1. + slowdown)).max(Instant::now());
+            // A stalled retry or a correction alone consumes no game time. Avoid
+            // catch-up bursts after stalls and ease off when ahead of the peer.
+            let lead = session.tick_advantage();
+            let slowdown = if lead >= 2. { lead / 60. } else { 0. };
+            due = if session.next_tick() > tip {
+                (due + Duration::from_secs_f64((1. + slowdown) / 60.)).max(Instant::now())
             } else {
-                due = Instant::now();
-            }
+                Instant::now()
+            };
         }
 
         while let Some(packet) = session.pop_outgoing() {
-            socket.send_to(&packet.bytes, address).unwrap();
+            link.send_game(&packet.bytes)?;
         }
-
         while let Some(event) = session.pop_event() {
-            println!("{event:?}");
+            match event {
+                Event::Interrupted { .. } => interrupted = true,
+                Event::Resumed(_) => interrupted = false,
+                Event::Disconnected(_) => return Err("Peer disconnected".into()),
+                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {}", tick.0).into()),
+            }
         }
 
-        clear_background(BLACK);
-        for (&id, &(x, y)) in &timeline[&session.next_tick()] {
-            draw_rectangle(
-                x as f32,
-                y as f32,
-                24.,
-                24.,
-                if id == local { GREEN } else { BLUE },
-            );
+        let confirmed = session.confirmed_until();
+        if confirmed >= next_report {
+            if let Some(world) = timeline.0.get(&next_report) {
+                eprintln!("Confirmed {}: {:x}", next_report.0, world.checksum());
+            }
+            next_report = next_report.checked_add(120)?;
         }
+
+        let status = if interrupted {
+            "Connection interrupted...".to_string()
+        } else {
+            format!("WASD: green box   Tick {}   Confirmed {}", session.next_tick().0, confirmed.0)
+        };
+        draw(&timeline.0[&session.next_tick()], link.local, &status);
         next_frame().await;
+    }
+}
+
+#[macroquad::main("ggrsx boxes")]
+async fn main() {
+    if let Err(error) = play().await {
+        eprintln!("{error}");
+        while !is_key_pressed(KeyCode::Escape) {
+            clear_background(BLACK);
+            draw_text(error.to_string(), 16., 32., 22., RED);
+            draw_text("Press Escape to close", 16., 64., 22., WHITE);
+            next_frame().await;
+        }
     }
 }
