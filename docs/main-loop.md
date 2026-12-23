@@ -126,4 +126,4 @@ match session.network_stats(player_handle) {
 
 ## Working Example
 
-The [`ex_game_p2p`](../examples/) example in this repository demonstrates a complete working game loop with P2P, spectator, and sync-test modes.
+The [`ex_game_p2p`](../examples/) example in this repository demonstrates a complete working game loop with P2P and sync-test modes.

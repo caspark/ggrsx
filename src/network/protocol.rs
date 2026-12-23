@@ -322,9 +322,6 @@ impl<T: Config> UdpProtocol<T> {
         &self.handles
     }
 
-    pub(crate) fn pending_output_len(&self) -> usize {
-        self.pending_output.len()
-    }
 
     pub(crate) fn is_synchronized(&self) -> bool {
         self.state == ProtocolState::Running
@@ -336,9 +333,6 @@ impl<T: Config> UdpProtocol<T> {
         self.state == ProtocolState::Running
     }
 
-    pub(crate) fn is_handling_message(&self, addr: &T::Address) -> bool {
-        self.peer_addr == *addr
-    }
 
     pub(crate) fn peer_connect_status(&self, handle: PlayerHandle) -> ConnectionStatus {
         self.peer_connect_status[handle]
@@ -508,8 +502,6 @@ impl<T: Config> UdpProtocol<T> {
 
         self.pending_output.push_back(endpoint_data);
 
-        // we should never have so much pending input for a remote player (if they didn't ack, we should stop at MAX_PREDICTION_THRESHOLD)
-        // this is a spectator that didn't ack our input, we just disconnect them
         if self.pending_output.len() > PENDING_OUTPUT_SIZE {
             self.event_queue.push_back(Event::Disconnected);
         }

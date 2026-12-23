@@ -5,7 +5,7 @@ use instant::Duration;
 use crate::{
     input_queue::MAX_INPUT_DELAY, network::protocol::UdpProtocol,
     sessions::p2p_session::PlayerRegistry, Config, DesyncDetection, GgrsError, NonBlockingSocket,
-    P2PSession, PlayerHandle, PlayerType, SpectatorSession, SyncTestSession,
+    P2PSession, PlayerHandle, PlayerType, SyncTestSession,
 };
 
 const DEFAULT_PLAYERS: usize = 2;
@@ -17,13 +17,8 @@ const DEFAULT_DISCONNECT_NOTIFY_START: Duration = Duration::from_millis(500);
 const DEFAULT_FPS: usize = 60;
 const DEFAULT_MAX_PREDICTION_FRAMES: usize = 8;
 const DEFAULT_CHECK_DISTANCE: usize = 2;
-// If the spectator is more than this amount of frames behind, it will use catch-up speed.
-const DEFAULT_MAX_FRAMES_BEHIND: usize = 10;
-// The amount of frames the spectator advances in a single step if too far behind
-const DEFAULT_CATCHUP_SPEED: usize = 1;
 /// Prediction/check windows are converted to the signed `Frame` type.
 const MAX_FRAME_WINDOW: usize = i32::MAX as usize;
-// The amount of events a spectator can buffer; should never be an issue if the user polls the events at every step
 pub(crate) const MAX_EVENT_QUEUE_SIZE: usize = 100;
 
 /// The [`SessionBuilder`] builds all GGRS Sessions. After setting all appropriate values, use `SessionBuilder::start_yxz_session(...)`
@@ -47,9 +42,6 @@ where
     player_reg: PlayerRegistry<T>,
     input_delay: usize,
     check_dist: usize,
-    max_frames_behind: usize,
-    catchup_speed: usize,
-    late_spectators: bool,
     preconnected_peers: bool,
 }
 
@@ -73,16 +65,13 @@ impl<T: Config> SessionBuilder<T> {
             disconnect_notify_start: DEFAULT_DISCONNECT_NOTIFY_START,
             input_delay: DEFAULT_INPUT_DELAY,
             check_dist: DEFAULT_CHECK_DISTANCE,
-            max_frames_behind: DEFAULT_MAX_FRAMES_BEHIND,
-            catchup_speed: DEFAULT_CATCHUP_SPEED,
-            late_spectators: false,
             preconnected_peers: false,
         }
     }
 
     /// Must be called for each player in the session (e.g. in a 3 player session, must be called 3 times) before starting the session.
-    /// Local and remote player handles must be in `0..num_players`, while spectator handles must be `>= num_players`.
-    /// Later, you will need the player handle to add input, change parameters or disconnect the player or spectator.
+    /// Local and remote player handles must be in `0..num_players`.
+    /// Later, you will need the player handle to add input, change parameters or disconnect the player.
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if a player with that handle has been added before
@@ -124,13 +113,6 @@ impl<T: Config> SessionBuilder<T> {
                 if player_handle >= num_players {
                     return Err(GgrsError::InvalidRequest {
                         info: "The player handle you provided is invalid. For a remote player, the handle should be between 0 and num_players".to_owned(),
-                    });
-                }
-            }
-            PlayerType::Spectator(_) => {
-                if player_handle < num_players {
-                    return Err(GgrsError::InvalidRequest {
-                        info: "The player handle you provided is invalid. For a spectator, the handle should be num_players or higher".to_owned(),
                     });
                 }
             }
@@ -181,7 +163,7 @@ impl<T: Config> SessionBuilder<T> {
     /// Change number of total players. Default is 2.
     ///
     /// Must be at least 1. This value determines valid player handle ranges: local and remote
-    /// player handles must be in `0..num_players`, and spectator handles must be `>= num_players`.
+    /// player handles must be in `0..num_players`.
     ///
     /// If called after [`add_player()`], already-registered handles are revalidated against the
     /// new value.
@@ -268,52 +250,7 @@ impl<T: Config> SessionBuilder<T> {
         self
     }
 
-    /// Sets the spectator catch-up threshold. If the spectator is more than this amount of frames behind the received inputs,
-    /// it will advance up to `catchup_speed` frames per step.
-    ///
-    /// # Errors
-    /// - Returns [`InvalidRequest`] if `max_frames_behind` is 0.
-    ///
-    /// [`InvalidRequest`]: GgrsError::InvalidRequest
-    pub fn with_max_frames_behind(mut self, max_frames_behind: usize) -> Result<Self, GgrsError> {
-        if max_frames_behind < 1 {
-            return Err(GgrsError::InvalidRequest {
-                info: "Max frames behind cannot be smaller than 1.".to_owned(),
-            });
-        }
-
-        self.max_frames_behind = max_frames_behind;
-        Ok(self)
-    }
-
-    /// Sets the spectator catch-up speed. By default, this is set to 1, so the spectator never catches up faster than normal.
-    /// If you want the spectator to catch up to the host once `max_frames_behind` is surpassed, set this to a value higher than 1.
-    /// The actual number of frames advanced is capped by the number of confirmed frames available from the host.
-    ///
-    /// # Errors
-    /// - Returns [`InvalidRequest`] if `catchup_speed` is 0.
-    ///
-    /// [`InvalidRequest`]: GgrsError::InvalidRequest
-    pub fn with_catchup_speed(mut self, catchup_speed: usize) -> Result<Self, GgrsError> {
-        if catchup_speed < 1 {
-            return Err(GgrsError::InvalidRequest {
-                info: "Catchup speed cannot be smaller than 1.".to_owned(),
-            });
-        }
-
-        self.catchup_speed = catchup_speed;
-        Ok(self)
-    }
-
-    /// Sets whether the session retains all confirmed inputs since frame 0, allowing spectators
-    /// to be added while the session is running.
-    /// Such spectators receive the whole input history and can catch up to the live session.
-    pub fn with_late_spectators(mut self, late_spectators: bool) -> Self {
-        self.late_spectators = late_spectators;
-        self
-    }
-
-    /// Skip the UDP handshake for remote players, but not spectators.
+    /// Skip the UDP handshake for remote players.
     /// Use only if the transport already identifies peers and rejects packets from other sessions.
     pub fn with_preconnected_peers(mut self) -> Self {
         self.preconnected_peers = true;
@@ -364,7 +301,7 @@ impl<T: Config> SessionBuilder<T> {
         let mut addr_count = HashMap::<PlayerType<T::Address>, Vec<PlayerHandle>>::new();
         for (handle, player_type) in &self.player_reg.handles {
             match player_type {
-                PlayerType::Remote(_) | PlayerType::Spectator(_) => addr_count
+                PlayerType::Remote(_) => addr_count
                     .entry(player_type.clone())
                     .or_insert_with(Vec::new)
                     .push(*handle),
@@ -384,11 +321,6 @@ impl<T: Config> SessionBuilder<T> {
                     }
                     self.player_reg.remotes.insert(peer_addr, endpoint);
                 }
-                PlayerType::Spectator(peer_addr) => {
-                    let mut endpoint = self.create_endpoint(handles, peer_addr.clone());
-                    endpoint.synchronize();
-                    self.player_reg.spectators.insert(peer_addr, endpoint);
-                }
                 PlayerType::Local => (),
             }
         }
@@ -402,39 +334,7 @@ impl<T: Config> SessionBuilder<T> {
             self.desync_detection,
             self.input_delay,
             self.fps,
-            self.late_spectators,
-            self.disconnect_timeout,
-            self.disconnect_notify_start,
         ))
-    }
-
-    /// Consumes the builder to create a new [`SpectatorSession`].
-    /// A [`SpectatorSession`] provides all functionality to connect to a remote host in a peer-to-peer fashion.
-    /// The host will broadcast all confirmed inputs to this session.
-    /// This session can be used to spectate a session without contributing to the game input.
-    pub fn start_spectator_session(
-        self,
-        host_addr: T::Address,
-        socket: impl NonBlockingSocket<T::Address> + 'static,
-    ) -> SpectatorSession<T> {
-        // create host endpoint
-        let mut host = UdpProtocol::new(
-            (0..self.num_players).collect(),
-            host_addr,
-            self.num_players,
-            self.disconnect_timeout,
-            self.disconnect_notify_start,
-            self.fps,
-            DesyncDetection::Off,
-        );
-        host.synchronize();
-        SpectatorSession::new(
-            self.num_players,
-            Box::new(socket),
-            host,
-            self.max_frames_behind,
-            self.catchup_speed,
-        )
     }
 
     /// Consumes the builder to construct a new [`SyncTestSession`].

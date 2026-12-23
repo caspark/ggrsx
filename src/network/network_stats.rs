@@ -1,6 +1,5 @@
 /// Statistics about the quality of the network connection to a remote peer.
 ///
-/// Obtained via [`P2PSession::network_stats()`] or [`SpectatorSession::network_stats()`].
 ///
 /// # Availability
 ///
@@ -18,7 +17,6 @@
 /// ```
 ///
 /// [`P2PSession::network_stats()`]: crate::P2PSession::network_stats
-/// [`SpectatorSession::network_stats()`]: crate::SpectatorSession::network_stats
 /// [`Running`]: crate::SessionState::Running
 /// [`GgrsError::NotEnoughData`]: crate::GgrsError::NotEnoughData
 #[derive(Debug, Default, Clone, Copy)]

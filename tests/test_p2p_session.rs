@@ -15,7 +15,6 @@ fn test_add_more_players() -> Result<(), GgrsError> {
     let remote_addr1 = stubs::localhost(8080);
     let remote_addr2 = stubs::localhost(8081);
     let remote_addr3 = stubs::localhost(8082);
-    let spec_addr = stubs::localhost(8090);
 
     let _sess = SessionBuilder::<StubConfig>::new()
         .with_num_players(4)?
@@ -23,7 +22,6 @@ fn test_add_more_players() -> Result<(), GgrsError> {
         .add_player(PlayerType::Remote(remote_addr1), 1)?
         .add_player(PlayerType::Remote(remote_addr2), 2)?
         .add_player(PlayerType::Remote(remote_addr3), 3)?
-        .add_player(PlayerType::Spectator(spec_addr), 4)?
         .start_p2p_session(socket)?;
     Ok(())
 }
@@ -57,12 +55,10 @@ fn delayed_local_input_can_be_inspected_at_its_assigned_frame() -> Result<(), Gg
 fn test_start_session() -> Result<(), GgrsError> {
     let socket = UdpNonBlockingSocket::bind_to_port(7701).unwrap();
     let remote_addr = stubs::localhost(8080);
-    let spec_addr = stubs::localhost(8090);
 
     let _sess = SessionBuilder::<StubConfig>::new()
         .add_player(PlayerType::Local, 0)?
         .add_player(PlayerType::Remote(remote_addr), 1)?
-        .add_player(PlayerType::Spectator(spec_addr), 2)?
         .start_p2p_session(socket)?;
     Ok(())
 }
@@ -72,19 +68,16 @@ fn test_start_session() -> Result<(), GgrsError> {
 fn test_disconnect_player() -> Result<(), GgrsError> {
     let socket = UdpNonBlockingSocket::bind_to_port(7702).unwrap();
     let remote_addr = stubs::localhost(8080);
-    let spec_addr = stubs::localhost(8090);
 
     let mut sess = SessionBuilder::<StubConfig>::new()
         .add_player(PlayerType::Local, 0)?
         .add_player(PlayerType::Remote(remote_addr), 1)?
-        .add_player(PlayerType::Spectator(spec_addr), 2)?
         .start_p2p_session(socket)?;
 
     assert!(sess.disconnect_player(5).is_err()); // invalid handle
     assert!(sess.disconnect_player(0).is_err()); // for now, local players cannot be disconnected
     assert!(sess.disconnect_player(1).is_ok());
     assert!(sess.disconnect_player(1).is_err()); // already disconnected
-    assert!(sess.disconnect_player(2).is_ok());
 
     Ok(())
 }
@@ -646,14 +639,6 @@ fn test_builder_remote_handle_out_of_range_errors() {
     assert!(result.is_err());
 }
 
-#[test]
-fn test_builder_spectator_handle_below_num_players_errors() {
-    let spec_addr = stubs::localhost(9000);
-    // handle 0 < num_players(2) for a Spectator → error
-    let result =
-        SessionBuilder::<StubConfig>::new().add_player(PlayerType::Spectator(spec_addr), 0);
-    assert!(result.is_err());
-}
 
 #[test]
 #[serial]
@@ -683,16 +668,6 @@ fn test_builder_num_players_revalidates_local_handles() {
 }
 
 #[test]
-fn test_builder_num_players_revalidates_spectator_handles() {
-    let spec_addr = stubs::localhost(9001);
-    let result = SessionBuilder::<StubConfig>::new()
-        .add_player(PlayerType::Spectator(spec_addr), 2)
-        .unwrap()
-        .with_num_players(3);
-    assert!(result.is_err());
-}
-
-#[test]
 #[serial]
 fn test_builder_desync_detection_interval_zero_errors() -> Result<(), GgrsError> {
     let socket = UdpNonBlockingSocket::bind_to_port(7730).unwrap();
@@ -703,24 +678,6 @@ fn test_builder_desync_detection_interval_zero_errors() -> Result<(), GgrsError>
         .start_p2p_session(socket);
     assert!(result.is_err());
     Ok(())
-}
-
-#[test]
-fn test_builder_max_frames_behind_is_independent_of_catchup_speed() {
-    let result = SessionBuilder::<StubConfig>::new()
-        .with_catchup_speed(5)
-        .unwrap()
-        .with_max_frames_behind(5);
-    assert!(result.is_ok());
-}
-
-#[test]
-fn test_builder_catchup_speed_can_exceed_max_frames_behind() {
-    let result = SessionBuilder::<StubConfig>::new()
-        .with_max_frames_behind(4)
-        .unwrap()
-        .with_catchup_speed(10);
-    assert!(result.is_ok());
 }
 
 // ── Session behaviour ─────────────────────────────────────────────────────────
@@ -761,26 +718,6 @@ fn test_network_stats_invalid_handles() -> Result<(), GgrsError> {
     // local player handle → error (no network stats for local players)
     assert!(sess1.network_stats(0).is_err());
     assert!(sess2.network_stats(1).is_err());
-
-    Ok(())
-}
-
-#[test]
-#[serial]
-fn test_network_stats_spectator_handle_does_not_panic() -> Result<(), GgrsError> {
-    let addr1 = stubs::localhost(7718);
-    let spec_addr = stubs::localhost(7719);
-
-    let socket = UdpNonBlockingSocket::bind_to_port(7718).unwrap();
-    let sess = SessionBuilder::<StubConfig>::new()
-        .add_player(PlayerType::Local, 0)?
-        .add_player(PlayerType::Remote(addr1), 1)?
-        .add_player(PlayerType::Spectator(spec_addr), 2)?
-        .start_p2p_session(socket)?;
-
-    // spectator handle must not panic — previously looked up addr in the wrong map
-    let result = sess.network_stats(2);
-    assert!(result.is_err()); // NotSynchronized is fine; a panic is not
 
     Ok(())
 }

@@ -87,7 +87,6 @@
 //! | Type | Use case |
 //! |---|---|
 //! | [`P2PSession`] | Main multiplayer session; connects peers directly. |
-//! | [`SpectatorSession`] | Watch a game without contributing input. |
 //! | [`SyncTestSession`] | Local determinism testing; no network required. |
 //!
 //! All session types are constructed with [`SessionBuilder`].
@@ -119,7 +118,6 @@ pub use network::udp_socket::UdpNonBlockingSocket;
 use serde::{de::DeserializeOwned, Serialize};
 pub use sessions::builder::SessionBuilder;
 pub use sessions::p2p_session::P2PSession;
-pub use sessions::p2p_spectator_session::SpectatorSession;
 pub use sessions::sync_test_session::SyncTestSession;
 pub use sync_layer::{GameStateAccessor, GameStateCell};
 
@@ -131,7 +129,6 @@ pub(crate) mod time_sync;
 pub(crate) mod sessions {
     pub(crate) mod builder;
     pub(crate) mod p2p_session;
-    pub(crate) mod p2p_spectator_session;
     pub(crate) mod sync_test_session;
 }
 pub(crate) mod network {
@@ -170,11 +167,9 @@ pub enum DesyncDetection {
     Off,
 }
 
-/// Defines the three types of players that GGRS considers:
+/// Defines the two types of players that GGRS considers:
 /// - local players, who play on the local device,
-/// - remote players, who play on other devices and
-/// - spectators, who are remote players that do not contribute to the game input.
-///   Both [`PlayerType::Remote`] and [`PlayerType::Spectator`] have a socket address associated with them.
+/// - remote players, who play on other devices.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, Default)]
 pub enum PlayerType<A>
 where
@@ -185,8 +180,6 @@ where
     Local,
     /// This player plays on a remote device identified by the socket address.
     Remote(A),
-    /// This player spectates on a remote device identified by the socket address. They do not contribute to the game input.
-    Spectator(A),
 }
 
 /// A session is always in one of these states. You can query the current state of a session via [`current_state`].
@@ -228,7 +221,6 @@ where
         match self {
             Self::Local => write!(f, "Local"),
             Self::Remote(addr) => write!(f, "Remote({addr})"),
-            Self::Spectator(addr) => write!(f, "Spectator({addr})"),
         }
     }
 }

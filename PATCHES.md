@@ -11,7 +11,7 @@ All peers must use the same wire format. Upstream `main` sends the delta referen
 
 ## Local changes
 
-- `SessionBuilder::with_preconnected_peers()` skips the UDP handshake for remote players. Direct Connect and Matchbox already establish peer identities before play. The default UDP path and spectators still synchronize.
+- `SessionBuilder::with_preconnected_peers()` skips the UDP handshake for remote players. Direct Connect and Matchbox already establish peer identities before play. The default UDP path still synchronizes.
 - Use Postcard instead of bincode for player inputs and the built-in UDP socket. Each frame contains one value per handle in ascending order. Decode them sequentially because the encoded lengths can differ. An empty initial XOR reference is equivalent to any number of zero bytes.
 - `Config::Input` requires `Clone` but not `Copy`. `InputPredictor` borrows the previous input. Game inputs own variable-size player lists and commands. The queues and sessions move inputs where possible and clone them when they must retain a copy.
 - P2P and sync-test sessions expose `input_delay` and `local_input_for_frame`. Presentation can inspect accepted local inputs without changing prediction state.
@@ -24,3 +24,5 @@ All peers must use the same wire format. Upstream `main` sends the delta referen
 - Ignore RTT samples from the future or older than the disconnect timeout. These samples can distort time synchronization.
 - Keep the earliest pending disconnect correction so one replay covers all departures before the next advance. The in-memory disconnect tests also exercise preconnected peers.
 - Keep this crate in its own workspace so its tests and example dependencies stay outside game builds. Omit upstream CI, community files and artwork. Remove trailing whitespace for repository checks.
+
+The derivative drops spectator endpoints, late replay and spectator catch-up.

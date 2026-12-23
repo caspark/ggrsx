@@ -44,10 +44,6 @@ name = "ex_game_p2p"
 path = "examples/ex_game/ex_game_p2p.rs"
 
 [[example]]
-name = "ex_game_spectator"
-path = "examples/ex_game/ex_game_spectator.rs"
-
-[[example]]
 name = "ex_game_synctest"
 path = "examples/ex_game/ex_game_synctest.rs"
 

@@ -3,7 +3,7 @@ use crate::frame_info::PlayerInput;
 use crate::input_queue::{DelayReduction, MAX_INPUT_DELAY};
 use crate::network::messages::ConnectionStatus;
 use crate::network::network_stats::NetworkStats;
-use crate::network::protocol::{InputBytes, UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE};
+use crate::network::protocol::{UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE};
 use crate::sessions::builder::MAX_EVENT_QUEUE_SIZE;
 use crate::sync_layer::SyncLayer;
 use crate::DesyncDetection;
@@ -22,7 +22,6 @@ use std::convert::TryInto;
 const RECOMMENDATION_INTERVAL: Frame = 60;
 const MIN_RECOMMENDATION: u32 = 3;
 
-const SPECTATOR_SEND_WINDOW: usize = 64;
 
 pub(crate) struct PlayerRegistry<T>
 where
@@ -30,7 +29,6 @@ where
 {
     pub(crate) handles: HashMap<PlayerHandle, PlayerType<T::Address>>,
     pub(crate) remotes: HashMap<T::Address, UdpProtocol<T>>,
-    pub(crate) spectators: HashMap<T::Address, UdpProtocol<T>>,
 }
 
 impl<T> std::fmt::Debug for PlayerRegistry<T>
@@ -41,7 +39,6 @@ where
         f.debug_struct("PlayerRegistry")
             .field("handles", &self.handles)
             .field("remotes", &self.remotes.keys())
-            .field("spectators", &self.spectators.keys())
             .finish()
     }
 }
@@ -51,7 +48,6 @@ impl<T: Config> PlayerRegistry<T> {
         Self {
             handles: HashMap::new(),
             remotes: HashMap::new(),
-            spectators: HashMap::new(),
         }
     }
 
@@ -60,7 +56,7 @@ impl<T: Config> PlayerRegistry<T> {
             .iter()
             .filter_map(|(k, v)| match v {
                 PlayerType::Local => Some(*k),
-                PlayerType::Remote(_) | PlayerType::Spectator(_) => None,
+                PlayerType::Remote(_) => None,
             })
             .collect()
     }
@@ -70,17 +66,7 @@ impl<T: Config> PlayerRegistry<T> {
             .iter()
             .filter_map(|(k, v)| match v {
                 PlayerType::Remote(_) => Some(*k),
-                PlayerType::Local | PlayerType::Spectator(_) => None,
-            })
-            .collect()
-    }
-
-    pub(crate) fn spectator_handles(&self) -> Vec<PlayerHandle> {
-        self.handles
-            .iter()
-            .filter_map(|(k, v)| match v {
-                PlayerType::Spectator(_) => Some(*k),
-                PlayerType::Local | PlayerType::Remote(_) => None,
+                PlayerType::Local => None,
             })
             .collect()
     }
@@ -92,18 +78,11 @@ impl<T: Config> PlayerRegistry<T> {
             .count()
     }
 
-    pub(crate) fn num_spectators(&self) -> usize {
-        self.handles
-            .iter()
-            .filter(|(_, v)| matches!(v, PlayerType::Spectator(_)))
-            .count()
-    }
-
     pub fn handles_by_address(&self, addr: T::Address) -> Vec<PlayerHandle> {
         self.handles
             .iter()
             .filter_map(|(h, player_type)| match player_type {
-                PlayerType::Remote(a) | PlayerType::Spectator(a) => Some((h, a)),
+                PlayerType::Remote(a) => Some((h, a)),
                 PlayerType::Local => None,
             })
             .filter_map(|(h, a)| if addr == *a { Some(*h) } else { None })
@@ -132,10 +111,6 @@ where
     state: SessionState,
     /// Expected update frequency. Used to bound the optional lockstep wait helper.
     fps: usize,
-    /// The time until a remote player gets disconnected (endpoints created mid-session).
-    disconnect_timeout: Duration,
-    /// The time until the client is notified about a pending disconnect (endpoints created mid-session).
-    disconnect_notify_start: Duration,
 
     /// The [`P2PSession`] uses this socket to send and receive all messages for remote players.
     socket: Box<dyn NonBlockingSocket<T::Address>>,
@@ -144,14 +119,6 @@ where
     /// This struct contains information about remote players, like connection status and the frame of last received input.
     local_connect_status: Vec<ConnectionStatus>,
 
-    /// notes which inputs have already been sent to the spectators
-    next_spectator_frame: Frame,
-    /// If enabled, all confirmed inputs since frame 0 are retained so spectators can be added mid-session and catch up by replaying the whole input history.
-    late_spectators: bool,
-    /// Encoded confirmed inputs for every frame since session start, indexed by frame (only filled when `late_spectators` is enabled).
-    input_history: Vec<InputBytes>,
-    /// The next history frame to send to each spectator(only used when `late_spectators` is enabled).
-    spectator_cursors: HashMap<T::Address, Frame>,
     /// The soonest frame on which the session can send a [`GgrsEvent::WaitRecommendation`] again.
     next_recommended_sleep: Frame,
     /// How many frames we estimate we are ahead of every remote client
@@ -187,9 +154,6 @@ impl<T: Config> P2PSession<T> {
         desync_detection: DesyncDetection,
         input_delay: usize,
         fps: usize,
-        late_spectators: bool,
-        disconnect_timeout: Duration,
-        disconnect_notify_start: Duration,
     ) -> Self {
         // local connection status
         let mut local_connect_status = Vec::new();
@@ -205,7 +169,7 @@ impl<T: Config> P2PSession<T> {
             }
         }
 
-        let state = if players.remotes.values().chain(players.spectators.values()).all(UdpProtocol::is_synchronized) {
+        let state = if players.remotes.values().all(UdpProtocol::is_synchronized) {
             SessionState::Running
         } else {
             SessionState::Synchronizing
@@ -233,12 +197,6 @@ impl<T: Config> P2PSession<T> {
             socket,
             local_connect_status,
             next_recommended_sleep: 0,
-            next_spectator_frame: 0,
-            late_spectators,
-            input_history: Vec::new(),
-            spectator_cursors: HashMap::new(),
-            disconnect_timeout,
-            disconnect_notify_start,
             frames_ahead: 0,
             sync_layer,
             disconnect_frame: NULL_FRAME,
@@ -436,9 +394,6 @@ impl<T: Config> P2PSession<T> {
             if let Some(endpoint) = self.player_reg.remotes.get_mut(from_addr) {
                 endpoint.handle_message(msg);
             }
-            if let Some(endpoint) = self.player_reg.spectators.get_mut(from_addr) {
-                endpoint.handle_message(msg);
-            }
         }
 
         // update frame information between remote players
@@ -448,15 +403,9 @@ impl<T: Config> P2PSession<T> {
             }
         }
 
-        // run endpoint poll and get events from players and spectators. This will trigger additional packets to be sent.
+        // run endpoint poll and get events from players. This will trigger additional packets to be sent.
         let mut events = VecDeque::new();
         for endpoint in self.player_reg.remotes.values_mut() {
-            let polled: Vec<_> = endpoint.poll(&self.local_connect_status).collect();
-            for event in polled {
-                events.push_back((event, endpoint.handles().clone(), endpoint.peer_addr()));
-            }
-        }
-        for endpoint in self.player_reg.spectators.values_mut() {
             let polled: Vec<_> = endpoint.poll(&self.local_connect_status).collect();
             for event in polled {
                 events.push_back((event, endpoint.handles().clone(), endpoint.peer_addr()));
@@ -472,74 +421,6 @@ impl<T: Config> P2PSession<T> {
         for endpoint in self.player_reg.remotes.values_mut() {
             endpoint.send_all_messages(&mut self.socket);
         }
-        for endpoint in self.player_reg.spectators.values_mut() {
-            endpoint.send_all_messages(&mut self.socket);
-        }
-
-        if self.late_spectators {
-            self.stream_history_to_spectators();
-        }
-    }
-
-    /// Adds a spectator to the session after it has been started.
-    /// This requires [`SessionBuilder::with_late_spectators`] enabled.
-    /// The new spectator receives the entire retained input history starting at frame 0 once its endpoint has synchronized,
-    /// and catches up to the running session from there.
-    /// Returns the handle assigned to the new spectator.
-    ///
-    /// The spectator side needs a regular session created with
-    /// [`SessionBuilder::start_spectator_session`].
-    /// Connecting to this session's address will synchronize and replay the session from the beginning.
-    ///
-    /// # Errors
-    /// - Returns [`InvalidRequest`] if the session was built without late spectators.
-    /// - Returns [`InvalidRequest`] if the address is already registered in this session.
-    ///
-    /// [`InvalidRequest`]: GgrsError::InvalidRequest
-    /// [`SessionBuilder::with_late_spectators`]: crate::SessionBuilder::with_late_spectators
-    /// [`SessionBuilder::start_spectator_session`]: crate::SessionBuilder::start_spectator_session
-    pub fn add_spectator(&mut self, addr: T::Address) -> Result<PlayerHandle, GgrsError> {
-        if !self.late_spectators {
-            return Err(GgrsError::InvalidRequest {
-                info: "Adding spectators to a running session requires with_late_spectators on the session builder.".to_owned(),
-            });
-        }
-
-        if self.player_reg.remotes.contains_key(&addr)
-            || self.player_reg.spectators.contains_key(&addr)
-        {
-            return Err(GgrsError::InvalidRequest {
-                info: "The given address is already registered.".to_owned(),
-            });
-        }
-
-        let handle = self
-            .player_reg
-            .handles
-            .keys()
-            .max()
-            .map_or(self.num_players, |max| (max + 1).max(self.num_players));
-
-        let mut endpoint = UdpProtocol::new(
-            vec![handle],
-            addr.clone(),
-            self.num_players,
-            self.disconnect_timeout,
-            self.disconnect_notify_start,
-            self.fps,
-            self.desync_detection,
-        );
-
-        endpoint.synchronize();
-
-        self.player_reg
-            .handles
-            .insert(handle, PlayerType::Spectator(addr.clone()));
-
-        self.player_reg.spectators.insert(addr.clone(), endpoint);
-        self.spectator_cursors.insert(addr, 0);
-
-        Ok(handle)
     }
 
     /// Disconnects a remote player and all other remote players with the same address from the session.
@@ -566,11 +447,6 @@ impl<T: Config> P2PSession<T> {
                 Err(GgrsError::InvalidRequest {
                     info: "Player already disconnected.".to_owned(),
                 })
-            }
-            // disconnecting spectators is simpler
-            Some(PlayerType::Spectator(_)) => {
-                self.disconnect_player_at_frame(player_handle, NULL_FRAME);
-                Ok(())
             }
         }
     }
@@ -611,9 +487,9 @@ impl<T: Config> P2PSession<T> {
 
                 Ok(())
             }
-            Some(PlayerType::Remote(_) | PlayerType::Spectator(_)) => {
+            Some(PlayerType::Remote(_)) => {
                 Err(GgrsError::InvalidRequest {
-                    info: "Cannot set input delay for a remote player or spectator.".to_owned(),
+                    info: "Cannot set input delay for a remote player.".to_owned(),
                 })
             }
             None => Err(GgrsError::InvalidRequest {
@@ -624,7 +500,7 @@ impl<T: Config> P2PSession<T> {
 
     /// Returns a [`NetworkStats`] struct that gives information about the quality of the network connection.
     /// # Errors
-    /// - Returns [`InvalidRequest`] if the handle is not referring to a remote player or spectator.
+    /// - Returns [`InvalidRequest`] if the handle is not referring to a remote player.
     /// - Returns [`NotSynchronized`] if the endpoint has not yet started connecting.
     /// - Returns [`NotEnoughData`] if less than one second has elapsed since the connection was
     ///   established. The session may already be [`Running`]; retry after a short delay.
@@ -641,14 +517,8 @@ impl<T: Config> P2PSession<T> {
                 .get(addr)
                 .expect("Endpoint should exist for any registered player")
                 .network_stats(),
-            Some(PlayerType::Spectator(addr)) => self
-                .player_reg
-                .spectators
-                .get(addr)
-                .expect("Endpoint should exist for any registered player")
-                .network_stats(),
             _ => Err(GgrsError::InvalidRequest {
-                info: "Given player handle not referring to a remote player or spectator"
+                info: "Given player handle not referring to a remote player"
                     .to_owned(),
             }),
         }
@@ -749,10 +619,6 @@ impl<T: Config> P2PSession<T> {
         self.player_reg.num_players()
     }
 
-    /// Return the number of spectators currently registered
-    pub fn num_spectators(&self) -> usize {
-        self.player_reg.num_spectators()
-    }
 
     fn register_local_inputs(&mut self) {
         for handle in self.player_reg.local_player_handles() {
@@ -850,10 +716,6 @@ impl<T: Config> P2PSession<T> {
         self.player_reg.remote_player_handles()
     }
 
-    /// Returns the handles of spectators that have been added
-    pub fn spectator_handles(&self) -> Vec<PlayerHandle> {
-        self.player_reg.spectator_handles()
-    }
 
     /// Returns all handles associated to a certain address
     pub fn handles_by_address(&self, addr: T::Address) -> Vec<PlayerHandle> {
@@ -900,14 +762,6 @@ impl<T: Config> P2PSession<T> {
                     self.disconnect_frame = first_disconnected;
                 }
             }
-            PlayerType::Spectator(addr) => {
-                let endpoint = self
-                    .player_reg
-                    .spectators
-                    .get_mut(addr)
-                    .expect("There should be no address without registered endpoint");
-                endpoint.disconnect();
-            }
             PlayerType::Local => (),
         }
 
@@ -924,11 +778,6 @@ impl<T: Config> P2PSession<T> {
 
         // if any endpoint is not synchronized, we continue synchronizing
         for endpoint in self.player_reg.remotes.values_mut() {
-            if !endpoint.is_synchronized() {
-                return;
-            }
-        }
-        for endpoint in self.player_reg.spectators.values_mut() {
             if !endpoint.is_synchronized() {
                 return;
             }
@@ -979,7 +828,6 @@ impl<T: Config> P2PSession<T> {
 
         let consumed_frame = self.sync_layer.current_frame() - 1;
         let bookkeeping_frame = std::cmp::min(self.confirmed_frame(), consumed_frame);
-        self.send_confirmed_inputs_to_spectators(bookkeeping_frame);
         self.sync_layer
             .set_last_confirmed_frame(bookkeeping_frame, self.sparse_saving);
     }
@@ -995,8 +843,6 @@ impl<T: Config> P2PSession<T> {
         // check game consistency and roll back, if necessary
         self.handle_rollback_and_save(confirmed_frame, requests);
 
-        // send confirmed inputs to spectators before throwing them away
-        self.send_confirmed_inputs_to_spectators(confirmed_frame);
 
         // set the last confirmed frame and discard all saved inputs before that frame
         self.sync_layer
@@ -1112,79 +958,6 @@ impl<T: Config> P2PSession<T> {
         }
         // after all this, we should have arrived at the same frame where we started
         assert_eq!(self.sync_layer.current_frame(), current_frame);
-    }
-
-    /// For each spectator, send all confirmed input up until the minimum confirmed frame.
-    fn send_confirmed_inputs_to_spectators(&mut self, confirmed_frame: Frame) {
-        if self.num_spectators() == 0 && !self.late_spectators {
-            return;
-        }
-
-        while self.next_spectator_frame <= confirmed_frame {
-            let inputs = self
-                .sync_layer
-                .confirmed_inputs(self.next_spectator_frame, &self.local_connect_status);
-            assert_eq!(inputs.len(), self.num_players);
-
-            let mut input_map = HashMap::new();
-            for (handle, input) in inputs.into_iter().enumerate() {
-                assert!(input.frame == NULL_FRAME || input.frame == self.next_spectator_frame);
-                input_map.insert(handle, input);
-            }
-
-            if self.late_spectators {
-                debug_assert_eq!(self.input_history.len(), self.next_spectator_frame as usize);
-                self.input_history
-                    .push(InputBytes::from_inputs::<T>(self.num_players, &input_map));
-            } else {
-                // send it to all spectators
-                for endpoint in self.player_reg.spectators.values_mut() {
-                    if endpoint.is_running() {
-                        endpoint.send_input(&input_map, &self.local_connect_status);
-                        endpoint.send_all_messages(&mut self.socket);
-                    }
-                }
-            }
-
-            // onto the next frame
-            self.next_spectator_frame += 1;
-        }
-
-        if self.late_spectators {
-            self.stream_history_to_spectators();
-        }
-    }
-
-    /// Sends retained input history to each spectator, keeping at most [`SPECTATOR_SEND_WINDOW`] unacknowledged frames in flight per endpoint.
-    /// Up to date Spectators receive newly confirmed inputs.
-    /// Spectators added mid-session start at frame 0 and catch up (acknowledgements free up their window).
-    fn stream_history_to_spectators(&mut self) {
-        for (addr, endpoint) in self.player_reg.spectators.iter_mut() {
-            if !endpoint.is_running() {
-                continue;
-            }
-
-            let cursor = self.spectator_cursors.entry(addr.clone()).or_insert(0);
-            let head = SPECTATOR_SEND_WINDOW.saturating_sub(endpoint.pending_output_len());
-            let goal = std::cmp::min(
-                self.next_spectator_frame,
-                cursor.saturating_add(head as Frame),
-            );
-
-            if *cursor >= goal {
-                continue;
-            }
-
-            while *cursor < goal {
-                endpoint.send_input_bytes(
-                    self.input_history[*cursor as usize].clone(),
-                    &self.local_connect_status,
-                );
-                *cursor += 1;
-            }
-
-            endpoint.send_all_messages(&mut self.socket);
-        }
     }
 
     /// Check if players are registered as disconnected for earlier frames on other remote players in comparison to our local assumption.
@@ -1322,11 +1095,7 @@ impl<T: Config> P2PSession<T> {
             // disconnect the player, then forward to user
             Event::Disconnected => {
                 for handle in player_handles {
-                    let last_frame = if handle < self.num_players as PlayerHandle {
-                        self.local_connect_status[handle].last_frame
-                    } else {
-                        NULL_FRAME // spectator
-                    };
+                    let last_frame = self.local_connect_status[handle].last_frame;
 
                     self.disconnect_player_at_frame(handle, last_frame);
                 }
@@ -1335,7 +1104,6 @@ impl<T: Config> P2PSession<T> {
             }
             // add the input and all associated information
             Event::Input { input, player } => {
-                // input only comes from remote players, not spectators
                 assert!(player < self.num_players as PlayerHandle);
                 if !self.local_connect_status[player].disconnected {
                     // check if the input comes in the correct sequence
@@ -1511,9 +1279,6 @@ mod tests {
             DesyncDetection::Off,
             0,
             60,
-            false,
-            Duration::from_millis(2000),
-            Duration::from_millis(500),
         )
     }
 

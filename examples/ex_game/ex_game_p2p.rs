@@ -27,8 +27,6 @@ struct Opt {
     local_port: u16,
     #[structopt(short, long)]
     players: Vec<String>,
-    #[structopt(short, long)]
-    spectators: Vec<SocketAddr>,
 }
 
 #[macroquad::main(window_conf)]
@@ -78,10 +76,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // optionally, add spectators
-    for (i, spec_addr) in opt.spectators.iter().enumerate() {
-        sess_build = sess_build.add_player(PlayerType::Spectator(*spec_addr), num_players + i)?;
-    }
 
     // start the GGRS session
     let socket = UdpNonBlockingSocket::bind_to_port(opt.local_port)?;
