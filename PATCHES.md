@@ -25,3 +25,17 @@ and lockstep sessions. Forced replay verifies only the unchanged prefix.
 Compare peers' results only after the corresponding snapshot is confirmed.
 An earlier departure that conflicts with confirmed history is a session error,
 not a request to restore a snapshot that may no longer exist.
+
+## Protocol fixes to retain when porting upstream changes
+
+- Use the immediately preceding serialized input for each XOR delta. Keep one
+  encoded window for all destinations. Retries need no separate ACK reference,
+  even with initial delay, no ACKs or a round trip longer than simulation history.
+- Bound RLE expansion before allocation, including on 32-bit targets. Validate
+  the entire new suffix and trailing bytes before advancing receipt or applying
+  an embedded ACK. A bad held packet must not poison a valid retry.
+- Split at record boundaries. A large record can exceed the target, not the hard
+  cap. Resending the full outstanding prefix trades bandwidth for simplicity.
+- Reject stale and future RTT samples. Repeat distributed disconnect reports,
+  keeping the earliest cutoff. The application authenticates routes and kicks;
+  symmetric reports alone cannot resolve unequal delivery.

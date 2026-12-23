@@ -4,18 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct Pad(u32);
+
 impl Input for Pad {
     fn predict(&self) -> Self {
         Self(0)
     }
+
     fn pad(&self) -> Self {
         Self(0)
     }
+
     fn can_skip(&self, _: &Self) -> bool {
         false
     }
 }
+
 const IDS: [ClientId; 2] = [ClientId(71), ClientId(2)];
+
 fn pair(options: Options) -> [Session<Pad>; 2] {
     std::array::from_fn(|i| Session::new(IDS[i], [IDS[1 - i]], options).unwrap())
 }
@@ -29,13 +34,16 @@ fn delivery_recovers(tc: TestCase) {
         tc.draw(gs::integers::<u32>().max_value(30)),
         tc.draw(gs::integers::<u32>().max_value(30)),
     ];
+
     let options = Options {
         max_prediction: tc.draw(gs::integers::<u32>().max_value(8)),
         sync_test_distance: tc.draw(gs::integers::<u32>().max_value(5)),
         checksum_interval: Some(4),
         ..Default::default()
     };
+
     let mut sessions = pair(options);
+
     let mut history = [vec![0u128], vec![0u128]];
     let mut reference = vec![0u128];
     for tick in 0u32..500 {
@@ -49,19 +57,25 @@ fn delivery_recovers(tc: TestCase) {
                 .wrapping_add(expected),
         );
     }
+
     let mut scheduled = BTreeMap::<u64, Vec<(usize, Vec<u8>)>>::new();
     let mut samples = [0u32; 2];
+
     let mut decisions = trace.iter().copied();
     for (s, d) in sessions.iter_mut().zip(delays) {
         s.set_input_delay(d).unwrap();
     }
+
     for step in 0..500 {
         let now = Duration::from_millis(step * 16);
+
         for (dest, bytes) in scheduled.remove(&step).unwrap_or_default() {
             sessions[dest].receive(now, IDS[1 - dest], &bytes);
         }
+
         for (i, s) in sessions.iter_mut().enumerate() {
             s.handle_timeout(now);
+
             assert!(s.pop_event().is_none());
             let tick = s.next_tick().0;
             if let Some(values) = s
@@ -79,6 +93,7 @@ fn delivery_recovers(tc: TestCase) {
                     let [a, b] = &frame.clients[..] else {
                         unreachable!()
                     };
+
                     assert_eq!((a.client, b.client), (IDS[1], IDS[0]));
                     let value = states
                         .last()
@@ -93,8 +108,10 @@ fn delivery_recovers(tc: TestCase) {
                 }
             }
             let confirmed = s.confirmed_until().0 as usize;
+
             assert_eq!(history[i][..=confirmed], reference[..=confirmed]);
             assert!(s.next_tick() - s.confirmed_until() <= options.max_prediction as i64);
+
             while let Some(packet) = s.pop_outgoing() {
                 let choice = decisions.next().unwrap_or(1);
                 if choice % 4 == 0 {
@@ -112,23 +129,29 @@ fn delivery_recovers(tc: TestCase) {
                     .push((1 - i, packet.bytes));
             }
         }
+
         if sessions.iter().all(|s| s.confirmed_until().0 >= 80) {
             return;
         }
     }
     panic!("stalled after delivery recovered");
 }
+
 #[test]
 fn timer_deadlines_and_recovery() {
     let [mut a, mut b] = pair(Options::default());
+
     let start = Duration::from_secs(300);
     a.handle_timeout(start);
+
     assert!(a.next_timeout().unwrap() > start);
     let ping = a.pop_outgoing().unwrap();
     a.handle_timeout(start);
+
     assert!(a.pop_outgoing().is_none());
     b.receive(start, IDS[0], &ping.bytes);
     a.handle_timeout(start + Duration::from_secs(3));
+
     assert!(matches!(a.pop_event(), Some(Event::Interrupted { .. })));
     a.receive(
         start + Duration::from_secs(3),
@@ -141,6 +164,7 @@ fn timer_deadlines_and_recovery() {
         Some(Duration::from_secs(3))
     );
     a.handle_timeout(start + Duration::from_secs(8));
+
     assert!(matches!(a.pop_event(), Some(Event::Disconnected(_))));
     assert_eq!(a.next_timeout(), None);
 }
@@ -150,6 +174,7 @@ fn deliver(from: &mut Session<Pad>, id: ClientId, to: &mut Session<Pad>) {
         to.receive(Duration::ZERO, id, &packet.bytes);
     }
 }
+
 #[test]
 fn exact_prediction_limit_before_and_after_confirmation() {
     for max_prediction in [0, 1, 8] {
@@ -159,14 +184,17 @@ fn exact_prediction_limit_before_and_after_confirmation() {
         });
         for tip in 0..max_prediction {
             let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+
             assert_eq!(batch.start, Tick(tip));
             assert!(batch.inputs[0].clients[0].predicted);
         }
+
         assert!(a.advance_tick(Pad::default).unwrap().is_none());
         assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
         b.advance_tick(|| Pad(8)).unwrap();
         deliver(&mut b, IDS[1], &mut a);
         let batch = a.advance_tick(|| unreachable!()).unwrap().unwrap();
+
         assert_eq!(batch.start, Tick(0));
         assert_eq!(batch.inputs[0].clients[0].input, Pad(8));
         assert_eq!(a.confirmed_until(), Tick(1));
@@ -174,6 +202,7 @@ fn exact_prediction_limit_before_and_after_confirmation() {
         assert!(a.advance_tick(Pad::default).unwrap().is_none());
     }
 }
+
 #[test]
 fn distance_one_compares_replayed_result_and_requires_submission() {
     let mut s = Session::new(
@@ -187,22 +216,27 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
     )
     .unwrap();
     s.advance_tick(Pad::default).unwrap();
+
     assert!(matches!(
         s.advance_tick(|| unreachable!()),
         Err(Error::MissingChecksum(Tick(1)))
     ));
     s.submit_checksum(Tick(1), 7).unwrap();
+
     assert_eq!(
         s.submit_checksum(Tick(1), 7),
         Err(Error::UnexpectedChecksum(Tick(1)))
     );
+
     let batch = s.advance_tick(Pad::default).unwrap().unwrap();
+
     assert_eq!(batch.start, Tick(0));
     assert_eq!(
         s.submit_checksum(Tick(1), 8),
         Err(Error::ReplayMismatch(Tick(1)))
     );
 }
+
 #[test]
 fn lockstep_peers_detect_different_results() {
     let [mut a, mut b] = pair(Options {
@@ -210,6 +244,7 @@ fn lockstep_peers_detect_different_results() {
         checksum_interval: Some(1),
         ..Default::default()
     });
+
     assert!(a.advance_tick(Pad::default).unwrap().is_none());
     deliver(&mut a, IDS[0], &mut b);
     b.advance_tick(Pad::default).unwrap().unwrap();
@@ -219,8 +254,10 @@ fn lockstep_peers_detect_different_results() {
     b.submit_checksum(Tick(1), 99).unwrap();
     a.advance_tick(Pad::default).unwrap();
     deliver(&mut a, IDS[0], &mut b);
+
     assert!(b.pop_event().is_none());
     b.advance_tick(Pad::default).unwrap();
+
     assert!(matches!(
         b.pop_event(),
         Some(Event::Desync {
@@ -231,6 +268,7 @@ fn lockstep_peers_detect_different_results() {
         })
     ));
 }
+
 #[test]
 fn replay_uses_departure_tick_instead_of_current_membership() {
     let [mut a, mut b] = pair(Options {
@@ -245,6 +283,7 @@ fn replay_uses_departure_tick_instead_of_current_membership() {
     }
     a.disconnect(IDS[1]).unwrap();
     let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+
     assert_eq!(batch.start, Tick(0));
     assert_eq!(batch.inputs[0].clients.len(), 2);
     assert_eq!(
@@ -254,15 +293,18 @@ fn replay_uses_departure_tick_instead_of_current_membership() {
     assert_eq!(batch.inputs[2].clients.len(), 1);
     assert!(batch.inputs[2].membership_changes.is_empty());
 }
+
 #[test]
 fn ticks_never_wrap() {
     assert_eq!(Tick(u32::MAX).checked_add(1), Err(Error::TickExhausted));
     assert_eq!(Tick(0) - Tick(u32::MAX), -i64::from(u32::MAX));
 }
+
 #[test]
 fn pacing_is_independent_of_submission_delay() {
     let [mut a, mut b] = pair(Options::default());
     b.set_input_delay(30).unwrap();
+
     for step in 0..120 {
         let now = Duration::from_millis(step * 16);
         for s in [&mut a, &mut b] {
@@ -278,6 +320,7 @@ fn pacing_is_independent_of_submission_delay() {
         while let Some(d) = a.pop_outgoing() {
             b.receive(now, IDS[0], &d.bytes);
         }
+
         assert_eq!(a.tick_advantage(), 0.);
         assert_eq!(b.tick_advantage(), 0.);
     }
