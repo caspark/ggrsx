@@ -78,7 +78,7 @@ fn delivery_recovers(tc: TestCase) {
         for (i, s) in sessions.iter_mut().enumerate() {
             s.handle_timeout(now);
 
-            assert!(s.pop_event().is_none());
+            assert!(s.pop_event().unwrap().is_none());
             let tick = s.next_tick().0;
             if let Some(values) = s
                 .advance_tick(|| {
@@ -156,20 +156,20 @@ fn timer_deadlines_and_recovery() {
     b.receive(start, IDS[0], &ping.bytes);
     a.handle_timeout(start + Duration::from_secs(3));
 
-    assert!(matches!(a.pop_event(), Some(Event::Interrupted { .. })));
+    assert!(matches!(a.pop_event().unwrap(), Some(Event::Interrupted { .. })));
     a.receive(
         start + Duration::from_secs(3),
         IDS[1],
         &b.pop_outgoing().unwrap().bytes,
     );
-    assert!(matches!(a.pop_event(), Some(Event::Resumed(_))));
+    assert!(matches!(a.pop_event().unwrap(), Some(Event::Resumed(_))));
     assert_eq!(
         a.network_stats(IDS[1]).unwrap().round_trip,
         Some(Duration::from_secs(3))
     );
     a.handle_timeout(start + Duration::from_secs(8));
 
-    assert!(matches!(a.pop_event(), Some(Event::Disconnected(_))));
+    assert!(matches!(a.pop_event().unwrap(), Some(Event::Disconnected(_))));
     assert_eq!(a.next_timeout(), None);
 }
 
@@ -226,6 +226,7 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
         s.advance_tick(|| unreachable!()),
         Err(AdvanceError::MissingChecksum(Tick(1)))
     ));
+    assert!(s.pop_event().unwrap().is_none());
     s.submit_checksum(Tick(1), 7).unwrap();
 
     assert_eq!(
@@ -238,9 +239,9 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
     assert_eq!(batch.start, Tick(0));
     assert_eq!(
         s.submit_checksum(Tick(1), 8),
-        Err(ChecksumError::ReplayMismatch(Tick(1)))
+        Err(ChecksumError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1))))
     );
-    assert_eq!(s.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::ReplayMismatch(Tick(1)));
+    assert_eq!(s.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1))));
 }
 
 #[test]
@@ -261,11 +262,11 @@ fn lockstep_peers_detect_different_results() {
     a.advance_tick(Pad::default).unwrap();
     deliver(&mut a, IDS[0], &mut b);
 
-    assert!(b.pop_event().is_none());
+    assert!(b.pop_event().unwrap().is_none());
     b.advance_tick(Pad::default).unwrap();
 
     assert!(matches!(
-        b.pop_event(),
+        b.pop_event().unwrap(),
         Some(Event::Desync {
             tick: Tick(1),
             local: 99,

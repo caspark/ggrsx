@@ -232,7 +232,7 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     assert_eq!(s.requested[&Tick(2)], Some(5));
     assert_eq!(
         s.submit_checksum(Tick(2), 0),
-        Err(ChecksumError::ReplayMismatch(Tick(2)))
+        Err(ChecksumError::SessionFailed(SessionFailure::ReplayMismatch(Tick(2))))
     );
 }
 
@@ -298,7 +298,7 @@ fn departure_cannot_revoke_confirmation() {
     );
     assert!(matches!(
         s.advance_tick(|| unreachable!()),
-        Err(AdvanceError::HistoryUnavailable(Tick(0)))
+        Err(AdvanceError::SessionFailed(SessionFailure::HistoryUnavailable(Tick(0))))
     ));
 }
 
@@ -552,11 +552,11 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
     s.handle_timeout(timeout - Duration::from_nanos(1));
 
     assert!(
-        matches!(s.pop_event(), Some(Event::Interrupted { client: B, deadline }) if deadline == timeout)
+        matches!(s.pop_event().unwrap(), Some(Event::Interrupted { client: B, deadline }) if deadline == timeout)
     );
     s.handle_timeout(timeout);
 
-    assert!(matches!(s.pop_event(), Some(Event::Disconnected(B))));
+    assert!(matches!(s.pop_event().unwrap(), Some(Event::Disconnected(B))));
     assert!(s.network_stats(B).is_none());
     assert_eq!(s.next_timeout(), None);
     assert!(s.pop_outgoing().is_none());
@@ -584,8 +584,8 @@ fn repeated_departure_uses_the_shortest_safe_prefix(tc: TestCase) {
         s.receive(Duration::ZERO, B, &report);
     }
 
-    assert!(matches!(s.pop_event(), Some(Event::Disconnected(id)) if id == c));
-    assert!(s.pop_event().is_none());
+    assert!(matches!(s.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == c));
+    assert!(s.pop_event().unwrap().is_none());
     for _ in 4..8 {
         s.advance_tick(Byte::default).unwrap().unwrap();
     }
@@ -740,8 +740,8 @@ fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
     }
     assert_eq!(session.disconnect(B), Ok(()));
     assert_eq!(session.disconnect(B), Err(NotActivePeer { client: B }));
-    assert!(matches!(session.pop_event(), Some(Event::Disconnected(B))));
-    assert!(session.pop_event().is_none());
+    assert!(matches!(session.pop_event().unwrap(), Some(Event::Disconnected(B))));
+    assert!(session.pop_event().unwrap().is_none());
 
     for tick in confirmed..=received {
         let batch = session.advance_tick(Byte::default).unwrap().unwrap();
@@ -768,8 +768,8 @@ fn a_failed_sample_cannot_be_collected_again() {
     session.next = Tick(u32::MAX);
     session.output.until = session.next;
     session.peers.get_mut(&B).unwrap().acked = session.next;
-    assert_eq!(session.advance_tick(Byte::default).unwrap_err(), AdvanceError::TickExhausted);
-    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::TickExhausted);
+    assert_eq!(session.advance_tick(Byte::default).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
+    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -799,7 +799,7 @@ impl Input for Unencodable {
 fn serialization_failure_is_terminal_and_publishes_nothing() {
     let mut session = Session::new(A, [B], Options::default()).unwrap();
     let failure = session.advance_tick(|| Unencodable).unwrap_err();
-    assert_eq!(failure, AdvanceError::InputSerializationFailed);
+    assert_eq!(failure, AdvanceError::SessionFailed(SessionFailure::InputSerializationFailed));
     assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), failure);
     assert!(session.pop_outgoing().is_none());
     assert!(session.local_input(Tick(0)).is_none());
@@ -812,7 +812,8 @@ fn event_overflow_is_not_a_stall() {
         session.events.push_back(Event::Resumed(B));
     }
 
-    assert_eq!(session.advance_tick(|| panic!("sampled")).unwrap_err(), AdvanceError::EventOverflow);
+    assert_eq!(session.pop_event().unwrap_err(), SessionFailure::EventOverflow);
+    assert_eq!(session.advance_tick(|| panic!("sampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::EventOverflow));
 }
 
 #[hegel::test]
@@ -831,4 +832,48 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
         (Tick(tick), Byte(value))
     });
     assert!(session.local_inputs_since(Tick(since)).map(|(tick, input)| (tick, input.clone())).eq(expected));
+}
+
+#[hegel::test]
+fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
+    let cutoff = Tick(tc.draw(gs::integers::<u32>().max_value(1)));
+    let bad_replay_first = tc.draw(gs::booleans());
+    let c = ClientId(13);
+    let mut session = Session::new(A, [B, c], Options {
+        sync_test: SyncTest::Replay { distance: NonZeroU16::MIN, verify: true },
+        ..Default::default()
+    }).unwrap();
+    for id in [B, c] {
+        session.receive(Duration::ZERO, id, &inputs(0, 0, &[1, 1]));
+    }
+    session.advance_tick(Byte::default).unwrap().unwrap();
+    session.submit_checksum(Tick(1), 31).unwrap();
+    let batch = session.advance_tick(Byte::default).unwrap().unwrap();
+    assert_eq!(batch.steps[0].snapshot_tick, Tick(1));
+    assert_eq!(session.confirmed_until(), Tick(2));
+
+    // The worker is replaying snapshot one. Meanwhile, the network has queued
+    // interruption notices and probes. Neither may hide the first fatal error.
+    session.handle_timeout(Duration::from_secs(3));
+    assert!(!session.events.queue.is_empty());
+    assert!(!session.outgoing.0.is_empty());
+    let cause = if bad_replay_first {
+        let mismatch = SessionFailure::ReplayMismatch(Tick(1));
+        assert_eq!(session.submit_checksum(Tick(1), 32), Err(ChecksumError::SessionFailed(mismatch)));
+        mismatch
+    } else {
+        SessionFailure::HistoryUnavailable(cutoff)
+    };
+
+    session.receive(Duration::from_secs(3), B, &Header::Departure { client: c, until: cutoff }.bytes());
+    assert_eq!(session.pop_event().unwrap_err(), cause);
+    for step in batch.steps {
+        assert_eq!(session.submit_checksum(step.snapshot_tick, 32), Err(ChecksumError::SessionFailed(cause)));
+    }
+
+    session.handle_timeout(Duration::MAX);
+    assert_eq!(session.pop_event().unwrap_err(), cause);
+    assert!(session.pop_outgoing().is_none());
+    assert!(session.next_timeout().is_none());
+    assert_eq!(session.advance_tick(|| panic!("sampled after failure")).unwrap_err(), AdvanceError::SessionFailed(cause));
 }

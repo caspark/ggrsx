@@ -119,6 +119,15 @@ async fn play() -> Result<()> {
         link.poll(|source, bytes| session.receive(now, source, bytes))?;
         session.handle_timeout(now);
 
+        while let Some(event) = session.pop_event()? {
+            match event {
+                Event::Interrupted { .. } => interrupted = true,
+                Event::Resumed(_) => interrupted = false,
+                Event::Disconnected(_) => return Err("Peer disconnected".into()),
+                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {tick}").into()),
+            }
+        }
+
         if Instant::now() >= due {
             let tip = session.next_tick();
             // This loop submits every requested checksum before the next call.
@@ -141,14 +150,6 @@ async fn play() -> Result<()> {
 
         while let Some(packet) = session.pop_outgoing() {
             link.send_game(&packet.bytes)?;
-        }
-        while let Some(event) = session.pop_event() {
-            match event {
-                Event::Interrupted { .. } => interrupted = true,
-                Event::Resumed(_) => interrupted = false,
-                Event::Disconnected(_) => return Err("Peer disconnected".into()),
-                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {tick}").into()),
-            }
         }
 
         let confirmed = session.confirmed_until();

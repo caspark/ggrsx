@@ -2,7 +2,7 @@
 
 use crate::{
     AdvanceError, ChecksumError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
-    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SimulationBatch, SimulationStep,
+    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SessionFailure, SimulationBatch, SimulationStep,
     Tick, TickExhausted, TickInputs,
     peer::{PROBE, Peer, RESEND},
     wire::{self, Header, WINDOW},
@@ -16,23 +16,12 @@ enum SampleError {
     Encoding(wire::EncodingError),
 }
 
-// Only these failures can originate in an earlier drive call. A missed checksum
-// is recoverable and the event queue records its own overflow.
-#[derive(Debug, Clone, Copy)]
-enum Failure {
-    Sample(SampleError),
-    ReplayMismatch(Tick),
-    HistoryUnavailable(Tick),
-}
-
-impl Failure {
-    fn advance_error(self) -> AdvanceError {
+impl SampleError {
+    fn failure(self) -> SessionFailure {
         match self {
-            Self::Sample(SampleError::TickExhausted) => AdvanceError::TickExhausted,
-            Self::Sample(SampleError::Encoding(wire::EncodingError::InputSerializationFailed)) => AdvanceError::InputSerializationFailed,
-            Self::Sample(SampleError::Encoding(wire::EncodingError::InputTooLarge)) => AdvanceError::InputTooLarge,
-            Self::ReplayMismatch(tick) => AdvanceError::ReplayMismatch(tick),
-            Self::HistoryUnavailable(tick) => AdvanceError::HistoryUnavailable(tick),
+            Self::TickExhausted => SessionFailure::TickExhausted,
+            Self::Encoding(wire::EncodingError::InputSerializationFailed) => SessionFailure::InputSerializationFailed,
+            Self::Encoding(wire::EncodingError::InputTooLarge) => SessionFailure::InputTooLarge,
         }
     }
 }
@@ -86,13 +75,23 @@ impl Replies {
 #[derive(Default)]
 struct Events {
     queue: VecDeque<Event>,
-    overflow: bool,
+    failure: Option<SessionFailure>,
 }
 
 impl Events {
+    // Store the failure outside the queue. Even a full queue must report it
+    // before ordinary events, and a late checksum must not replace the cause.
+    fn fail(&mut self, failure: SessionFailure) -> SessionFailure {
+        *self.failure.get_or_insert(failure)
+    }
+
+    fn check(&self) -> Result<(), SessionFailure> {
+        self.failure.map_or(Ok(()), Err)
+    }
+
     fn push_back(&mut self, event: Event) {
         if self.queue.len() == 4096 {
-            self.overflow = true;
+            self.fail(SessionFailure::EventOverflow);
         } else {
             self.queue.push_back(event);
         }
@@ -123,7 +122,6 @@ pub struct Session<I> {
     checksums: BTreeMap<Tick, u128>,
     requested: BTreeMap<Tick, Option<u128>>,
     published: Tick,
-    failure: Option<Failure>,
 }
 
 impl<I: Input> Session<I> {
@@ -171,7 +169,6 @@ impl<I: Input> Session<I> {
             checksums: Default::default(),
             requested: Default::default(),
             published: Tick(0),
-            failure: None,
         })
     }
 
@@ -290,13 +287,14 @@ impl<I: Input> Session<I> {
     /// An unexpected key leaves outstanding requests intact. A mismatch stops
     /// this session and is reported again on the next advance.
     pub fn submit_checksum(&mut self, tick: Tick, value: u128) -> Result<(), ChecksumError> {
+        self.events.check().map_err(ChecksumError::SessionFailed)?;
         let expected = self
             .requested
             .remove(&tick)
             .ok_or(ChecksumError::UnexpectedChecksum(tick))?;
         if expected.is_some_and(|old| old != value) {
-            self.failure = Some(Failure::ReplayMismatch(tick));
-            return Err(ChecksumError::ReplayMismatch(tick));
+            let cause = self.events.fail(SessionFailure::ReplayMismatch(tick));
+            return Err(ChecksumError::SessionFailed(cause));
         }
 
         self.checksums.insert(tick, value);
@@ -402,21 +400,16 @@ impl<I: Input> Session<I> {
         &mut self,
         collect: impl FnOnce() -> I,
     ) -> Result<Option<SimulationBatch<I>>, AdvanceError> {
-        if self.events.overflow {
-            return Err(AdvanceError::EventOverflow);
-        }
-        if let Some(failure) = self.failure {
-            return Err(failure.advance_error());
-        }
+        self.events.check().map_err(AdvanceError::SessionFailed)?;
         if let Some((&tick, _)) = self.requested.first_key_value() {
             return Err(AdvanceError::MissingChecksum(tick));
         }
 
         self.publish_checksums();
+        self.events.check().map_err(AdvanceError::SessionFailed)?;
         if let Err(error) = self.collect_once(collect) {
-            let failure = Failure::Sample(error);
-            self.failure = Some(failure);
-            return Err(failure.advance_error());
+            let cause = self.events.fail(error.failure());
+            return Err(AdvanceError::SessionFailed(cause));
         }
 
         let known = self.inputs_known_until();
@@ -427,10 +420,13 @@ impl<I: Input> Session<I> {
             self.confirmed = self.next.min(known);
 
             self.publish_checksums();
+            self.events.check().map_err(AdvanceError::SessionFailed)?;
             return Ok(None);
         }
 
-        let end = self.next.checked_add(u32::from(advance)).map_err(|TickExhausted| AdvanceError::TickExhausted)?;
+        let end = self.next.checked_add(u32::from(advance)).map_err(|TickExhausted| {
+            AdvanceError::SessionFailed(self.events.fail(SessionFailure::TickExhausted))
+        })?;
         let unchanged = correction.unwrap_or(self.next);
         let start = unchanged.min(self.next.history_start(self.options.sync_test.distance()));
 
@@ -441,7 +437,9 @@ impl<I: Input> Session<I> {
                 self.history.get(&tick).cloned()
             } else {
                 self.inputs(tick)
-            }.ok_or(AdvanceError::HistoryUnavailable(tick))?;
+            }.ok_or_else(|| {
+                AdvanceError::SessionFailed(self.events.fail(SessionFailure::HistoryUnavailable(tick)))
+            })?;
 
             self.history.insert(tick, inputs.clone());
 
@@ -490,14 +488,22 @@ impl<I: Input> Session<I> {
             .unwrap_or_default()
     }
 
-    /// Drain after each drive cycle, even if advancement stalled.
-    pub fn pop_event(&mut self) -> Option<Event> {
-        self.events.queue.pop_front()
+    /// Poll after processing packets and timers, even when no tick is due.
+    /// `Ok(None)` means the queue is empty. A failure takes priority over
+    /// every queued event. Stop polling on `Err`: it returns the same cause
+    /// on every subsequent call, even after a worker finishes an earlier batch.
+    pub fn pop_event(&mut self) -> Result<Option<Event>, SessionFailure> {
+        self.events.check()?;
+        Ok(self.events.queue.pop_front())
     }
 
     /// Drain until `None` after servicing a group of arrivals, timers or a tick.
     /// A returned datagram counts as sent even if the transport loses it.
     pub fn pop_outgoing(&mut self) -> Option<Datagram> {
+        if self.events.failure.is_some() {
+            return None;
+        }
+
         if let Some(reply) = self.outgoing.0.pop_front() {
             return Some(reply);
         }
@@ -526,9 +532,9 @@ impl<I: Input> Session<I> {
     /// checks, but their old input references may already be gone. Drain replies
     /// after each bounded group of arrivals, including during simulation.
     /// A departure report cannot revoke confirmed history. A conflict stops
-    /// the session with [`AdvanceError::HistoryUnavailable`] on the next advance.
+    /// the session. [`Session::pop_event`] immediately reports [`SessionFailure::HistoryUnavailable`].
     pub fn receive(&mut self, now: Duration, id: ClientId, data: &[u8]) {
-        if data.len() > self.options.max_bytes {
+        if self.events.failure.is_some() || data.len() > self.options.max_bytes {
             return;
         }
         let Some(peer) = self.peers.get_mut(&id) else {
@@ -677,7 +683,7 @@ impl<I: Input> Session<I> {
         // Unlike local disconnects, a remote report can shorten the prefix
         // after confirmation. Never ask the application to revoke those effects.
         if until < self.confirmed {
-            self.failure = Some(Failure::HistoryUnavailable(until));
+            self.events.fail(SessionFailure::HistoryUnavailable(until));
             return;
         }
         self.depart(id, until);
@@ -701,6 +707,10 @@ impl<I: Input> Session<I> {
 
     /// Absolute monotonic deadline, or `None` when no peers remain.
     pub fn next_timeout(&self) -> Option<Duration> {
+        if self.events.failure.is_some() {
+            return None;
+        }
+
         self.peers
             .values()
             .map(|peer| {
@@ -728,6 +738,10 @@ impl<I: Input> Session<I> {
     /// elapsed time from a recent origin. Deadlines clamp at `Duration::MAX`,
     /// where further elapsed time can no longer be represented.
     pub fn handle_timeout(&mut self, now: Duration) {
+        if self.events.failure.is_some() {
+            return;
+        }
+
         let mut lost = Vec::new();
 
         for (&id, peer) in &mut self.peers {

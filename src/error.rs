@@ -64,57 +64,88 @@ impl fmt::Display for TickExhausted {
 
 impl Error for TickExhausted {}
 
-/// Rejected checksum submission. Only a replay mismatch stops the session.
+/// The application can correct an unexpected key. A failed session cannot
+/// accept a result, even if a simulation worker was already computing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumError {
-    /// No result is outstanding for this snapshot. Check which keys are still needed.
     UnexpectedChecksum(Tick),
-    /// The same inputs produced a different snapshot. Stop the session.
-    ReplayMismatch(Tick),
+    SessionFailed(SessionFailure),
 }
 
 impl fmt::Display for ChecksumError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnexpectedChecksum(tick) => write!(f, "no checksum requested for snapshot {}", tick.0),
-            Self::ReplayMismatch(tick) => write!(f, "replay changed snapshot {} despite identical inputs", tick.0),
+            Self::UnexpectedChecksum(tick) => write!(f, "no checksum was requested for snapshot {tick}"),
+            Self::SessionFailed(failure) => failure.fmt(f),
         }
     }
 }
 
-impl Error for ChecksumError {}
+impl Error for ChecksumError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::UnexpectedChecksum(_) => None,
+            Self::SessionFailed(failure) => Some(failure),
+        }
+    }
+}
 
-/// Only `MissingChecksum` allows a retry. Stop the session for every other failure.
+/// If a checksum is missing, submit it and try again. The session has not
+/// sampled another input. A terminal failure instead requires stopping play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceError {
-    /// Submit this outstanding snapshot before requesting another batch.
     MissingChecksum(Tick),
-    /// The application did not drain events before the queue filled.
-    EventOverflow,
-    /// An earlier checksum submission found a nondeterministic replay.
-    ReplayMismatch(Tick),
-    /// A correction needs an input outside the retained or revisable prefix.
-    HistoryUnavailable(Tick),
-    /// A delayed input or simulation result needs a tick beyond `u32::MAX`.
-    TickExhausted,
-    /// A fresh sample or its padding could not be serialized.
-    InputSerializationFailed,
-    /// A single input exceeds the decoded limit or cannot fit in a datagram.
-    InputTooLarge,
+    SessionFailed(SessionFailure),
 }
 
 impl fmt::Display for AdvanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingChecksum(tick) => write!(f, "submit the checksum for snapshot {} before advancing", tick.0),
-            Self::EventOverflow => f.write_str("session event queue overflowed; drain events after each drive cycle"),
-            Self::ReplayMismatch(tick) => ChecksumError::ReplayMismatch(*tick).fmt(f),
-            Self::HistoryUnavailable(tick) => write!(f, "cannot revise input {} outside rollback history", tick.0),
-            Self::TickExhausted => TickExhausted.fmt(f),
-            Self::InputSerializationFailed => f.write_str("cannot serialize local input or padding with Postcard"),
-            Self::InputTooLarge => f.write_str("reduce local input size to fit the 8 MiB expansion limit and configured datagram size"),
+            Self::MissingChecksum(tick) => write!(f, "submit the checksum for snapshot {tick} before advancing"),
+            Self::SessionFailed(failure) => failure.fmt(f),
         }
     }
 }
 
-impl Error for AdvanceError {}
+impl Error for AdvanceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::MissingChecksum(_) => None,
+            Self::SessionFailed(failure) => Some(failure),
+        }
+    }
+}
+
+/// The first reason a session stopped. Once a session fails, it cannot issue
+/// more work or send datagrams. Polling events keeps returning this reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionFailure {
+    /// The application did not drain events before the queue filled.
+    EventOverflow,
+    /// Replaying the same inputs produced a different checksum for this snapshot.
+    ReplayMismatch(Tick),
+    /// The session cannot safely revise this input because it is already
+    /// confirmed or no longer retained.
+    HistoryUnavailable(Tick),
+    /// A delayed input or simulation result needs a tick beyond `u32::MAX`.
+    TickExhausted,
+    /// Postcard could not serialize a local input or its padding.
+    InputSerializationFailed,
+    /// A single input exceeds the decoded limit or cannot fit in a datagram.
+    InputTooLarge,
+}
+
+impl fmt::Display for SessionFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EventOverflow => f.write_str("the event queue filled up; drain events after processing each group of packets"),
+            Self::ReplayMismatch(tick) => write!(f, "replaying the same inputs changed the checksum for snapshot {tick}"),
+            Self::HistoryUnavailable(tick) => write!(f, "the session cannot change input {tick} because it is already confirmed or no longer available"),
+            Self::TickExhausted => TickExhausted.fmt(f),
+            Self::InputSerializationFailed => f.write_str("Postcard could not serialize a local input or its padding"),
+            Self::InputTooLarge => f.write_str("reduce the local input size to fit both the 8 MiB decoded limit and the configured datagram size"),
+        }
+    }
+}
+
+impl Error for SessionFailure {}

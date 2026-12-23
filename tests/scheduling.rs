@@ -119,7 +119,7 @@ fn hard_limit_includes_headers_but_a_single_record_may_exceed_the_target() {
     assert!((65..=256).contains(&packet.bytes.len()));
     assert!(matches!(
         s.advance_tick(|| input(700)),
-        Err(AdvanceError::InputTooLarge)
+        Err(AdvanceError::SessionFailed(SessionFailure::InputTooLarge))
     ));
 }
 
@@ -240,7 +240,7 @@ fn three_clients_with_changing_delay(tc: hegel::TestCase) {
                 s.handle_timeout(now);
             }
 
-            assert!(s.pop_event().is_none());
+            assert!(s.pop_event().unwrap().is_none());
 
             if next_input[i] == now {
                 next_input[i] += Duration::from_millis(15 + i as u64);
@@ -319,7 +319,7 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
 
     assert!(matches!(
         s.advance_tick(|| oversized),
-        Err(AdvanceError::InputTooLarge)
+        Err(AdvanceError::SessionFailed(SessionFailure::InputTooLarge))
     ));
 
     assert_eq!(s.local_input(Tick(0)), None);

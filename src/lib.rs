@@ -38,7 +38,7 @@ mod peer;
 mod session;
 mod wire;
 
-pub use error::{AdvanceError, ChecksumError, InvalidInputDelay, NotActivePeer, SessionCreationError, TickExhausted};
+pub use error::{AdvanceError, ChecksumError, InvalidInputDelay, NotActivePeer, SessionCreationError, SessionFailure, TickExhausted};
 pub use peer::NetworkStats;
 pub use session::Session;
 
