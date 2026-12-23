@@ -33,3 +33,18 @@ Use stable rustfmt with its default settings. Install it with `rustup component 
 Before installing the hook, run `git config --show-origin --get core.hooksPath` and inspect `.git/hooks`. If you have no existing hooks or custom hook directory, run `git config --local core.hooksPath .githooks` in this repository. Otherwise, have your existing pre-commit hook call `.githooks/pre-commit` and stop the commit if it fails.
 
 The Bash hook formats a temporary copy of the files you staged. It updates only changed Rust files whose working copies still match the staged versions. If formatting would overwrite an unstaged edit, the hook stops so you can format the file yourself and stage only the changes you intend to commit.
+
+## Testing a whole game
+
+`cargo nextest run --test simulation` runs the short campaign and the fixed regressions. For a repeatable longer run with coverage statistics, use:
+
+```sh
+HEGEL_SEED=1199 HEGEL_DATABASE=disabled HEGEL_TEST_CASES=2000 HEGEL_STATISTICS=1 \
+  cargo nextest run --test simulation --no-capture
+```
+
+Do not rebuild that test binary while the campaign is running. To replay a failure, use the `#[hegel::reproduce_failure("…")]` line Hegel prints with the reduced example. The scenario seed controls packet choices, but the settings Hegel drew also matter. Keep a regression that reaches the failing condition after fixing it.
+
+The simulator moves the clock to the next packet, timer, worker completion or request for a tick. Each direction has its own packet schedule. Faults last for a specified time, not a fixed number of packets, so resends cannot exhaust the fault schedule at startup. When delivery recovers, every remaining machine must confirm at least 96 ticks beyond the furthest simulation at recovery and catch up on receipts.
+
+The game keeps only the snapshots the session says it needs. A separate reference game checks the inputs, shots and resulting state. Statistics count runs that actually reached a condition. The fixed scenarios assert a few important combinations, such as losing a new receipt, filling the sender's window and recovering on that same link. Departures with a shared last input must converge. If a late report contradicts a confirmed tick, the test expects the session to stop instead.

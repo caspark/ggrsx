@@ -1,0 +1,550 @@
+use super::{
+    Coverage,
+    link::Network,
+    model::{Controls, Reference, World},
+    scenario::{IDS, Scenario, choice},
+};
+use ggrsx::{AdvanceError, ChecksumError, Event, Session, SimulationBatch, Tick, TickInputs};
+use std::{collections::VecDeque, time::Duration};
+
+struct Snapshot {
+    world: World,
+    inputs: Option<TickInputs<Controls>>,
+}
+
+/// This is all the game can restore. The reference history is only available
+/// to assertions, never to a worker that has lost a snapshot.
+struct Game {
+    oldest: u32,
+    snapshots: VecDeque<Snapshot>,
+    committed: u32,
+    shots: Vec<(u64, u32)>,
+}
+
+impl Game {
+    fn new() -> Self {
+        Self {
+            oldest: 0,
+            snapshots: VecDeque::from([Snapshot {
+                world: World::default(),
+                inputs: None,
+            }]),
+            committed: 0,
+            shots: Vec::new(),
+        }
+    }
+
+    fn snapshot(&self, tick: u32) -> &Snapshot {
+        &self.snapshots[(tick - self.oldest) as usize]
+    }
+
+    fn commit(&mut self, until: u32, reference: &Reference) {
+        assert!(until >= self.committed);
+        let first_shot = self.shots.len();
+        for n in self.committed..until {
+            let actual = &self.snapshots[(n + 1 - self.oldest) as usize];
+            assert_eq!(
+                actual.inputs.as_ref().unwrap(),
+                &reference.inputs[n as usize],
+                "confirmed input {n}"
+            );
+            assert_eq!(
+                actual.world,
+                reference.states[n as usize + 1],
+                "confirmed snapshot {}",
+                n + 1
+            );
+            for entry in &actual.inputs.as_ref().unwrap().clients {
+                if let Some(shot) = entry.input.shot {
+                    assert!(!self.shots.contains(&(entry.client.0, shot)));
+                    self.shots.push((entry.client.0, shot));
+                }
+            }
+        }
+        self.committed = until;
+        let end = reference.states[until as usize].shots as usize;
+        assert_eq!(
+            &self.shots[first_shot..],
+            &reference.shots[first_shot..end],
+            "committed shots through snapshot {until}"
+        );
+    }
+}
+
+struct Work {
+    finish: u64,
+    batch: SimulationBatch<Controls>,
+}
+
+pub struct Client {
+    pub session: Session<Controls>,
+    /// The local game has assigned inputs before this tick, including padding.
+    pub assigned: u32,
+    /// Each peer has told us it received our inputs before its entry here.
+    pub acked: [u32; 3],
+    id: usize,
+    /// This can lead the game by one when we sampled before stalling.
+    sampled: u32,
+    game: Game,
+    work: Option<Work>,
+    /// This is when the game next asks for work, even after a stall.
+    due: u64,
+    /// The session sees local time while the scheduler uses global time.
+    offset: u64,
+    interrupted: [bool; 3],
+    pub departed: bool,
+    /// A receipt we emitted proves we had already accepted these inputs.
+    received: [u32; 3],
+    /// Only an actual change to outstanding work counts as an invalidation.
+    invalidated: bool,
+    blocked: bool,
+}
+
+impl Client {
+    pub fn new(id: usize, scenario: &Scenario) -> Self {
+        let remotes = IDS[..scenario.players.len()]
+            .iter()
+            .copied()
+            .filter(|&other| other != IDS[id]);
+        let session =
+            Session::new(IDS[id], remotes, scenario.players[id].options(scenario)).unwrap();
+        let offset = choice(scenario.seed, id as u64) % 10_000;
+        Self {
+            session,
+            id,
+            sampled: 0,
+            assigned: 0,
+            acked: [0; 3],
+            game: Game::new(),
+            work: None,
+            due: offset % 7,
+            offset,
+            interrupted: [false; 3],
+            departed: false,
+            received: [0; 3],
+            invalidated: false,
+            blocked: false,
+        }
+    }
+
+    pub fn now(&self, time: u64) -> Duration {
+        Duration::from_millis(time + self.offset)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+
+    pub fn wake(&self, goal: u32) -> u64 {
+        let game = if let Some(work) = &self.work {
+            work.finish
+        } else if self.session.next_tick().0 < goal {
+            self.due
+        } else {
+            u64::MAX
+        };
+        self.session.next_timeout().map_or(game, |at| {
+            game.min((at.as_millis() as u64).saturating_sub(self.offset))
+        })
+    }
+
+    // A packet or timer can change what we know, but only an advance can
+    // issue simulation steps or tell the game it may commit their effects.
+    fn boundaries(&self) -> (Tick, Tick) {
+        (self.session.next_tick(), self.session.confirmed_until())
+    }
+
+    pub fn receive(&mut self, time: u64, source: usize, bytes: &[u8]) {
+        let before = self.boundaries();
+        self.session.receive(self.now(time), IDS[source], bytes);
+        assert_eq!(self.boundaries(), before, "receipt moved the game clock");
+    }
+
+    pub fn note_receipt(&mut self, source: usize, end: u32, reference: &Reference) {
+        assert!(end >= self.received[source]);
+        if let Some(work) = &self.work {
+            for step in &work.batch.steps {
+                let tick = step.snapshot_tick.0 - 1;
+                if (self.received[source]..end).contains(&tick) {
+                    let actual = step
+                        .inputs
+                        .clients
+                        .iter()
+                        .find(|c| c.client == IDS[source])
+                        .unwrap();
+                    if actual.input != reference.scripts[source].inputs[tick as usize] {
+                        self.invalidated = true;
+                    }
+                }
+            }
+        }
+        self.received[source] = end;
+    }
+
+    pub fn finish_if_due(&mut self, time: u64, reference: &Reference, coverage: &mut Coverage) {
+        if self.work.as_ref().is_some_and(|w| w.finish <= time) {
+            self.complete(reference, coverage);
+        }
+    }
+
+    pub fn service_timer(&mut self, time: u64, coverage: &mut Coverage) {
+        self.blocked = false;
+        let now = self.now(time);
+        if self.session.next_timeout().is_some_and(|at| at <= now) {
+            coverage.busy_timer += u64::from(self.busy());
+            let before = self.boundaries();
+            self.session.handle_timeout(now);
+            assert_eq!(self.boundaries(), before, "timeout moved the game clock");
+        }
+    }
+
+    pub fn service_game(
+        &mut self,
+        time: u64,
+        goal: u32,
+        scenario: &Scenario,
+        reference: &Reference,
+        coverage: &mut Coverage,
+    ) {
+        self.finish_if_due(time, reference, coverage);
+        if !self.busy() && self.due <= time && self.session.next_tick().0 < goal {
+            self.advance(time, scenario, reference, coverage);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        time: u64,
+        scenario: &Scenario,
+        reference: &Reference,
+        coverage: &mut Coverage,
+    ) {
+        // Index the script by the input we want to simulate, not the number
+        // of attempts. Retrying tick 7 must not consume tick 8's command.
+        let tip = self.session.next_tick().0;
+        let script = &reference.scripts[self.id];
+        let sample = &script.samples[tip as usize];
+        let old_delay = self.session.effective_input_delay();
+        self.session.set_target_input_delay(sample.target).unwrap();
+        assert_eq!(self.session.target_input_delay(), sample.target);
+
+        let before = self.assigned;
+        let fresh = self.sampled == tip;
+        let previous = self.session.confirmed_until();
+        let batch = self
+            .session
+            .advance_tick(|| {
+                assert_eq!(self.sampled, tip, "retry consumed another sample");
+                self.sampled += 1;
+                self.assigned = sample.assigned_until;
+                sample.controls.clone()
+            })
+            .unwrap();
+
+        coverage.skips += u64::from(fresh && self.sampled > tip && self.assigned == before);
+        coverage.padding += u64::from(self.assigned > before + 1 && before != 0);
+        if self.assigned > before
+            && sample.target < old_delay
+            && (sample.controls.shot.is_some()
+                || sample.controls.held != script.inputs[before as usize - 1].held)
+        {
+            coverage.protected += 1;
+        }
+
+        let player = scenario.players[self.id];
+        self.due = time + player.period_ms;
+        let end = self.session.next_tick().0;
+        let confirmed = self.session.confirmed_until().0;
+        assert!(previous.0 <= confirmed && confirmed <= end);
+        assert_eq!(confirmed, end.min(self.session.inputs_known_until().0));
+        assert!(end == tip || end == tip + 1);
+        assert!(end <= self.sampled && self.sampled <= tip + 1);
+        assert!(end - confirmed <= player.prediction);
+        assert_eq!(
+            self.session.earliest_replay_tick().0,
+            confirmed.min(end.saturating_sub(player.replay.into()))
+        );
+        assert_eq!(
+            self.session.required_snapshot_count(),
+            1 + player.prediction.max(player.replay.into()) as usize
+        );
+
+        // An assignment through tick 12 when sampling tick 10 means two
+        // ticks of delay. The reference counts the 13 inputs starting at zero.
+        if self.sampled > tip {
+            assert_eq!(
+                self.session.effective_input_delay(),
+                self.assigned - tip - 1
+            );
+        }
+
+        let first = end.saturating_sub(self.session.rollback_window().max(1) as u32);
+        assert!(
+            self.session
+                .local_inputs_since(Tick::ZERO)
+                .eq((first..self.assigned).map(|n| (Tick(n), &script.inputs[n as usize])))
+        );
+
+        coverage.prediction = coverage.prediction.max(end - confirmed);
+        coverage.stalls += u64::from(end == tip);
+        self.blocked = self.sampled == tip;
+        coverage.blocked += u64::from(self.blocked);
+
+        let rebuild = self.check_corrections(previous.0, tip, batch.as_ref(), reference, coverage);
+        if let Some(batch) = batch {
+            self.check_batch(&batch, tip, rebuild, scenario, reference);
+            coverage.corrections_only += u64::from(end == tip);
+            let duration = choice(scenario.seed ^ self.id as u64, time) % (player.worker_ms + 1);
+            self.work = Some(Work {
+                finish: time + duration,
+                batch,
+            });
+        } else {
+            assert_eq!(end, tip);
+            coverage.no_batch_confirm += u64::from(confirmed > previous.0);
+            self.game.commit(confirmed, reference);
+        }
+    }
+
+    // A remote input can arrive while a worker is running a prediction.
+    // The next batch must cover the earliest disagreement we now know about.
+    fn check_corrections(
+        &mut self,
+        previous: u32,
+        tip: u32,
+        batch: Option<&SimulationBatch<Controls>>,
+        reference: &Reference,
+        coverage: &mut Coverage,
+    ) -> u32 {
+        let earliest = (previous..tip).find(|&n| {
+            let old = self.game.snapshot(n + 1).inputs.as_ref().unwrap();
+            let expected = &reference.inputs[n as usize];
+            if self.departed && old.clients.len() != expected.clients.len() {
+                return true;
+            }
+            old.clients.iter().any(|entry| {
+                let remote = IDS.iter().position(|&id| id == entry.client).unwrap();
+                self.received[remote] > n
+                    && reference.scripts[remote].inputs[n as usize] != entry.input
+            })
+        });
+        if let Some(wrong) = earliest {
+            assert!(batch.is_some(), "missed correction at {wrong}");
+        }
+        if self.invalidated {
+            assert!(earliest.is_some());
+            coverage.invalidated += 1;
+            self.invalidated = false;
+        }
+        earliest.unwrap_or(tip)
+    }
+
+    fn check_batch(
+        &self,
+        batch: &SimulationBatch<Controls>,
+        tip: u32,
+        rebuild: u32,
+        scenario: &Scenario,
+        reference: &Reference,
+    ) {
+        let replay = tip.saturating_sub(scenario.players[self.id].replay.into());
+        assert_eq!(batch.start.0, replay.min(rebuild));
+        assert_eq!(
+            batch.steps.len(),
+            (self.session.next_tick().0 - batch.start.0) as usize
+        );
+        assert!(!batch.steps.is_empty());
+
+        for step in &batch.steps {
+            let n = step.snapshot_tick.0 - 1;
+            // Forced replay can start before the first correction. Those steps
+            // must repeat the original predictions even if we know more now.
+            if n < rebuild {
+                assert_eq!(
+                    Some(&step.inputs),
+                    self.game.snapshot(n + 1).inputs.as_ref()
+                );
+                continue;
+            }
+
+            let expected = &reference.inputs[n as usize];
+            if scenario.departure && !self.departed {
+                // Until this machine hears the departure report it still
+                // predicts the third player's controls.
+                assert!(step.inputs.membership_changes.is_empty());
+                assert_eq!(step.inputs.clients.len(), 3);
+            } else {
+                assert_eq!(step.inputs.membership_changes, expected.membership_changes);
+                assert_eq!(step.inputs.clients.len(), expected.clients.len());
+            }
+
+            for (entry, source) in step.inputs.clients.iter().zip([1, 0, 2]) {
+                assert_eq!(entry.client, IDS[source]);
+                let inputs = &reference.scripts[source].inputs;
+                let until = self.received[source];
+                if source == self.id || n < until {
+                    assert_eq!(entry.input, inputs[n as usize], "available input {n}");
+                } else {
+                    // Predict the last held direction, never a shot or a counter.
+                    // Compute this from the script, not the game's Input methods.
+                    let held = until > 0 && inputs[until as usize - 1].held;
+                    let prediction = Controls {
+                        held,
+                        ..Controls::default()
+                    };
+                    assert_eq!(
+                        entry.input, prediction,
+                        "player {source} prediction for {n} after {until} inputs"
+                    );
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self, reference: &Reference, coverage: &mut Coverage) {
+        let batch = self.work.take().unwrap().batch;
+        let mut tick = batch.start.0;
+        let mut world = self.game.snapshot(tick).world;
+        let mut results = Vec::new();
+        let mut changed = false;
+        let mut changed_checksum = false;
+        let mut replayed = false;
+        for step in batch.steps {
+            let inputs = step.inputs;
+            world = world.play(&inputs);
+            tick += 1;
+            assert_eq!(step.snapshot_tick, Tick(tick));
+
+            let options = self.session.options();
+            let needed = options.sync_test.verifies()
+                || options
+                    .checksum_interval
+                    .is_some_and(|n| tick.is_multiple_of(n.get()));
+            assert_eq!(step.needs_checksum, needed);
+            if needed {
+                results.push((Tick(tick), world.checksum));
+            }
+
+            let index = (tick - self.game.oldest) as usize;
+            if let Some(old) = self.game.snapshots.get_mut(index) {
+                if tick <= self.game.committed {
+                    assert_eq!(
+                        old.inputs.as_ref(),
+                        Some(&inputs),
+                        "changed committed inputs at {}",
+                        tick - 1
+                    );
+                    assert_eq!(old.world, world);
+                    replayed = true;
+                }
+                if old.inputs.as_ref() != Some(&inputs) {
+                    changed = true;
+                    changed_checksum |= needed && old.world.checksum != world.checksum;
+                    if !inputs.membership_changes.is_empty() {
+                        coverage.departure_corrections += 1;
+                    }
+                    coverage.rollback = coverage
+                        .rollback
+                        .max((self.game.oldest + self.game.snapshots.len() as u32) - tick);
+                }
+                self.game.snapshots[index] = Snapshot {
+                    world,
+                    inputs: Some(inputs),
+                };
+            } else {
+                assert_eq!(index, self.game.snapshots.len());
+                if self.game.snapshots.len() == self.session.required_snapshot_count() {
+                    self.game.snapshots.pop_front();
+                    self.game.oldest += 1;
+                }
+                self.game.snapshots.push_back(Snapshot {
+                    world,
+                    inputs: Some(inputs),
+                });
+            }
+        }
+        assert_eq!(tick, self.session.next_tick().0);
+        assert!(self.game.snapshots.len() <= self.session.required_snapshot_count());
+        coverage.replay_correction += u64::from(replayed && changed);
+        coverage.replaced +=
+            u64::from(changed_checksum && self.session.options().sync_test.verifies());
+        self.game
+            .commit(self.session.confirmed_until().0, reference);
+
+        if let Some(&(first, _)) = results.first() {
+            assert_eq!(
+                self.session
+                    .advance_tick(|| panic!("sample before checksum"))
+                    .unwrap_err(),
+                AdvanceError::MissingChecksum(first)
+            );
+            for (snapshot, value) in results.into_iter().rev() {
+                self.session.submit_checksum(snapshot, value).unwrap();
+            }
+            assert_eq!(
+                self.session.submit_checksum(first, 0),
+                Err(ChecksumError::UnexpectedChecksum(first))
+            );
+        }
+    }
+
+    pub fn audit(
+        &mut self,
+        network: &mut Network,
+        count: usize,
+        leaving: bool,
+        coverage: &mut Coverage,
+    ) {
+        while let Some(event) = self.session.pop_event().unwrap() {
+            match event {
+                Event::Interrupted { client, .. } => {
+                    let i = IDS.iter().position(|v| *v == client).unwrap();
+                    assert!(!self.interrupted[i]);
+                    self.interrupted[i] = true;
+                }
+                Event::Resumed(client) => {
+                    let i = IDS.iter().position(|v| *v == client).unwrap();
+                    assert!(self.interrupted[i]);
+                    self.interrupted[i] = false;
+                    coverage.resumed += 1;
+                }
+                Event::Disconnected(id) if leaving && id == IDS[2] && !self.departed => {
+                    self.departed = true
+                }
+                unexpected => panic!("unexpected event: {unexpected:?}"),
+            }
+        }
+
+        for (peer, &id) in IDS[..count].iter().enumerate() {
+            if self.id == peer || (self.departed && peer == 2) {
+                assert!(self.session.network_stats(id).is_none());
+                continue;
+            }
+            let gap = self
+                .session
+                .network_stats(id)
+                .expect("lost an active client")
+                .unacked_inputs;
+            assert!(gap <= 128);
+            let ack = self.assigned - gap;
+            assert!(ack >= self.acked[peer] && ack <= network.acknowledged(self.id, peer));
+            self.acked[peer] = ack;
+            network.observe_progress(self.id, peer, ack, self.blocked && gap == 128, coverage);
+            assert!(self.session.inputs_known_until().0 <= network.received(peer, self.id));
+            assert!(self.session.confirmed_until().0 <= network.received(peer, self.id));
+            coverage.backlog = coverage.backlog.max(gap);
+        }
+    }
+
+    // Every accepted packet produces a receipt. Once the game has sent all
+    // replies, the shortest input stream sets the exact limit on known inputs.
+    pub fn check_known_inputs(&self, active: usize) {
+        let mut known = self.assigned;
+        for peer in 0..active {
+            if self.id != peer && !(peer == 2 && self.departed) {
+                known = known.min(self.received[peer]);
+            }
+        }
+        assert_eq!(self.session.inputs_known_until().0, known);
+    }
+}
