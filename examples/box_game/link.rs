@@ -20,6 +20,13 @@ enum Envelope {
     Game { sender: u64, receiver: u64 },
 }
 
+// Some UDP stacks report an ICMP port-unreachable response on the next
+// socket operation. The other window may not have started yet, or it may
+// have closed. Retries and the session timeout handle both as packet loss.
+fn peer_unreachable(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused)
+}
+
 pub struct Link {
     socket: UdpSocket,
     address: SocketAddr,
@@ -66,7 +73,7 @@ impl Link {
         // rendering to wait for buffer space.
         match self.socket.send_to(&bytes, self.address) {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || peer_unreachable(&e) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -76,7 +83,7 @@ impl Link {
         self.send(Envelope::Game { sender: self.token, receiver }, bytes)
     }
 
-    pub fn poll(&mut self, mut deliver: impl FnMut(&[u8])) -> Result<bool> {
+    pub fn poll(&mut self, mut deliver: impl FnMut(ClientId, &[u8])) -> Result<bool> {
         if self.peer.is_none() && Instant::now() >= self.retry {
             self.send(Envelope::Hello(self.token), &[])?;
             self.retry = Instant::now() + Duration::from_millis(200);
@@ -88,6 +95,7 @@ impl Link {
             let (n, source) = match self.socket.recv_from(&mut buffer) {
                 Ok(packet) => packet,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if peer_unreachable(&e) => continue,
                 Err(e) => return Err(e.into()),
             };
             if source != self.address {
@@ -106,7 +114,7 @@ impl Link {
                     self.peer = Some(sender);
                 }
                 Envelope::Game { sender, receiver } if self.peer == Some(sender) && receiver == self.token => {
-                    deliver(payload);
+                    deliver(self.remote, payload);
                 }
                 _ => (),
             }

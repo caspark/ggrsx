@@ -1,5 +1,4 @@
 //! Two local processes, one box each. See examples/README.md for launch commands.
-#[path = "box_game/link.rs"]
 mod link;
 
 use ggrsx::{ClientId, Event, Input, Options, Session, SimulationBatch, Tick, TickInputs};
@@ -99,18 +98,17 @@ fn draw(world: &World, local: ClientId, status: &str) {
 async fn play() -> Result<()> {
     let mut link = Link::bind()?;
     eprintln!("Waiting for peer on port {}", link.remote.0);
-    while !link.poll(|_| {})? {
+    while !link.poll(|_, _| {})? {
         clear_background(BLACK);
         draw_text("Waiting for the other player...", 16., 32., 26., WHITE);
         next_frame().await;
     }
 
     // Only connected players have a timeout, a simulation clock or a world.
-    let remote = link.remote;
     let options = Options { checksum_interval: Some(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
-    let mut session = Session::new(link.local, [remote], options)?;
+    let mut session = Session::new(link.local, [link.remote], options)?;
     session.set_input_delay(3)?;
-    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, remote))]));
+    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, link.remote))]));
     let origin = Instant::now();
     let mut due = origin;
     let mut interrupted = false;
@@ -118,7 +116,7 @@ async fn play() -> Result<()> {
 
     loop {
         let now = origin.elapsed();
-        link.poll(|bytes| session.receive(now, remote, bytes))?;
+        link.poll(|source, bytes| session.receive(now, source, bytes))?;
         session.handle_timeout(now);
 
         if Instant::now() >= due {

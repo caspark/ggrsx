@@ -851,7 +851,6 @@ impl<I: Input> Session<I> {
 
     /// Absolute monotonic deadline, or `None` when no peers remain.
     pub fn next_timeout(&self) -> Option<Duration> {
-        let timeout = self.options.disconnect_timeout;
         self.peers
             .values()
             .map(|peer| {
@@ -863,9 +862,9 @@ impl<I: Input> Session<I> {
                     .last_seen
                     .map(|last| {
                         last.saturating_add(if peer.interrupted {
-                            timeout
+                            self.options.disconnect_timeout
                         } else {
-                            timeout / 2
+                            self.options.disconnect_timeout / 2
                         })
                     })
                     .unwrap_or_default();
@@ -879,19 +878,18 @@ impl<I: Input> Session<I> {
     /// elapsed time from a recent origin. Deadlines clamp at `Duration::MAX`,
     /// where further elapsed time can no longer be represented.
     pub fn handle_timeout(&mut self, now: Duration) {
-        let timeout = self.options.disconnect_timeout;
         let mut lost = Vec::new();
 
         for (&id, peer) in &mut self.peers {
             let last = *peer.last_seen.get_or_insert(now);
-            if now.saturating_sub(last) >= timeout {
+            if now.saturating_sub(last) >= self.options.disconnect_timeout {
                 lost.push(id);
                 continue;
             }
-            if now.saturating_sub(last) >= timeout / 2 && !peer.interrupted {
+            if now.saturating_sub(last) >= self.options.disconnect_timeout / 2 && !peer.interrupted {
                 self.events.push_back(Event::Interrupted {
                     client: id,
-                    deadline: last.saturating_add(timeout),
+                    deadline: last.saturating_add(self.options.disconnect_timeout),
                 });
                 peer.interrupted = true;
             }
