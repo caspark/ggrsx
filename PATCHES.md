@@ -1,8 +1,10 @@
-# Local patches
+# ggrsx and GGRS
+
+Derived from GGRS by Georg Schuppe and contributors under MIT OR Apache-2.0. The imported history starts from [caspark/ggrs](https://github.com/caspark/ggrs/commit/7802ee0b22b60d62a500bbf139806d7a156d7c36), based on upstream `6188763`. That revision fails `test_can_follow_host`: its spectator expects two players from a one-player host. The first import corrects the fixture. The later upstream update replaces it. This independently versioned crate is distributed via Git.
 
 ## Upstream source
 
-- [gschup/ggrs `main` at `5ad0e63`](https://github.com/gschup/ggrs/commit/5ad0e634f98ddb7dd80aff9329a4b454e8945b45). The manifest still says 0.13.0. This is not the release tag.
+- [gschup/ggrs `main` at `5ad0e63`](https://github.com/gschup/ggrs/commit/5ad0e634f98ddb7dd80aff9329a4b454e8945b45). This is not the 0.13.0 release tag.
 - [Open PR #127](https://github.com/gschup/ggrs/pull/127) through [`b88c382`](https://github.com/gschup/ggrs/commit/b88c382d489a3bb3c5dec0ae0728723b80d757fe), including its tests. It bounds input decoding, checks queue acceptance before confirmation, and guards disconnects, spectator input, checksums and frame arithmetic. Local differences follow.
 
 All peers must use the same wire format. Upstream `main` sends the delta reference frame explicitly. PR #127 uses `u32` input lengths. These changes support resends before the first ACK, long round trips and variable-size inputs larger than 64 KiB.

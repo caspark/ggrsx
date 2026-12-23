@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ggrs::{
+use ggrsx::{
     Config, Frame, GameStateCell, GgrsError, GgrsRequest, InputStatus, P2PSession, PlayerType,
     PredictRepeatLast, SessionBuilder, SessionState, SpectatorSession, UdpNonBlockingSocket,
 };

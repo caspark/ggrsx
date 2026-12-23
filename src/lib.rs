@@ -32,9 +32,9 @@
 //! pub struct GameState { /* ... */ }
 //!
 //! pub struct GgrsConfig;
-//! impl ggrs::Config for GgrsConfig {
+//! impl ggrsx::Config for GgrsConfig {
 //!     type Input = Input;
-//!     type InputPredictor = ggrs::PredictRepeatLast;
+//!     type InputPredictor = ggrsx::PredictRepeatLast;
 //!     type State = GameState;
 //!     type Address = std::net::SocketAddr;
 //! }
@@ -43,8 +43,8 @@
 //! ### 2. Build a Session
 //!
 //! ```rust,no_run
-//! # use ggrs::{SessionBuilder, PlayerType, UdpNonBlockingSocket};
-//! # struct GgrsConfig; impl ggrs::Config for GgrsConfig { type Input = u8; type InputPredictor = ggrs::PredictRepeatLast; type State = u8; type Address = std::net::SocketAddr; }
+//! # use ggrsx::{SessionBuilder, PlayerType, UdpNonBlockingSocket};
+//! # struct GgrsConfig; impl ggrsx::Config for GgrsConfig { type Input = u8; type InputPredictor = ggrsx::PredictRepeatLast; type State = u8; type Address = std::net::SocketAddr; }
 //! let socket = UdpNonBlockingSocket::bind_to_port(7000).unwrap();
 //! let mut session = SessionBuilder::<GgrsConfig>::new()
 //!     .with_num_players(2).unwrap()
@@ -59,7 +59,7 @@
 //! Each tick, poll the network, drain events, then advance the frame:
 //!
 //! ```rust,no_run
-//! # use ggrs::*;
+//! # use ggrsx::*;
 //! # struct GgrsConfig;
 //! # impl Config for GgrsConfig { type Input = u8; type InputPredictor = PredictRepeatLast; type State = u8; type Address = std::net::SocketAddr; }
 //! # let socket = UdpNonBlockingSocket::bind_to_port(7000).unwrap();
@@ -100,7 +100,7 @@
 //!
 //! ## Further Reading
 //!
-//! See the [`docs/`](https://github.com/gschup/ggrs/tree/main/docs) folder for guides on sessions,
+//! See the [`docs/`](https://github.com/caspark/ggrsx/tree/main/docs) folder for guides on sessions,
 //! the main loop, requests and events, time synchronization, and more.
 
 #![forbid(unsafe_code)] // let us try
@@ -380,7 +380,7 @@ pub trait Config: 'static + Send + Sync {
 /// channels with a UDP-like interface. The implementation pattern looks like this:
 ///
 /// ```ignore
-/// use ggrs::{Message, NonBlockingSocket};
+/// use ggrsx::{Message, NonBlockingSocket};
 /// use matchbox_socket::{PeerId, WebRtcSocket};
 ///
 /// pub struct MatchboxSocket(WebRtcSocket);
@@ -459,7 +459,7 @@ pub trait Config: 'static {
 /// channels with a UDP-like interface. The implementation pattern looks like this:
 ///
 /// ```ignore
-/// use ggrs::{Message, NonBlockingSocket};
+/// use ggrsx::{Message, NonBlockingSocket};
 /// use matchbox_socket::{PeerId, WebRtcSocket};
 ///
 /// pub struct MatchboxSocket(WebRtcSocket);

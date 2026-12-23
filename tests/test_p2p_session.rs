@@ -1,6 +1,6 @@
 mod stubs;
 
-use ggrs::{
+use ggrsx::{
     DelayReduction, DesyncDetection, GgrsError, GgrsEvent, GgrsRequest, InputStatus, PlayerType, SessionBuilder,
     SessionState, UdpNonBlockingSocket,
 };
@@ -453,7 +453,7 @@ fn test_confirmed_frame_after_all_remotes_disconnect() {
     session.disconnect_player(0).unwrap();
     session.disconnect_player(1).unwrap();
 
-    assert_eq!(session.confirmed_frame(), ggrs::NULL_FRAME);
+    assert_eq!(session.confirmed_frame(), ggrsx::NULL_FRAME);
 }
 
 #[test]
@@ -881,7 +881,7 @@ fn test_lockstep_stalls_without_remote_input() -> Result<(), GgrsError> {
 
     let advanced1 = requests1
         .iter()
-        .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }));
+        .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }));
 
     assert!(
         !advanced1,
@@ -971,10 +971,10 @@ fn test_lockstep_advances_with_zero_latency_zero_delay() -> Result<(), GgrsError
 
             advanced1 = r1
                 .iter()
-                .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }));
+                .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }));
             advanced2 = r2
                 .iter()
-                .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }));
+                .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }));
 
             if advanced1 && advanced2 {
                 break;
@@ -1017,13 +1017,13 @@ fn test_lockstep_advances_with_input_delay() -> Result<(), GgrsError> {
 
             if r1
                 .iter()
-                .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }))
+                .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }))
             {
                 advanced1 = true;
             }
             if r2
                 .iter()
-                .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }))
+                .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }))
             {
                 advanced2 = true;
             }
@@ -1056,7 +1056,7 @@ fn test_lockstep_stalls_with_input_delay_and_no_remote_input() -> Result<(), Ggr
         let requests = sess1.advance_frame()?;
         if requests
             .iter()
-            .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }))
+            .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }))
         {
             game_frames_advanced += 1;
         }
@@ -1112,13 +1112,13 @@ fn test_lockstep_recovers_after_repeated_stalls() -> Result<(), GgrsError> {
 
         if r1
             .iter()
-            .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }))
+            .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }))
         {
             advanced1 = true;
         }
         if r2
             .iter()
-            .any(|r| matches!(r, ggrs::GgrsRequest::AdvanceFrame { .. }))
+            .any(|r| matches!(r, ggrsx::GgrsRequest::AdvanceFrame { .. }))
         {
             advanced2 = true;
         }

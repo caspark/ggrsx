@@ -1,7 +1,7 @@
 mod stubs;
 mod stubs_enum;
 
-use ggrs::{DelayReduction, GgrsError, GgrsRequest, SessionBuilder};
+use ggrsx::{DelayReduction, GgrsError, GgrsRequest, SessionBuilder};
 use stubs::{StubConfig, StubInput};
 
 #[test]

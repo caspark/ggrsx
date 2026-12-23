@@ -1,0 +1,17 @@
+name: Check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --all-features --test-threads 1
+      - run: cargo build --examples
+      - run: cargo clippy --all-targets --all-features --no-deps
+      - run: cargo doc --no-deps
+      - run: cargo check --lib --target wasm32-unknown-unknown --all-features

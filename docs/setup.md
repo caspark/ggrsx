@@ -55,9 +55,9 @@ pub struct GameState {
 
 pub struct GgrsConfig;
 
-impl ggrs::Config for GgrsConfig {
+impl ggrsx::Config for GgrsConfig {
     type Input = Input;       // transmitted over the network each frame
-    type InputPredictor = ggrs::PredictRepeatLast; // how to predict missing remote inputs
+    type InputPredictor = ggrsx::PredictRepeatLast; // how to predict missing remote inputs
     type State = GameState;   // saved/loaded during rollbacks
     type Address = std::net::SocketAddr;
 }

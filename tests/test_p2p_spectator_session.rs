@@ -1,6 +1,6 @@
 mod stubs;
 
-use ggrs::{
+use ggrsx::{
     GgrsError, GgrsRequest, PlayerType, SessionBuilder, SessionState, SpectatorSession,
     UdpNonBlockingSocket,
 };

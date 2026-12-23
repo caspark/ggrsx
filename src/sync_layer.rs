@@ -32,7 +32,7 @@ impl<T> GameStateCell<T> {
     /// # Example usage
     ///
     /// ```
-    /// # use ggrs::{Frame, GameStateCell};
+    /// # use ggrsx::{Frame, GameStateCell};
     /// // Setup normally performed by GGRS behind the scenes
     /// let mut cell = GameStateCell::<MyGameState>::default();
     /// let frame_num: Frame = 0;

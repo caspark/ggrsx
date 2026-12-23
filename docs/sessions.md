@@ -25,7 +25,7 @@ All sessions are created through `SessionBuilder`. The builder is consumed by th
 ### P2P Session
 
 ```rust
-use ggrs::{SessionBuilder, PlayerType, UdpNonBlockingSocket};
+use ggrsx::{SessionBuilder, PlayerType, UdpNonBlockingSocket};
 
 let socket = UdpNonBlockingSocket::bind_to_port(7000)
     .expect("failed to bind socket");
@@ -115,7 +115,7 @@ After the first input, `reduction` controls how the delay decreases:
 After construction, a `P2PSession` starts in `SessionState::Synchronizing`. During this phase, GGRS exchanges sync packets with remote peers. Once synchronized, the session moves to `SessionState::Running` and begins accepting inputs.
 
 ```rust
-if session.current_state() == ggrs::SessionState::Running {
+if session.current_state() == ggrsx::SessionState::Running {
     // safe to advance frames
 }
 ```

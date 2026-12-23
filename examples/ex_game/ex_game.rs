@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use ggrs::{
+use ggrsx::{
     Config, Frame, GameStateCell, GgrsRequest, InputStatus, PlayerHandle, PredictRepeatLast,
     NULL_FRAME,
 };

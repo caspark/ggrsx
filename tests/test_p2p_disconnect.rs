@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use ggrs::{
+use ggrsx::{
     GgrsRequest, InputStatus, Message, NonBlockingSocket, P2PSession, PlayerType, SessionBuilder,
 };
 use stubs::{GameStub, StubConfig, StubInput};
