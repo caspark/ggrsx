@@ -1,4 +1,7 @@
-//! Datagram framing and predecessor-relative records. No application or transport types here.
+//! Each input packet starts with a header and carries one or more consecutive
+//! inputs. To recover an input, the receiver needs the bytes from the previous
+//! tick. For tick zero both sides start with an empty byte string.
+
 use crate::{ClientId, Input, Tick};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
@@ -8,6 +11,8 @@ pub const MAX_DECODED: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub enum Header {
+    /// `start` identifies the first input in this packet. In the opposite
+    /// direction, `ack` tells the other client we have all inputs before it.
     Inputs {
         start: Tick,
         ack: Tick,
@@ -34,7 +39,7 @@ pub enum Header {
 
 impl Header {
     pub fn bytes(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).expect("only integer fields in header")
+        postcard::to_allocvec(self).expect("the header only contains values Postcard can encode")
     }
 }
 
@@ -46,8 +51,9 @@ pub fn encode(base: &[u8], input: &[u8]) -> Vec<u8> {
     bitfield_rle::encode(delta)
 }
 
-// Duplicate records have no retained predecessor. Check their entire RLE
-// structure without expanding them; only new records need Postcard decoding.
+// The receiver may have discarded the input that a duplicate was encoded
+// against. It can still check each run of compressed bytes and the total size
+// without reconstructing the original input.
 fn runs(mut data: &[u8], limit: usize, mut output: Option<&mut Vec<u8>>) -> Option<usize> {
     if data.is_empty() {
         return None;
@@ -56,6 +62,8 @@ fn runs(mut data: &[u8], limit: usize, mut output: Option<&mut Vec<u8>>) -> Opti
     let mut total = 0;
     while !data.is_empty() {
         let (tag, rest) = postcard::take_from_bytes::<u32>(data).ok()?;
+        // A low bit of zero means the bytes follow the tag. Otherwise the next
+        // bit selects a run of zeros or 255s. The remaining bits give its length.
         let repeated = tag & 1 != 0;
         let len = (tag >> if repeated { 2 } else { 1 }) as usize;
         data = rest;
@@ -102,6 +110,8 @@ pub(super) enum EncodingError {
     InputTooLarge,
 }
 
+/// The sender stores one compressed input per tick. Its original length lets
+/// us limit how much memory the receiver needs for a whole packet.
 pub struct Record {
     bytes: Vec<u8>,
     decoded_len: usize,
@@ -116,7 +126,8 @@ impl Record {
         let encoded = encode(base, input);
         let mut bytes = postcard::to_allocvec(&(encoded.len() as u32)).unwrap();
 
-        // A later resend may start with this record and carry a larger ACK.
+        // On a retry this input may be first in the packet, and the tick
+        // we acknowledge in the other direction may need more bytes.
         let header = Header::Inputs {
             start: tick,
             ack: Tick(u32::MAX),
@@ -135,11 +146,16 @@ impl Record {
     }
 }
 
-/// One copy of the stream, regardless of the recipient count. The map is contiguous.
+/// All peers receive the same encoding of each local input. A peer that missed
+/// a packet can catch up without changing how we encode the next input.
 #[derive(Default)]
 pub struct Output {
+    /// We keep each input until the last active peer acknowledges it.
     pub records: BTreeMap<Tick, Record>,
+    /// We need the last serialized input to encode the next one, even when
+    /// `records` is empty.
     pub base: Vec<u8>,
+    /// We have assigned local controls to all ticks before this one.
     pub until: Tick,
 }
 
@@ -191,22 +207,36 @@ impl Output {
     }
 }
 
+/// We have checked the packet's structure, but a missing earlier input
+/// prevents us from reconstructing its contents yet.
 struct Held {
+    /// A retry that supplies all inputs before this tick makes the packet
+    /// redundant.
     end: Tick,
+    /// This counts the bytes needed to expand every input in the packet.
     expanded: usize,
+    /// We keep the compressed inputs together without the packet header.
     data: Vec<u8>,
 }
 
+/// Each peer sends us its own sequence of inputs. We can acknowledge only
+/// consecutive inputs, even if packets for later ticks have already arrived.
 #[derive(Default)]
 pub struct Receiver {
+    /// We still need this tick, so a packet starting later has to wait.
     pub until: Tick,
+    /// We decode the next input using the previous tick’s bytes, starting with an
+    /// empty byte string at tick zero.
     base: Vec<u8>,
+    /// We index waiting packets by their first tick so we can resume decoding as
+    /// soon as a gap closes.
     pending: BTreeMap<Tick, Held>,
 }
 
 impl Receiver {
-    /// Decode a packet into temporary storage. A malformed suffix must not accept
-    /// a partial prefix, advance the reference or acknowledge our outgoing stream.
+    /// Check all new inputs before accepting any of them. If the last one is
+    /// malformed, the sender must still retry from the first missing tick.
+    /// The caller must also ignore the packet's receipt for our own inputs.
     pub fn accept<I: Input>(
         &mut self,
         start: Tick,
@@ -230,9 +260,8 @@ impl Receiver {
             return None;
         }
         if start > self.until {
-            // Keep the whole datagram for atomic validation after the gap closes.
-            // Each packet was already checked against max_bytes. The count cap
-            // also bounds stored bytes to less than 8 MiB per peer.
+            // Hold at most 128 packets of at most 65,535 bytes each. Even a
+            // peer that never fills the gap uses less than 8 MiB for the bytes.
             if self.pending.len() < WINDOW as usize {
                 self.pending.insert(
                     start,
@@ -265,8 +294,8 @@ impl Receiver {
         self.pending.retain(|_, held| held.end > self.until);
 
         while let Some((&tick, held)) = self.pending.first_key_value() {
-            // Leave valid packets queued when this drive has exhausted its
-            // budget. The next timer service continues without waiting for loss.
+            // If decoding another packet would exceed the limit for this call,
+            // leave it for the next timer check. No new packet needs to arrive.
             let count = held.end - tick;
             if tick > self.until || count > budget || held.expanded > remaining {
                 break;
@@ -350,7 +379,8 @@ mod tests {
         if let Some(plain) = decode(&[], &bytes, limit) {
             assert!(plain.len() <= limit);
 
-            // Only call the external expander on a checked, bounded stream.
+            // The reference decoder does not limit allocations, so compare
+            // results only after our decoder has checked the expanded size.
             assert_eq!(bitfield_rle::decode(&bytes).unwrap(), plain);
         }
     }

@@ -1,4 +1,5 @@
-//! Two local processes, one box each. See examples/README.md for launch commands.
+//! Run two copies of this game on one machine. Each player controls one box.
+//! See examples/README.md for the launch commands.
 mod link;
 
 use ggrsx::{ClientId, Event, Input, Options, Session, SimulationBatch, Tick, TickInputs};
@@ -52,7 +53,7 @@ impl World {
         }
 
         for entry in inputs.clients {
-            let (x, y) = self.0.get_mut(&entry.client).expect("active client has a box");
+            let (x, y) = self.0.get_mut(&entry.client).expect("each active client should have a box");
             *x = (*x + i32::from(entry.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
             *y = (*y + i32::from(entry.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
         }
@@ -69,9 +70,11 @@ struct Timeline(BTreeMap<Tick, World>);
 
 impl Timeline {
     fn execute(&mut self, session: &mut Session<Controls>, batch: SimulationBatch<Controls>) -> Result<()> {
-        // Snapshot N precedes input N. Restore once and replace every affected
-        // result, including any speculative checksums requested again.
+        // If input 5 was wrong, start from snapshot 5 and replace snapshots
+        // 6 onward. The session may ask again for a checksum we calculated
+        // earlier because the correction can change every later result.
         let mut world = self.0.get(&batch.start).ok_or("Missing rollback snapshot")?.clone();
+
         for step in batch.steps {
             world.step(step.inputs);
             if step.needs_checksum {
@@ -104,7 +107,8 @@ async fn play() -> Result<()> {
         next_frame().await;
     }
 
-    // Only connected players have a timeout, a simulation clock or a world.
+    // Start the clocks only after both players are ready. Waiting for the
+    // other window to open should never count towards a disconnect.
     let options = Options { checksum_interval: std::num::NonZeroU32::new(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
     let mut session = Session::new(link.local, [link.remote], options)?;
     session.set_target_input_delay(3)?;
@@ -130,15 +134,16 @@ async fn play() -> Result<()> {
 
         if Instant::now() >= due {
             let tip = session.next_tick();
-            // This loop submits every requested checksum before the next call.
-            // A missing one is a timeline bug here, so surface it along with
-            // terminal advance failures rather than retrying without a result.
+
+            // Timeline::execute submits every requested checksum before returning.
+            // If one is missing, retrying here would just repeat the error.
             if let Some(batch) = session.advance_tick(controls)? {
                 timeline.execute(&mut session, batch)?;
             }
 
-            // A stalled retry or a correction alone consumes no game time. Avoid
-            // catch-up bursts after stalls and ease off when ahead of the peer.
+            // Only a new tick moves the clock forward. After a stall, start
+            // from the current time rather than rushing through missed ticks.
+            // If we are ahead of the other game, wait a little longer.
             let lead = session.tick_advantage();
             let slowdown = if lead >= 2. { lead / 60. } else { 0. };
             due = if session.next_tick() > tip {

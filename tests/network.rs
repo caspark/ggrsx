@@ -26,8 +26,9 @@ fn pair(options: Options) -> [Session<Pad>; 2] {
     std::array::from_fn(|i| Session::new(IDS[i], [IDS[1 - i]], options).unwrap())
 }
 
-/// Schedule each datagram independently. Once the generated impairment trace
-/// ends, delivery recovers. There is no wall clock or thread ordering here.
+/// The test decides when each packet arrives or whether to drop it. Once
+/// delivery returns to normal, both games should match the same sequence of
+/// saved states as if every input had arrived on time.
 #[hegel::test]
 fn delivery_recovers(tc: TestCase) {
     let trace = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(100));
@@ -47,6 +48,8 @@ fn delivery_recovers(tc: TestCase) {
     let mut sessions = pair(options);
 
     let mut history = [vec![0u128], vec![0u128]];
+    // Each client submits 1, 2, 3, ... after its initial delay. Giving one
+    // client's input a larger weight makes a swapped roster easy to spot.
     let mut reference = vec![0u128];
     for tick in 0u32..500 {
         let expected = (tick + 1).saturating_sub(delays[1]) as u128 * 1000
@@ -241,7 +244,7 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
         s.submit_checksum(Tick(1), 8),
         Err(ChecksumError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1))))
     );
-    assert_eq!(s.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1))));
+    assert_eq!(s.advance_tick(|| panic!("the game collected another sample after a replay mismatch")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1))));
 }
 
 #[test]

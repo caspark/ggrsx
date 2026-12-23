@@ -1,4 +1,4 @@
-//! Failures are specific to the operation the application can retry or must stop.
+//! Each operation describes what went wrong and whether the game can continue.
 
 use crate::{ClientId, Tick};
 use std::{error::Error, fmt};
@@ -17,7 +17,7 @@ impl fmt::Display for SessionCreationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PredictionWindowTooLarge(ticks) => write!(f, "max_prediction {ticks} exceeds 127 ticks"),
-            Self::InvalidPacketLimits { target_bytes, max_bytes } => write!(f, "invalid packet target {target_bytes} and maximum {max_bytes}; expected 64 <= target_bytes <= max_bytes <= 65535"),
+            Self::InvalidPacketLimits { target_bytes, max_bytes } => write!(f, "packet target {target_bytes} and maximum {max_bytes} must both be between 64 and 65535 bytes, and the target cannot exceed the maximum"),
             Self::DisconnectTimeoutTooShort(timeout) => write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms"),
             Self::DuplicateClient(id) => write!(f, "client {} occurs twice in the roster", id.0),
         }
@@ -32,7 +32,7 @@ pub struct InvalidInputDelay(pub u32);
 
 impl fmt::Display for InvalidInputDelay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "input delay {} is outside 0 to 127 ticks", self.0)
+        write!(f, "input delay {} exceeds the limit of 127 ticks", self.0)
     }
 }
 
@@ -64,7 +64,7 @@ impl fmt::Display for TickExhausted {
 
 impl Error for TickExhausted {}
 
-/// The application can correct an unexpected key. A failed session cannot
+/// The application can correct a mistaken snapshot tick. A failed session cannot
 /// accept a result, even if a simulation worker was already computing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumError {
@@ -75,7 +75,7 @@ pub enum ChecksumError {
 impl fmt::Display for ChecksumError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnexpectedChecksum(tick) => write!(f, "no checksum was requested for snapshot {tick}"),
+            Self::UnexpectedChecksum(tick) => write!(f, "the session is not waiting for a checksum for snapshot {tick}"),
             Self::SessionFailed(failure) => failure.fmt(f),
         }
     }
@@ -116,8 +116,8 @@ impl Error for AdvanceError {
     }
 }
 
-/// The first reason a session stopped. Once a session fails, it cannot issue
-/// more work or send datagrams. Polling events keeps returning this reason.
+/// Once a session fails, it cannot issue more work or send datagrams.
+/// Every event poll returns the original cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionFailure {
     /// The application did not drain events before the queue filled.

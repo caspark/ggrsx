@@ -28,6 +28,8 @@ fn new() -> Session<Byte> {
     Session::new(A, [B], Options::default()).unwrap()
 }
 
+// Each byte describes which bits changed from the previous tick. For example,
+// starting from zero, [4, 1] represents the inputs 4 and 5 because 4 XOR 1 is 5.
 fn inputs(start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
     let mut packet = Header::Inputs {
         start: Tick(start),
@@ -48,7 +50,8 @@ fn malformed_suffix_does_not_consume_ack_or_baseline() {
     s.advance_tick(Byte::default).unwrap();
     s.receive(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes());
 
-    assert_eq!(s.peers[&B].acked, Tick(0)); // not sent yet
+    // B cannot have received tick zero because we have not sent it yet.
+    assert_eq!(s.peers[&B].acked, Tick(0));
     s.pop_outgoing().unwrap();
 
     let valid = inputs(0, 1, &[4, 1]);
@@ -252,7 +255,8 @@ fn different_tips_share_the_same_buffered_departure_even_after_loss() {
     }
     b.advance_tick(Byte::default).unwrap();
     a.disconnect(C).unwrap();
-    while a.pop_outgoing().is_some() {} // lose the initial departure
+    // Drop the first departure report so the other peer must rely on a retry.
+    while a.pop_outgoing().is_some() {}
     a.handle_timeout(Duration::from_secs(1));
     while let Some(d) = a.pop_outgoing() {
         b.receive(Duration::from_secs(1), A, &d.bytes);
@@ -312,8 +316,8 @@ fn near_valid_duplicates_cannot_ack_or_refresh(tc: TestCase) {
     s.receive(Duration::ZERO, B, &inputs(0, 0, &[value]));
     s.pop_outgoing().unwrap();
 
-    // A length prefix with no body or an unfinished literal. Vary how much
-    // of the invalid packet overlaps the accepted prefix.
+    // Truncate a record after its length or partway through its data.
+    // Vary how many of the earlier inputs the receiver has already accepted.
     let start = tc.draw(gs::integers::<u32>().max_value(1));
     let mut packet = inputs(start, 1, &[]);
     let len = tc.draw(gs::integers::<u8>().max_value(63));
@@ -681,7 +685,7 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     let held = Byte(tc.draw(gs::integers::<u8>().min_value(1)));
 
     // Byte::pad repeats a held value. Its predictor increments it, so even a
-    // single accidental prediction inside the authoritative gap is observable.
+    // single prediction in place of padding changes the observed input.
     let mut a = new();
     let mut b = Session::<Byte>::new(B, [A], Options { max_prediction: 0, ..Default::default() }).unwrap();
     a.set_target_input_delay(initial).unwrap();
@@ -693,8 +697,8 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
         a.receive(Duration::ZERO, B, &packet.bytes);
     }
 
-    // Consume tick zero to free the far end of the receive window when the
-    // next sample is assigned to tick 128.
+    // The receiver can look ahead only 128 ticks. It must run tick zero
+    // before it can accept the next sample at tick 128.
     let first = b.advance_tick(Byte::default).unwrap().unwrap();
     let expected = if initial == 0 { held.clone() } else { Byte::default() };
     assert_eq!(first.steps[0].inputs.clients[1].input, expected);
@@ -709,7 +713,7 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
         let expected = if (initial..=target).contains(&tick) { held.clone() } else { Byte::default() };
         assert_eq!(a.local_input(Tick(tick)), Some(&expected));
 
-        // Keep acknowledgements flowing so the reverse stream cannot stall.
+        // Send receipts back to the other machine so it can keep sampling.
         while let Some(packet) = b.pop_outgoing() {
             a.receive(Duration::ZERO, B, &packet.bytes);
         }
@@ -769,7 +773,7 @@ fn a_failed_sample_cannot_be_collected_again() {
     session.output.until = session.next;
     session.peers.get_mut(&B).unwrap().acked = session.next;
     assert_eq!(session.advance_tick(Byte::default).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
-    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
+    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -800,7 +804,7 @@ fn serialization_failure_is_terminal_and_publishes_nothing() {
     let mut session = Session::new(A, [B], Options::default()).unwrap();
     let failure = session.advance_tick(|| Unencodable).unwrap_err();
     assert_eq!(failure, AdvanceError::SessionFailed(SessionFailure::InputSerializationFailed));
-    assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), failure);
+    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), failure);
     assert!(session.pop_outgoing().is_none());
     assert!(session.local_input(Tick(0)).is_none());
 }
@@ -813,7 +817,7 @@ fn event_overflow_is_not_a_stall() {
     }
 
     assert_eq!(session.pop_event().unwrap_err(), SessionFailure::EventOverflow);
-    assert_eq!(session.advance_tick(|| panic!("sampled")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::EventOverflow));
+    assert_eq!(session.advance_tick(|| panic!("the session collected input after its event queue overflowed")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::EventOverflow));
 }
 
 #[hegel::test]
@@ -826,7 +830,8 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
         session.advance_tick(|| Byte(value)).unwrap().unwrap();
     }
 
-    // With no rollback, only the last simulated input and the delayed future remain.
+    // Even with rollback disabled, the session keeps the last simulated
+    // input and any delayed controls assigned to future ticks.
     let expected = (since.max(11)..12 + delay).map(|tick| {
         let value = (tick + 1).saturating_sub(delay) as u8;
         (Tick(tick), Byte(value))
@@ -852,7 +857,7 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     assert_eq!(batch.steps[0].snapshot_tick, Tick(1));
     assert_eq!(session.confirmed_until(), Tick(2));
 
-    // The worker is replaying snapshot one. Meanwhile, the network has queued
+    // The worker is recomputing snapshot one. Meanwhile, the network has queued
     // interruption notices and probes. Neither may hide the first fatal error.
     session.handle_timeout(Duration::from_secs(3));
     assert!(!session.events.queue.is_empty());
@@ -875,5 +880,5 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     assert_eq!(session.pop_event().unwrap_err(), cause);
     assert!(session.pop_outgoing().is_none());
     assert!(session.next_timeout().is_none());
-    assert_eq!(session.advance_tick(|| panic!("sampled after failure")).unwrap_err(), AdvanceError::SessionFailed(cause));
+    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), AdvanceError::SessionFailed(cause));
 }

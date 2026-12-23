@@ -10,7 +10,8 @@ use std::{
 
 use super::Result;
 
-// One enum tag and two Postcard u64 varints, each at most ten bytes.
+// Reserve one byte for the message type and up to ten bytes for each of
+// the two launch tokens that Postcard writes before the game packet.
 pub const MAX_GAME_BYTES: usize = 65_507 - 21;
 
 #[derive(Serialize, Deserialize)]
@@ -27,10 +28,14 @@ fn peer_unreachable(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused)
 }
 
+/// The two windows use their port numbers as client IDs. The IDs can repeat
+/// across games, so every packet also identifies the two launches.
 pub struct Link {
     socket: UdpSocket,
     address: SocketAddr,
     token: u64,
+    /// We learn the other game's token only when it echoes ours. Until then
+    /// we ignore gameplay packets and keep asking if the other game is ready.
     peer: Option<u64>,
     retry: Instant,
     pub local: ClientId,
@@ -52,7 +57,8 @@ impl Link {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, local))?;
         socket.set_nonblocking(true)?;
 
-        // Uniqueness across local launches, not authentication.
+        // A new launch time distinguishes this game from an earlier one on
+        // the same port. It cannot prove who sent a packet.
         let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         Ok(Self {
             socket,
@@ -89,7 +95,7 @@ impl Link {
             self.retry = Instant::now() + Duration::from_millis(200);
         }
 
-        // Bound work even if the socket continuously receives unrelated traffic.
+        // Return to rendering even if unrelated packets keep arriving.
         let mut buffer = [0; 65_536];
         for _ in 0..256 {
             let (n, source) = match self.socket.recv_from(&mut buffer) {
@@ -106,7 +112,8 @@ impl Link {
                 continue;
             };
             match header {
-                // Keep answering during play: the last Ready may have been lost.
+                // The other game may have missed our reply. Keep answering
+                // its requests even after we have started playing.
                 Envelope::Hello(token) if payload.is_empty() && self.peer.is_none_or(|p| p == token) => {
                     self.send(Envelope::Ready { sender: self.token, echo: token }, &[])?;
                 }

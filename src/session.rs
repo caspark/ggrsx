@@ -1,4 +1,4 @@
-//! Input scheduling, simulation batches and the mesh drive loop.
+//! Each machine schedules its own simulation and exchanges inputs with all peers.
 
 use crate::{
     AdvanceError, ChecksumError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
@@ -26,12 +26,17 @@ impl SampleError {
     }
 }
 
-/// Cache one prediction per gap. Receiving actual inputs invalidates the cache.
+/// A stream belongs to one machine. A missing input can delay the game or
+/// require a prediction, but the prediction never becomes a real input here.
 #[derive(Default)]
 struct Stream<I> {
+    /// We keep recent and future inputs, plus the last real input for prediction.
     actual: BTreeMap<Tick, I>,
+    /// This is the first tick for which we have no real input.
     until: Tick,
+    /// The client leaves at this tick. `None` means it is still playing.
     left: Option<Tick>,
+    /// We reuse one prediction until a new input arrives and clears it.
     prediction: Option<I>,
 }
 
@@ -59,8 +64,6 @@ impl<I: Input> Stream<I> {
     }
 }
 
-// Only small control packets are queued here. Large input windows are built
-// lazily for a single peer at a time when the application drains them.
 #[derive(Default)]
 struct Replies(VecDeque<Datagram>);
 
@@ -74,7 +77,9 @@ impl Replies {
 
 #[derive(Default)]
 struct Events {
+    /// The game receives notices in arrival order.
     queue: VecDeque<Event>,
+    /// The first failure takes priority over all notices and cannot be cleared.
     failure: Option<SessionFailure>,
 }
 
@@ -98,35 +103,65 @@ impl Events {
     }
 }
 
-/// Advance only after executing the entire previous batch and submitting its
-/// requested checksums. You can service datagrams and timers while it runs.
-/// Drain outgoing datagrams and events after each drive cycle. If the consumer
-/// falls behind, excess control packets are dropped after 4,096 queued replies.
-/// An undrained event queue of 4,096 entries stops
-/// the session rather than silently losing a departure or desync.
+/// A session decides which inputs the application should simulate next. It keeps
+/// the inputs needed to correct a prediction, but the application saves and
+/// restores the game itself. Each machine runs its own session.
+///
+/// For example, if `next_tick()` is 10 and `confirmed_until()` is 8, the
+/// session has asked the game to simulate through tick 9. It may still need
+/// to correct ticks 8 and 9, even while a worker is running them.
+///
+/// Finish one batch and submit its requested checksums before asking for another.
+/// While the game runs that batch, keep handling incoming packets and timers.
+/// After each group of updates, check for events and send the outgoing datagrams.
+/// The session drops additional control packets if 4,096 are waiting. If the
+/// event queue fills to the same limit, the next event stops the session rather
+/// than letting the game miss a departure or a checksum disagreement.
 pub struct Session<I> {
+    /// This ID represents everyone playing on this machine.
     local: ClientId,
+    /// These settings stay fixed for the whole session.
     options: Options,
+    /// We keep each starting client’s inputs, even after departure, so earlier
+    /// ticks can still be replayed.
     streams: BTreeMap<ClientId, Stream<I>>,
+    /// Only remote clients we still exchange packets with have an entry here.
     peers: BTreeMap<ClientId, Peer>,
+    /// We keep one encoded copy of each input until every peer acknowledges it.
     output: wire::Output,
+    /// We send receipts, probes and other small messages before input packets.
     outgoing: Replies,
+    /// Each waiting input packet records its destination, the tick just past its
+    /// last input and the bytes to send.
     packets: VecDeque<(ClientId, Tick, Vec<u8>)>,
+    /// The game reads connection notices, checksum mismatches and failures here.
     events: Events,
+    /// The application requested this many ticks of input delay.
     target: u32,
+    /// We currently delay local inputs by this many ticks.
     delay: u32,
+    /// We already sampled `next`. A retry must not consume another button press.
     sampled: bool,
+    /// This is the first input tick we have not yet given the game to simulate.
     next: Tick,
+    /// Inputs before this tick will not change, even if the game replays them.
     confirmed: Tick,
+    /// We keep the inputs and roster we gave the game for recent ticks, including
+    /// predictions we may need to correct.
     history: BTreeMap<Tick, TickInputs<I>>,
+    /// The game submits a checksum for each requested snapshot and replaces it
+    /// after a correction.
     checksums: BTreeMap<Tick, u128>,
+    /// Each outstanding snapshot maps to its expected replay checksum, or `None`
+    /// if the result need not match an earlier one.
     requested: BTreeMap<Tick, Option<u128>>,
+    /// We checked snapshots up to and including this one for checksums to send.
     published: Tick,
 }
 
 impl<I: Input> Session<I> {
-    /// Register each preconnected machine once. Empty `remotes` selects offline play.
-    /// Invalid settings or duplicate IDs reject creation before any input is collected.
+    /// Register each machine once, after the application has established its
+    /// connections. Pass no remote IDs to play offline.
     pub fn new(
         local: ClientId,
         remotes: impl IntoIterator<Item = ClientId>,
@@ -172,13 +207,16 @@ impl<I: Input> Session<I> {
         })
     }
 
-    /// Next input to simulate after the outstanding batch, if any.
+    /// This is the next new input tick the game will simulate. If a worker is
+    /// still running a batch, this already includes the work we gave it.
     pub fn next_tick(&self) -> Tick {
         self.next
     }
 
-    /// Exclusive prefix known from all required streams, even in flight. Delay
-    /// can put this ahead of simulation. Receipt alone does not commit a correction.
+    /// Every active client has supplied real inputs for all ticks before this
+    /// one. With input delay, the clients may already have sent controls for
+    /// future ticks. An input can also be known but not yet confirmed if the
+    /// game still needs to correct a prediction.
     pub fn inputs_known_until(&self) -> Tick {
         self.streams
             .values()
@@ -188,14 +226,16 @@ impl<I: Input> Session<I> {
             .unwrap_or(self.next)
     }
 
-    /// Exclusive end of the authoritative prefix after executing the issued batch.
+    /// After applying the latest batch, the game can commit effects for inputs
+    /// before this tick. A return value of 8 covers inputs 0 through 7 and the
+    /// resulting snapshot 8. Input 8 can still change.
     pub fn confirmed_until(&self) -> Tick {
         self.confirmed
     }
 
-    /// After executing the issued batch, snapshots and reconciliation state
-    /// strictly before this tick can be pruned. A forced replay can revisit
-    /// confirmed ticks, so confirmation alone is not a retention boundary.
+    /// After running the latest batch, the game can discard snapshots before
+    /// this tick. For example, if all ten inputs are confirmed but the game
+    /// replays the last two ticks on every advance, it still needs snapshot 8.
     pub fn earliest_replay_tick(&self) -> Tick {
         self.confirmed.min(self.next.history_start(self.options.sync_test.distance()))
     }
@@ -204,53 +244,63 @@ impl<I: Input> Session<I> {
         self.options
     }
 
-    /// Whether the starting roster contained only this machine. Losing all
-    /// peers later does not turn an online session into an offline session.
+    /// This returns true if the session started without remote clients. Losing
+    /// all peers later does not turn an online session into an offline one.
     pub fn started_offline(&self) -> bool {
         self.streams.len() == 1
     }
 
-    /// Retain this many prior snapshots in addition to the current one.
+    /// The game may need to replay up to this many ticks. It needs a snapshot
+    /// for each of them in addition to its current state.
     pub fn rollback_window(&self) -> usize {
         self.options
             .max_prediction
             .max(self.options.sync_test.distance()) as usize
     }
 
-    /// Number of snapshots to retain, including the current simulation tip.
+    /// Keep this many snapshots, including the current one. For example, to
+    /// replay the last two ticks when the game has reached snapshot 10,
+    /// keep snapshots 8, 9 and 10.
     pub fn required_snapshot_count(&self) -> usize {
         self.rollback_window() + 1
     }
 
-    /// Borrow an accepted input from the last `max(rollback_window(), 1)` ticks
-    /// or the delayed future. Earlier inputs may no longer be available.
+    /// Look up the controls assigned to one local tick, including any padding.
+    /// The result is `None` if the tick has not been assigned or the session
+    /// has already discarded the input. It keeps the last `rollback_window()`
+    /// ticks, with a minimum of one, and all assigned future inputs.
     pub fn local_input(&self, tick: Tick) -> Option<&I> {
         self.streams[&self.local].actual.get(&tick)
     }
 
-    /// Borrow retained local inputs in order, starting at `since` (inclusive).
-    /// Includes delayed inputs already assigned past the simulation tip.
+    /// Borrow the local inputs the session still holds, starting at `since`
+    /// if available. They arrive in tick order and include controls already
+    /// assigned to future ticks.
     pub fn local_inputs_since(&self, since: Tick) -> impl Iterator<Item = (Tick, &I)> {
         self.streams[&self.local].actual.range(since..).map(|(&tick, input)| (tick, input))
     }
 
-    /// Current delay after padding and any safe reductions so far.
+    /// This is the delay, in ticks, that the session currently applies to local
+    /// controls. It can take several samples to reach a lower target.
     pub fn effective_input_delay(&self) -> u32 {
         self.delay
     }
 
-    /// Requested delay. The effective delay can still differ while stalled or
-    /// waiting for a sample the application permits us to skip.
+    /// This is the most recent valid delay the application requested. It can
+    /// differ from the current delay while the game waits for a fresh sample
+    /// it can safely skip.
     pub fn target_input_delay(&self) -> u32 {
         self.target
     }
 
-    /// Request 0 to 127 ticks of delay. Before the first sample this sets the
-    /// effective delay immediately. Later calls replace the target for the next
-    /// fresh sample, never a stalled retry. Increases pad the missing suffix.
-    /// Each reduction discards one skippable fresh sample, never buffered input.
-    /// It can wait indefinitely if every sample matters.
-    /// An invalid delay leaves both the target and effective delay unchanged.
+    /// Request a delay of 0 to 127 ticks. Before the first sample, the new
+    /// delay takes effect immediately. Later requests apply to the next fresh
+    /// sample. Retrying a stalled tick does not count as a new sample.
+    ///
+    /// An increase fills the gap with real inputs using [`Input::pad`]. A
+    /// reduction skips one fresh sample at a time, only when [`Input::can_skip`]
+    /// allows it. If every sample matters, the delay can stay above the target
+    /// indefinitely. An invalid request leaves both delays unchanged.
     pub fn set_target_input_delay(&mut self, ticks: u32) -> Result<(), InvalidInputDelay> {
         if ticks >= WINDOW {
             return Err(InvalidInputDelay(ticks));
@@ -283,9 +333,10 @@ impl<I: Input> Session<I> {
         }
     }
 
-    /// Submit each requested result exactly once before advancing again.
-    /// An unexpected key leaves outstanding requests intact. A mismatch stops
-    /// this session and is reported again on the next advance.
+    /// Submit the checksum for each requested snapshot once before advancing
+    /// again. If you supply the wrong tick, the session still expects the same
+    /// results. If replaying unchanged inputs produced a different checksum,
+    /// the session stops.
     pub fn submit_checksum(&mut self, tick: Tick, value: u128) -> Result<(), ChecksumError> {
         self.events.check().map_err(ChecksumError::SessionFailed)?;
         let expected = self
@@ -317,7 +368,8 @@ impl<I: Input> Session<I> {
         let padding = local.until.ticks_until(assigned).map(|tick| (tick, pad.as_ref().unwrap().clone()));
         let additions: Vec<_> = padding.chain(std::iter::once((assigned, input))).collect();
 
-        // No accepted padding or queued retransmission may escape a failed sample.
+        // Encode the whole group before accepting any padding. If the actual
+        // sample is too large, no peer should receive just the padding.
         if !self.peers.is_empty() {
             self.output.append(&additions, self.options.max_bytes).map_err(SampleError::Encoding)?;
         }
@@ -361,8 +413,8 @@ impl<I: Input> Session<I> {
         {
             self.sample(collect())?;
 
-            // A skipped sample is still a fresh submission. Coalesce a simultaneous
-            // timeout rather than serializing another copy of the same window.
+            // Even when we skip a sample, peers may still need earlier inputs.
+            // If a retry is already due, one copy of those inputs is enough.
             for peer in self.peers.values_mut() {
                 peer.pending_send = true;
             }
@@ -371,8 +423,8 @@ impl<I: Input> Session<I> {
     }
 
     fn earliest_correction(&self) -> Option<Tick> {
-        // Compare only actual arrivals against predictions. A partially received
-        // run must not replace a prediction just because its basis changed.
+        // If we predicted ticks 8 and 9 and only tick 8 arrived, compare
+        // tick 8. A new guess for tick 9 is not evidence that we got it wrong.
         self.history
             .range(self.confirmed..)
             .find_map(|(&tick, old)| {
@@ -387,15 +439,18 @@ impl<I: Input> Session<I> {
             })
     }
 
-    /// Collect exactly once for a new tick, even on the first stall. Neither
-    /// retries nor replay consume another sample. Backpressure from a full
-    /// unacknowledged window stalls before collection. A correction may produce
-    /// a batch without advancing the tip. Finish one batch before requesting another.
-    /// Only ticks past the old tip count as new simulation work.
+    /// Ask the game to run any corrections and at most one new tick. Apply
+    /// all steps in the returned batch before calling this again. If the batch
+    /// only corrects earlier ticks, the simulation clock should not advance.
     ///
-    /// Submit a missing checksum and retry without resampling. Every other
-    /// [`AdvanceError`] requires stopping play. A failed local sample can have
-    /// consumed the closure, but none of its records have been published.
+    /// The session calls `collect` once when it needs fresh controls. It may
+    /// already have called it when `Ok(None)` tells you to wait. A retry for
+    /// the same tick will not consume another sample. If 128 inputs are still
+    /// waiting for a peer's receipt, the session can stall before collection.
+    ///
+    /// If a checksum is missing, submit it and retry. A [`SessionFailure`]
+    /// ends play. Even if `collect` has already run, the session never sends
+    /// part of a sample that it could not encode.
     pub fn advance_tick(
         &mut self,
         collect: impl FnOnce() -> I,
@@ -443,7 +498,7 @@ impl<I: Input> Session<I> {
 
             self.history.insert(tick, inputs.clone());
 
-            // The exclusive end is representable, so every resulting snapshot is too.
+            // We already checked that `end` fits, and `tick` is less than `end`.
             let snapshot_tick = Tick(tick.0 + 1);
             steps.push(SimulationStep {
                 snapshot_tick,
@@ -470,6 +525,8 @@ impl<I: Input> Session<I> {
         Ok(Some(SimulationBatch { start, steps }))
     }
 
+    /// Look up a connected peer's measurements. Local, unknown and departed
+    /// clients have no entry.
     pub fn network_stats(&self, id: ClientId) -> Option<NetworkStats> {
         let p = self.peers.get(&id)?;
         Some(NetworkStats {
@@ -478,7 +535,9 @@ impl<I: Input> Session<I> {
         })
     }
 
-    /// Smoothed simulation lead over the slowest active peer, in ticks.
+    /// A positive value estimates how many simulation ticks this machine is
+    /// ahead of the slowest peer. Until a peer answers a timing probe, the
+    /// session returns zero.
     pub fn tick_advantage(&self) -> f64 {
         self.peers
             .values()
@@ -497,8 +556,10 @@ impl<I: Input> Session<I> {
         Ok(self.events.queue.pop_front())
     }
 
-    /// Drain until `None` after servicing a group of arrivals, timers or a tick.
-    /// A returned datagram counts as sent even if the transport loses it.
+    /// Send each returned datagram to its destination. Call again until this
+    /// returns `None`, including after an advance that produced no simulation
+    /// work. The session counts the packet as sent even if the network loses
+    /// it. Once the session fails, it returns no more datagrams.
     pub fn pop_outgoing(&mut self) -> Option<Datagram> {
         if self.events.failure.is_some() {
             return None;
@@ -527,12 +588,15 @@ impl<I: Input> Session<I> {
         }
     }
 
-    /// Supply authenticated source IDs. Malformed, oversized, unknown and
-    /// out-of-window packets are ignored. Duplicates undergo framing and RLE
-    /// checks, but their old input references may already be gone. Drain replies
-    /// after each bounded group of arrivals, including during simulation.
-    /// A departure report cannot revoke confirmed history. A conflict stops
-    /// the session. [`Session::pop_event`] immediately reports [`SessionFailure::HistoryUnavailable`].
+    /// Pass the actual sender's ID and the time the packet arrived. If a relay
+    /// forwarded it, identify the original sender. The application must check
+    /// that the packet belongs to this session and that the sender is genuine.
+    ///
+    /// The session ignores malformed packets, unknown senders and inputs too
+    /// far ahead to store. It checks the size and structure of repeated inputs
+    /// without needing to reconstruct old values. Check [`Session::pop_event`]
+    /// after each group of arrivals, even while the game is busy. For example,
+    /// a report that a peer left before an already confirmed tick stops play.
     pub fn receive(&mut self, now: Duration, id: ClientId, data: &[u8]) {
         if self.events.failure.is_some() || data.len() > self.options.max_bytes {
             return;
@@ -614,9 +678,12 @@ impl<I: Input> Session<I> {
         peer.last_seen = Some(now);
     }
 
-    // Do not publish the result of an outstanding batch. A received checksum
-    // may also precede the actual inputs that make its snapshot authoritative.
+    // Wait until the game has returned every result from the previous batch.
+    // A peer can send a checksum before we have received all the inputs that
+    // produced it, so only compare snapshots we have confirmed locally.
     fn publish_checksums(&mut self) {
+        // A late peer report can refer to a snapshot up to 256 ticks behind
+        // us. A longer replay window also needs its older local results.
         let oldest = self
             .next
             .history_start((self.rollback_window() as u32).max(2 * WINDOW));
@@ -659,16 +726,19 @@ impl<I: Input> Session<I> {
         self.published = self.confirmed;
     }
 
-    /// End an active remote's stream at its received prefix. Local, unknown
-    /// and already disconnected IDs return [`NotActivePeer`] without changes.
-    /// Participants repeat departure reports every 250 ms. Any peer may report
-    /// a departure; applications must enforce their own route and kick policy.
+    /// Stop accepting inputs from this peer. The peer still contributes all
+    /// consecutive inputs received so far, including those for future ticks.
+    /// Local, unknown and departed IDs return [`NotActivePeer`] without changes.
+    ///
+    /// Every peer can report a departure. Clients repeat the report every
+    /// 250 ms. The application decides who can kick a player and when to close
+    /// a network route.
     pub fn disconnect(&mut self, id: ClientId) -> Result<(), NotActivePeer> {
         if !self.peers.contains_key(&id) {
             return Err(NotActivePeer { client: id });
         }
 
-        // An active peer's received prefix always covers confirmed history.
+        // We could not have confirmed a tick without this active peer's input.
         self.depart(id, self.streams[&id].until);
         Ok(())
     }
@@ -680,8 +750,8 @@ impl<I: Input> Session<I> {
             return;
         }
 
-        // Unlike local disconnects, a remote report can shorten the prefix
-        // after confirmation. Never ask the application to revoke those effects.
+        // Another machine may have missed inputs we already confirmed. The
+        // game may have played their sounds or discarded the saved state.
         if until < self.confirmed {
             self.events.fail(SessionFailure::HistoryUnavailable(until));
             return;
@@ -705,7 +775,10 @@ impl<I: Input> Session<I> {
         }
     }
 
-    /// Absolute monotonic deadline, or `None` when no peers remain.
+    /// This is the next deadline on the clock you use for [`Session::receive`],
+    /// not a delay to add to the current time. A deadline in the past means
+    /// work is ready now. There is no deadline after failure or when there are
+    /// no remote clients left.
     pub fn next_timeout(&self) -> Option<Duration> {
         if self.events.failure.is_some() {
             return None;
@@ -733,10 +806,10 @@ impl<I: Input> Session<I> {
             .min()
     }
 
-    /// Service due timers using the same monotonic origin as `receive`.
-    /// Deliver arrivals first at a tie; timeout removes an expired peer. Use
-    /// elapsed time from a recent origin. Deadlines clamp at `Duration::MAX`,
-    /// where further elapsed time can no longer be represented.
+    /// Use elapsed time from the same starting point as [`Session::receive`].
+    /// If a packet arrives exactly at a deadline, deliver it first so that an
+    /// active peer does not time out. Choose a recent starting point because
+    /// deadlines cannot advance past `Duration::MAX`.
     pub fn handle_timeout(&mut self, now: Duration) {
         if self.events.failure.is_some() {
             return;
@@ -791,8 +864,8 @@ impl<I: Input> Session<I> {
                     bytes,
                 });
 
-                // As in GGRS, status is symmetric. Repeat it so losing the
-                // initial report does not permanently strand another survivor.
+                // Each remaining client tells the others when a peer left.
+                // Repeat the report because the first datagram can get lost.
                 for (&client, stream) in &self.streams {
                     if let Some(until) = stream.left {
                         self.outgoing.push_back(Datagram {

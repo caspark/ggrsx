@@ -1,4 +1,4 @@
-# Two boxes over loopback
+# Play a two-player game on one machine
 
 Run these commands in separate terminals, in either order:
 
@@ -7,19 +7,37 @@ cargo run --example box_game -- 7000 7001
 cargo run --example box_game -- 7001 7000
 ```
 
-Move your green box with WASD. The blue box belongs to the other window.
-Each process waits for the other before creating a session. Close one window
-to see the other report an interruption and then a disconnect. Press Escape
-on the error screen. Restart both processes to play again.
+The first port belongs to the window you are starting. The second belongs to
+the other window. Each game waits for the other before it starts its clock.
 
-The application retries a hello until the other process echoes its launch
-token. It still answers retries after play starts. Each gameplay packet names
-both launches, so traffic left over from an earlier game cannot move a box.
-This trusts the configured loopback address. Tokens are not authentication.
+Use WASD to move the green box. Switch windows and you will see the same box
+in blue. The terminals periodically print checksums for confirmed snapshots.
+Both games should print the same value for the same snapshot.
 
-`box_game/main.rs` shows the drive loop, integer simulation and snapshot timeline.
-Restore once per batch and replace affected snapshots. Each step names its
-resulting snapshot and says whether to submit its checksum. The terminals periodically print confirmed checksums for comparison.
-The example displays operation errors and stops play. A larger integration can
-retry `AdvanceError::MissingChecksum` after submitting the requested result.
-`box_game/link.rs` handles the UDP envelope and readiness exchange.
+Close one window to see the other report an interruption and then a
+disconnect. Press Escape on the error screen. Restart both games to play
+again.
+
+## How the two games connect
+
+[`link.rs`](box_game/link.rs) handles UDP. Each game chooses a number to
+identify this launch and sends it repeatedly until the other game echoes it.
+One window can start playing while the other is still waiting for a reply,
+so both keep answering requests during play. Every gameplay packet names
+both launches. A delayed packet from an earlier game cannot move a box in
+the new game. This example trusts the other local process. The numbers do
+not authenticate the sender.
+
+## How the game handles rollback
+
+[`main.rs`](box_game/main.rs) saves the starting world as snapshot zero.
+When the session returns a batch of work, the game restores the starting
+snapshot once and saves the world after each step. If a prediction was
+wrong, the new snapshots replace the old ones. The game uses integer
+coordinates so the results do not depend on either window's size or speed.
+
+Each step says whether the game should submit a checksum for its result.
+This example submits it immediately and stops on any error. A game that
+computes checksums on a worker can recover from `AdvanceError::MissingChecksum`
+by submitting the missing result and trying again. A `SessionFailure` ends
+play even when the worker still has a result to return.

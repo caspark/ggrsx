@@ -161,8 +161,9 @@ fn restore_out_of_order_records_in_a_single_pass() {
     }
 }
 
-/// Precompute the entire authoritative sequence before running any sessions.
-/// This oracle knows nothing about how requests, timers or ACKs are implemented.
+/// First work out which controls each client should play using only the
+/// sample sequence and requested delays. Then check that all three games
+/// produce those inputs despite packet loss and different local delays.
 #[hegel::test]
 fn three_clients_with_changing_delay(tc: hegel::TestCase) {
     use hegel::generators as gs;
@@ -311,7 +312,8 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
     .unwrap();
     s.set_target_input_delay(delay).unwrap();
     s.handle_timeout(std::time::Duration::ZERO);
-    s.pop_outgoing().unwrap(); // initial probe
+    // Discard the first timing probe so only input packets remain.
+    s.pop_outgoing().unwrap();
     let oversized = Sample {
         held: true,
         command: Some("x".repeat(256)),
@@ -338,8 +340,9 @@ fn resume_large_reordered_inputs_at_the_next_deadline() {
         command: Some("\0".repeat(5 * 1024 * 1024)),
     };
 
-    // Both records compress to tiny datagrams. Their combined expansion exceeds
-    // one drive's budget, so deliver them in reverse with no further network I/O.
+    // Both inputs compress well, but expanding them together would exceed
+    // the limit for one call. Deliver them in reverse order and then stop
+    // sending. The next timer check must finish decoding the second input.
     a.advance_tick(|| command.clone()).unwrap();
     a.advance_tick(|| command.clone()).unwrap();
     let first = a.pop_outgoing().unwrap();

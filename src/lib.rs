@@ -1,36 +1,51 @@
-//! Rollback for a preconnected mesh. A relay is fine: provide the authenticated
-//! logical sender of each datagram and reject traffic from other sessions.
-//! There is no handshake. Agree on IDs, input format, initial state, tick rate,
-//! protocol version and packet limits before play. Match intervals to compare
-//! checksums. Delay, replay distance and prediction limits are local policies.
+//! ggrsx lets a game simulate a tick before every player's controls arrive.
+//! If the real controls differ from a prediction, the game restores a saved
+//! state and runs the affected ticks again. This is called rollback.
 //!
-//! # Drive loop
+//! Each machine runs one [`Session`] and supplies one [`Input`] per tick for
+//! everyone playing on that machine. The application connects the machines
+//! before play. They must agree on the client IDs, starting state, tick rate,
+//! input format, protocol version and packet limits. Use the same checksum
+//! interval to compare results. Each machine can choose its own input delay,
+//! prediction limit and replay settings.
 //!
-//! 1. Create a [`Session`] and save snapshot zero. Keep `required_snapshot_count()`
-//!    snapshots, including the current one.
-//! 2. Call `receive` for arrivals and `handle_timeout` at `next_timeout`, using
-//!    one local monotonic origin. Drain `pop_event` and `pop_outgoing` until empty.
-//!    Keep servicing the network while stalled or executing a batch.
-//! 3. When due, call `advance_tick` with a closure that consumes fresh controls.
-//!    Drain new output immediately. No batch means wait for input or a deadline.
-//! 4. Restore the batch's starting snapshot, apply each tick in order, and save
-//!    the result. Submit requested checksums by resulting snapshot before the
-//!    next advance. Only work past the previous tip moves the simulation clock.
-//! 5. Commit effects for inputs strictly before `confirmed_until` only after
-//!    executing the corresponding batch. A retry can confirm unchanged inputs
-//!    without a batch. Do not release the same effect twice on replay. Retain
-//!    snapshots from [`Session::earliest_replay_tick`] through the tip.
+//! # Running a game
 //!
-//! # Failure handling
+//! 1. Create the session and save snapshot zero, the state before input zero.
+//!    Reserve room for [`Session::required_snapshot_count`] snapshots.
+//! 2. Pass incoming packets to [`Session::receive`]. Every machine exchanges
+//!    packets with every other machine, even if a relay forwards them. Check
+//!    the original sender and reject packets from other games before delivery.
+//! 3. Call [`Session::handle_timeout`] when [`Session::next_timeout`] is due.
+//!    Use elapsed time from the same local clock for arrivals and timers.
+//!    Keep doing this while waiting for inputs or running a simulation batch.
+//! 4. When a tick is due, ask [`Session::advance_tick`] for work. Pass a
+//!    closure so the game only consumes controls when it needs a fresh sample.
+//!    If there is no work, wait for more input or the next deadline.
+//! 5. For each batch, restore its starting snapshot once. Run every step in
+//!    order and save the resulting snapshots. Submit any requested checksums
+//!    before asking for more work. Only a new tick moves the game clock forward.
 //!
-//! Correct invalid settings, delays and peer IDs at the call site. A missing
-//! checksum leaves the next sample untouched: supply the outstanding snapshot
-//! and retry. Stop on a replay mismatch or any other [`AdvanceError`].
+//! After each group of packets, timers or simulation updates, read events with
+//! [`Session::pop_event`] until it returns `Ok(None)`. Stop on `Err`. Send
+//! each packet from [`Session::pop_outgoing`] until it returns `None`.
 //!
-//! The application owns routing, clock, world and presentation. See the
-//! `box_game` example. Peer checksums are best-effort diagnostics. Disconnect
-//! reports are distributed, not consensus: unequal delivery can end the session
-//! if peers disagree about already confirmed history.
+//! After applying a batch, the game can commit effects for inputs before
+//! [`Session::confirmed_until`]. Even a call that returned no batch can
+//! confirm an earlier prediction. Avoid playing the same sound twice if a
+//! confirmed tick runs again. Keep snapshots starting at the earliest one
+//! that [`Session::earliest_replay_tick`] says the game may need.
+//!
+//! # Handling errors
+//!
+//! If a checksum is missing, submit it and try again. A [`SessionFailure`]
+//! ends the game. For example, one client might report that a peer left before
+//! a tick another client has already confirmed. Repeating departure reports
+//! helps when packets get lost, but it cannot resolve conflicting histories.
+//!
+//! The `box_game` example shows how to run two clients over loopback UDP.
+//! See the [comparison guide](https://github.com/caspark/ggrsx/blob/main/COMPARISON.md)
+//! if you are moving an existing game to this library.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -45,17 +60,20 @@ pub use session::Session;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{num::{NonZeroU16, NonZeroU32}, time::Duration};
 
+/// The application gives each machine a distinct ID. All machines must use
+/// the same IDs because the simulation receives inputs in that order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClientId(pub u64);
 
-/// Snapshot N precedes input N. Boundaries are exclusive, including confirmation.
+/// Snapshot 5 is the game state just before input 5. Running that input
+/// produces snapshot 6. Subtracting two ticks gives a signed difference.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 pub struct Tick(pub u32);
 
 impl Tick {
-    /// Initial snapshot, before any input has been applied.
+    /// The game starts at this snapshot before applying any inputs.
     pub const ZERO: Self = Self(0);
 
     // Clamp history and look-ahead windows only. Simulation advancement must fail
@@ -101,34 +119,47 @@ impl std::ops::Sub for Tick {
     }
 }
 
-/// One client's input per tick. Methods must be deterministic. Equality must
-/// mean identical simulation behavior: equal predictions are not rolled back.
-/// Serialization must round-trip without changing these semantics.
-/// Bound all collections in your deserializer,
-/// including nested fields. A packet byte limit cannot bound allocations made by serde.
+/// Implement this for the controls one machine supplies for one tick. Each
+/// method must give the same result for the same inputs. If a real input
+/// equals a prediction, the game will not replay that tick, so equal values
+/// must have identical effects. Sending and receiving an input must preserve
+/// those effects too.
+///
+/// Limit the size of every collection when deserializing, including nested
+/// fields. Even a small packet can tell a deserializer to allocate a large
+/// collection.
 pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
-    /// Speculate once from the last actual input and repeat until a correction.
+    /// Predict missing controls from the last real input. The session repeats
+    /// this prediction until more inputs arrive. Before the first real input
+    /// it uses `Default` instead.
     fn predict(&self) -> Self;
 
-    /// Increasing delay creates a gap in the authoritative input stream.
-    /// With delay 2, sample 10 occupies tick 12. At delay 4, sample 11 goes to
-    /// tick 15. Fill ticks 13 and 14 with copies of `sample_10.pad()`: keep
-    /// held controls but clear one-shot commands. All peers play these inputs,
-    /// even when prediction is disabled. Initial padding uses `Default`.
+    /// Fill the gap when the sender increases its delay. For example, with a
+    /// delay of 2, the sample taken at tick 10 goes to tick 12. If the delay
+    /// rises to 4, the next sample goes to tick 15. The sender calls `pad` on
+    /// the input for tick 12 and sends the result for ticks 13 and 14.
+    ///
+    /// A game might keep a held direction but clear a fire command. Every
+    /// peer plays these inputs, even with prediction disabled. Before the
+    /// first sample the session fills any gap with `Default`.
     fn pad(&self) -> Self;
 
-    /// Can we discard this fresh sample to reduce delay by one? `previous` is
-    /// the last buffered input. Even identical commands may need separate ticks.
+    /// May the session discard this fresh sample to reduce delay by one tick?
+    /// `previous` is the last input it assigned. Even two identical commands
+    /// might need separate ticks, for example if each one fires a shot.
     fn can_skip(&self, previous: &Self) -> bool;
 }
 
-/// Forced replay is independent of ordinary prediction and peer checksums.
+/// A game can deliberately replay recent ticks to exercise rollback, even
+/// offline or when no prediction needs correcting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SyncTest {
     #[default]
     Disabled,
-    /// Restore up to `distance` previous ticks on each advance. Set `verify`
-    /// to compare checksums when replaying the same input prefix.
+    /// Replay up to `distance` earlier ticks on each advance. With `verify`
+    /// enabled, the session compares the new checksums with the previous ones
+    /// until the first input that changed. A correction can legitimately
+    /// change every subsequent result.
     Replay { distance: NonZeroU16, verify: bool },
 }
 
@@ -140,32 +171,42 @@ impl SyncTest {
         }
     }
 
-    /// Whether forced replay requires checksums, even without peer comparison.
+    /// This returns true when the session checks its own replay results.
     pub fn verifies(self) -> bool {
         matches!(self, Self::Replay { verify: true, .. })
     }
 }
 
-/// Network records use Postcard, XOR against the preceding tick and per-tick
-/// run-length encoding. Every fresh submission and periodic retry resends the
-/// unacknowledged suffix (up to 128 records). Loss amplifies large inputs.
-/// A packet expands to at most 8 MiB; bound application collections as well.
+/// These settings control how far the game can predict and how the machines
+/// exchange inputs. Each sender uses Postcard to serialize inputs and compresses
+/// the differences between consecutive ticks. With each fresh sample or retry,
+/// it sends every input the recipient has yet to acknowledge, up to 128 ticks.
+/// Large inputs can therefore cost much more bandwidth when packets get lost.
+/// A packet can expand to at most 8 MiB before the game deserializes the inputs.
+///
+/// Choose a target of at least 64 bytes and a maximum between that target and
+/// 65,535 bytes. For example, if your transport allows 1,200 bytes and you add
+/// a 20-byte header, set both limits to at most 1,180. Each input must fit in
+/// one packet even on a retry, when acknowledging the other peer’s inputs can
+/// take up to five bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Maximum number of speculative ticks (0 to 127). Zero selects lockstep.
+    /// The game can predict 0 to 127 ticks ahead. Zero selects lockstep, where
+    /// every tick waits for real inputs.
     pub max_prediction: u32,
-    /// Optionally repeat earlier simulation work to exercise or verify rollback.
+    /// The game can replay recent ticks even when its predictions were right.
     pub sync_test: SyncTest,
-    /// Compare confirmed snapshot checksums with peers at multiples of this interval.
+    /// Peers compare confirmed snapshots at multiples of this interval, or skip
+    /// comparisons for `None`.
     pub checksum_interval: Option<NonZeroU32>,
-    /// Split between records at this soft limit (at least 64 bytes). One larger
-    /// record travels alone; the library never fragments a record.
+    /// The sender aims for this packet size or smaller, but a single large input
+    /// can exceed it.
     pub target_bytes: usize,
-    /// Hard limit including protocol framing. Must be between `target_bytes`
-    /// and 65,535. Each record must fit with its length, starting tick and a
-    /// five-byte ACK. Subtract application headers and respect transport limits.
+    /// This limit includes the library’s headers. Subtract any headers your
+    /// application adds from the transport limit.
     pub max_bytes: usize,
-    /// Must exceed 500 ms so idle peers can exchange at least two probes.
+    /// The session disconnects a peer after this much silence. Allow more than
+    /// 500 ms for timing probes.
     pub disconnect_timeout: Duration,
 }
 
@@ -184,6 +225,7 @@ impl Default for Options {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipChange {
+    /// This is the first tick for which this client supplies no input.
     Left(ClientId),
 }
 
@@ -195,47 +237,58 @@ pub struct ClientInput<I> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TickInputs<I> {
-    /// Active clients in ascending ID order, after this tick's membership changes.
+    /// Each active client contributes one input, in ascending ID order.
     pub clients: Vec<ClientInput<I>>,
+    /// Apply these changes before the inputs, including when replaying a tick.
     pub membership_changes: Vec<MembershipChange>,
 }
 
-/// One simulation tick. Apply membership changes before the inputs. The
-/// snapshot and its optional checksum describe the result, not the starting state.
+/// Run one tick using these inputs. `snapshot_tick` identifies the state
+/// after the tick, so the first step of a new game produces snapshot 1.
 #[derive(Debug)]
 pub struct SimulationStep<I> {
     pub snapshot_tick: Tick,
     pub inputs: TickInputs<I>,
-    /// Submit the result under `snapshot_tick` before the next advance.
+    /// If this is true, submit the resulting checksum under `snapshot_tick`
+    /// before asking the session for more work.
     pub needs_checksum: bool,
 }
 
 /// Restore snapshot `start` once and execute every step in order. Replace
-/// speculative snapshots with the results. The batch contains everything a
-/// simulation worker needs from the session, including the checksum schedule.
+/// the affected snapshots with the new results. A simulation worker can run
+/// the whole batch without consulting the session.
 #[derive(Debug)]
 pub struct SimulationBatch<I> {
     pub start: Tick,
     pub steps: Vec<SimulationStep<I>>,
 }
 
+/// Send these bytes together to the named client. A relay may add its own
+/// header, but it must deliver the original bytes to the receiving session.
 #[derive(Debug)]
 pub struct Datagram {
     pub destination: ClientId,
     pub bytes: Vec<u8>,
 }
 
-/// Asynchronous notifications. Update UI and routing, not simulation state:
-/// use `TickInputs::membership_changes` for changes that recur on replay.
+/// Use these notices to update the display or close network connections. The
+/// simulation should use [`TickInputs::membership_changes`] instead, so it
+/// removes a departing client at the same tick every time it runs.
 #[derive(Debug)]
 pub enum Event {
+    /// The peer has been silent for half the allowed time. `deadline` is
+    /// when the session will disconnect it if no valid packet arrives.
     Interrupted {
         client: ClientId,
         deadline: Duration,
     },
+    /// We heard from this peer again before its deadline.
     Resumed(ClientId),
+    /// The session no longer exchanges packets with this peer. The game
+    /// may still have inputs to play from before the departure.
     Disconnected(ClientId),
-    /// Best effort. Repeated reports can produce duplicate notifications.
+    /// The peer reported a different checksum for a confirmed snapshot.
+    /// Repeated reports can produce more than one notification.
     Desync {
         client: ClientId,
         tick: Tick,
