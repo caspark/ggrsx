@@ -15,3 +15,5 @@ Use Hegel for generated state-machine and wire tests. The `hegel` and `hegel-rev
 ## Readability
 
 Keep each type next to its inherent implementation. Leave blank lines between meaningful steps inside functions, including examples and tests. Keep field initializers together. Explain surprising decisions and the failures they prevent in plain English beside the relevant code. State current contracts at public APIs. Keep overview docs architectural, and let applications own transport and gameplay decisions. Review the result as a reader; automatic formatting does not provide these boundaries.
+
+Separate consecutive functions, trait methods, types, impl blocks and other distinct items with a blank line. Keep attributes and documentation attached to their item. Inspect these boundaries by hand in addition to checking formatting.

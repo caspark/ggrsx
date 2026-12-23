@@ -362,6 +362,7 @@ mod tests {
             assert!(decode(&[], bytes, MAX_DECODED).is_none());
         }
     }
+
     #[hegel::test]
     fn exact_record_size_includes_only_required_framing(tc: TestCase) {
         let start = Tick(tc.draw(gs::integers::<u32>()));
@@ -396,9 +397,11 @@ mod tests {
         fn predict(&self) -> Self {
             Self
         }
+
         fn pad(&self) -> Self {
             Self
         }
+
         fn can_skip(&self, _: &Self) -> bool {
             true
         }

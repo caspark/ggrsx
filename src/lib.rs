@@ -66,6 +66,7 @@ impl Tick {
 
 impl std::ops::Sub for Tick {
     type Output = i64;
+
     fn sub(self, rhs: Self) -> i64 {
         i64::from(self.0) - i64::from(rhs.0)
     }
@@ -98,7 +99,7 @@ pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
 /// A packet expands to at most 8 MiB; bound application collections as well.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Maximum number of speculative ticks (0–127). Zero selects lockstep.
+    /// Maximum number of speculative ticks (0 to 127). Zero selects lockstep.
     pub max_prediction: u32,
     /// Replay this many previous ticks (up to 65,535) before each new tick. Zero disables forced replay.
     pub sync_test_distance: u32,
@@ -174,7 +175,7 @@ pub struct ClientInput<I> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TickInputs<I> {
-    /// Active clients in ascending ID order, after this tick’s membership changes.
+    /// Active clients in ascending ID order, after this tick's membership changes.
     pub clients: Vec<ClientInput<I>>,
     pub membership_changes: Vec<MembershipChange>,
 }
@@ -254,6 +255,7 @@ impl<I: Input> Stream<I> {
 // lazily for a single peer at a time when the application drains them.
 #[derive(Default)]
 struct Replies(VecDeque<Datagram>);
+
 impl Replies {
     fn push_back(&mut self, packet: Datagram) {
         if self.0.len() < 4096 {
@@ -406,7 +408,7 @@ impl<I: Input> Session<I> {
         self.target
     }
 
-    /// Request 0–127 ticks of delay. Before the first sample this sets the
+    /// Request 0 to 127 ticks of delay. Before the first sample this sets the
     /// effective delay immediately. Later calls replace the target for the next
     /// fresh sample, never a stalled retry. Increases pad the missing suffix.
     /// Each reduction discards one skippable fresh sample, never buffered input.
@@ -678,8 +680,8 @@ impl<I: Input> Session<I> {
 
     /// Supply authenticated source IDs. Malformed, oversized, unknown and
     /// out-of-window packets are ignored. Duplicates undergo framing and RLE
-    /// checks, but their old input references may already be gone. Drain responses
-    /// after each receive call, including while simulation is in progress.
+    /// checks, but their old input references may already be gone. Drain replies
+    /// after each bounded group of arrivals, including during simulation.
     pub fn receive(&mut self, now: Duration, id: ClientId, data: &[u8]) {
         if data.len() > self.options.max_bytes {
             return;
@@ -873,7 +875,9 @@ impl<I: Input> Session<I> {
     }
 
     /// Service due timers using the same monotonic origin as `receive`.
-    /// Deliver arrivals first at a tie; timeout removes an expired peer.
+    /// Deliver arrivals first at a tie; timeout removes an expired peer. Use
+    /// elapsed time from a recent origin. Deadlines clamp at `Duration::MAX`,
+    /// where further elapsed time can no longer be represented.
     pub fn handle_timeout(&mut self, now: Duration) {
         let timeout = self.options.disconnect_timeout;
         let mut lost = Vec::new();

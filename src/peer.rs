@@ -4,8 +4,11 @@ pub(super) const PROBE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkStats {
+    /// Smoothed probe round trip, absent until the first matched reply.
     pub round_trip: Option<Duration>,
+    /// Signed local simulation lead in ticks. Negative means the peer is ahead.
     pub tick_advantage: f64,
+    /// Unacknowledged input records, independent of transport queue sizes.
     pub send_queue_len: u32,
 }
 

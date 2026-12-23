@@ -2,6 +2,7 @@ use ggrsx::*;
 use hegel::{TestCase, generators as gs};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct Pad(u32);
 

@@ -20,6 +20,7 @@ impl Input for Byte {
 
 const A: ClientId = ClientId(101);
 const B: ClientId = ClientId(42);
+
 fn new() -> Session<Byte> {
     Session::new(A, [B], Options::default()).unwrap()
 }
@@ -529,7 +530,7 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
     s.handle_timeout(timeout - Duration::from_nanos(1));
 
     assert!(
-        matches!(s.pop_event(),Some(Event::Interrupted{client:B,deadline}) if deadline==timeout)
+        matches!(s.pop_event(), Some(Event::Interrupted { client: B, deadline }) if deadline == timeout)
     );
     s.handle_timeout(timeout);
 
@@ -561,7 +562,7 @@ fn repeated_departure_uses_the_shortest_safe_prefix(tc: TestCase) {
         s.receive(Duration::ZERO, B, &report);
     }
 
-    assert!(matches!(s.pop_event(),Some(Event::Disconnected(id)) if id==c));
+    assert!(matches!(s.pop_event(), Some(Event::Disconnected(id)) if id == c));
     assert!(s.pop_event().is_none());
     for _ in 4..8 {
         s.advance_tick(Byte::default).unwrap().unwrap();
@@ -648,5 +649,53 @@ fn timeouts_must_allow_idle_probes() {
         };
 
         assert_eq!(Session::<Byte>::new(A, [B], options).is_ok(), millis > 500);
+    }
+}
+
+#[hegel::test]
+fn authoritative_padding_survives_the_wire(tc: TestCase) {
+    let initial = tc.draw(gs::integers::<u32>().max_value(126));
+    let target = tc.draw(gs::integers::<u32>().min_value(initial + 1).max_value(127));
+    let held = Byte(tc.draw(gs::integers::<u8>().min_value(1)));
+
+    // Byte::pad repeats a held value. Its predictor increments it, so even a
+    // single accidental prediction inside the authoritative gap is observable.
+    let mut a = new();
+    let mut b = Session::<Byte>::new(B, [A], Options { max_prediction: 0, ..Default::default() }).unwrap();
+    a.set_input_delay(initial).unwrap();
+    a.advance_tick(|| held.clone()).unwrap();
+    while let Some(packet) = a.pop_outgoing() {
+        b.receive(Duration::ZERO, A, &packet.bytes);
+    }
+    while let Some(packet) = b.pop_outgoing() {
+        a.receive(Duration::ZERO, B, &packet.bytes);
+    }
+
+    // Consume tick zero to free the far end of the receive window when the
+    // next sample is assigned to tick 128.
+    let first = b.advance_tick(Byte::default).unwrap().unwrap();
+    let expected = if initial == 0 { held.clone() } else { Byte::default() };
+    assert_eq!(first.inputs[0].clients[1].input, expected);
+
+    a.set_input_delay(target).unwrap();
+    a.advance_tick(Byte::default).unwrap().unwrap();
+    while let Some(packet) = a.pop_outgoing() {
+        b.receive(Duration::ZERO, A, &packet.bytes);
+    }
+
+    for tick in 1..=target + 1 {
+        let expected = if (initial..=target).contains(&tick) { held.clone() } else { Byte::default() };
+        assert_eq!(a.local_input(Tick(tick)), Some(&expected));
+
+        // Keep acknowledgements flowing so the reverse stream cannot stall.
+        while let Some(packet) = b.pop_outgoing() {
+            a.receive(Duration::ZERO, B, &packet.bytes);
+        }
+        while let Some(packet) = a.pop_outgoing() {
+            b.receive(Duration::ZERO, A, &packet.bytes);
+        }
+        let batch = b.advance_tick(Byte::default).unwrap().unwrap();
+        assert_eq!(batch.inputs[0].clients[1].input, expected);
+        assert!(!batch.inputs[0].clients[1].predicted);
     }
 }
