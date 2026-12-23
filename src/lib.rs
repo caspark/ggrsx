@@ -18,7 +18,8 @@
 //!    next advance. Only work past the previous tip moves the simulation clock.
 //! 5. Commit effects for inputs strictly before `confirmed_until` only after
 //!    executing the corresponding batch. A retry can confirm unchanged inputs
-//!    without a batch. Do not release the same effect twice on replay.
+//!    without a batch. Do not release the same effect twice on replay. Retain
+//!    snapshots from [`Session::earliest_replay_tick`] through the tip.
 //!
 //! # Failure handling
 //!
@@ -42,7 +43,7 @@ pub use peer::NetworkStats;
 pub use session::Session;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::Duration;
+use std::{num::{NonZeroU16, NonZeroU32}, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClientId(pub u64);
@@ -54,6 +55,9 @@ pub struct ClientId(pub u64);
 pub struct Tick(pub u32);
 
 impl Tick {
+    /// Initial snapshot, before any input has been applied.
+    pub const ZERO: Self = Self(0);
+
     // Clamp history and look-ahead windows only. Simulation advancement must fail
     // on exhaustion rather than returning the same tick twice.
     fn history_start(self, count: u32) -> Self {
@@ -64,12 +68,28 @@ impl Tick {
         Self(self.0.saturating_add(count))
     }
 
+    /// Move back by `offset` ticks, or return `None` before the initial snapshot.
+    pub fn checked_sub(self, offset: u32) -> Option<Self> {
+        self.0.checked_sub(offset).map(Self)
+    }
+
+    /// Iterate from this tick up to but excluding `end`. A reversed range is empty.
+    pub fn ticks_until(self, end: Self) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator {
+        (self.0..end.0).map(Self)
+    }
+
     /// Return `TickExhausted` instead of wrapping past `u32::MAX`.
     pub fn checked_add(self, offset: u32) -> Result<Self, TickExhausted> {
         self.0
             .checked_add(offset)
             .map(Self)
             .ok_or(TickExhausted)
+    }
+}
+
+impl std::fmt::Display for Tick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -102,6 +122,30 @@ pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
     fn can_skip(&self, previous: &Self) -> bool;
 }
 
+/// Forced replay is independent of ordinary prediction and peer checksums.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyncTest {
+    #[default]
+    Disabled,
+    /// Restore up to `distance` previous ticks on each advance. Set `verify`
+    /// to compare checksums when replaying the same input prefix.
+    Replay { distance: NonZeroU16, verify: bool },
+}
+
+impl SyncTest {
+    fn distance(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Replay { distance, .. } => u32::from(distance.get()),
+        }
+    }
+
+    /// Whether forced replay requires checksums, even without peer comparison.
+    pub fn verifies(self) -> bool {
+        matches!(self, Self::Replay { verify: true, .. })
+    }
+}
+
 /// Network records use Postcard, XOR against the preceding tick and per-tick
 /// run-length encoding. Every fresh submission and periodic retry resends the
 /// unacknowledged suffix (up to 128 records). Loss amplifies large inputs.
@@ -110,13 +154,10 @@ pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
 pub struct Options {
     /// Maximum number of speculative ticks (0 to 127). Zero selects lockstep.
     pub max_prediction: u32,
-    /// Replay this many previous ticks (up to 65,535) before each new tick. Zero disables forced replay.
-    pub sync_test_distance: u32,
-    /// Disable to exercise forced replay without the cost of checksumming each
-    /// result. Network checksum requests are independent of this setting.
-    pub verify_replay: bool,
+    /// Optionally repeat earlier simulation work to exercise or verify rollback.
+    pub sync_test: SyncTest,
     /// Compare confirmed snapshot checksums with peers at multiples of this interval.
-    pub checksum_interval: Option<u32>,
+    pub checksum_interval: Option<NonZeroU32>,
     /// Split between records at this soft limit (at least 64 bytes). One larger
     /// record travels alone; the library never fragments a record.
     pub target_bytes: usize,
@@ -132,8 +173,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             max_prediction: 8,
-            sync_test_distance: 0,
-            verify_replay: true,
+            sync_test: SyncTest::Disabled,
             checksum_interval: None,
             target_bytes: 1200,
             max_bytes: 65507,

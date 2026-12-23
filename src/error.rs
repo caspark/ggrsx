@@ -7,8 +7,6 @@ use std::{error::Error, fmt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCreationError {
     PredictionWindowTooLarge(u32),
-    ReplayDistanceTooLarge(u32),
-    ZeroChecksumInterval,
     InvalidPacketLimits { target_bytes: usize, max_bytes: usize },
     DisconnectTimeoutTooShort(std::time::Duration),
     /// The ID occurs twice, possibly once as the local client.
@@ -19,8 +17,6 @@ impl fmt::Display for SessionCreationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PredictionWindowTooLarge(ticks) => write!(f, "max_prediction {ticks} exceeds 127 ticks"),
-            Self::ReplayDistanceTooLarge(ticks) => write!(f, "sync_test_distance {ticks} exceeds 65535 ticks"),
-            Self::ZeroChecksumInterval => f.write_str("checksum_interval must be positive or None"),
             Self::InvalidPacketLimits { target_bytes, max_bytes } => write!(f, "invalid packet target {target_bytes} and maximum {max_bytes}; expected 64 <= target_bytes <= max_bytes <= 65535"),
             Self::DisconnectTimeoutTooShort(timeout) => write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms"),
             Self::DuplicateClient(id) => write!(f, "client {} occurs twice in the roster", id.0),

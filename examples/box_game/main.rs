@@ -105,7 +105,7 @@ async fn play() -> Result<()> {
     }
 
     // Only connected players have a timeout, a simulation clock or a world.
-    let options = Options { checksum_interval: Some(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
+    let options = Options { checksum_interval: std::num::NonZeroU32::new(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
     let mut session = Session::new(link.local, [link.remote], options)?;
     session.set_input_delay(3)?;
     let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, link.remote))]));
@@ -147,14 +147,14 @@ async fn play() -> Result<()> {
                 Event::Interrupted { .. } => interrupted = true,
                 Event::Resumed(_) => interrupted = false,
                 Event::Disconnected(_) => return Err("Peer disconnected".into()),
-                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {}", tick.0).into()),
+                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {tick}").into()),
             }
         }
 
         let confirmed = session.confirmed_until();
         if confirmed >= next_report {
             if let Some(world) = timeline.0.get(&next_report) {
-                eprintln!("Confirmed {}: {:x}", next_report.0, world.checksum());
+                eprintln!("Confirmed {next_report}: {:x}", world.checksum());
             }
             next_report = next_report.checked_add(120)?;
         }
@@ -162,7 +162,7 @@ async fn play() -> Result<()> {
         let status = if interrupted {
             "Connection interrupted...".to_string()
         } else {
-            format!("WASD: green box   Tick {}   Confirmed {}", session.next_tick().0, confirmed.0)
+            format!("WASD: green box   Tick {}   Confirmed {}", session.next_tick(), confirmed)
         };
         draw(&timeline.0[&session.next_tick()], link.local, &status);
         next_frame().await;

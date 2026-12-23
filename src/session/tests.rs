@@ -1,4 +1,6 @@
 use super::*;
+use crate::SyncTest;
+use std::num::{NonZeroU16, NonZeroU32};
 use serde::{Deserialize, Serialize};
 use hegel::{TestCase, generators as gs};
 
@@ -196,8 +198,8 @@ fn arbitrary_datagrams_and_retry(tc: TestCase) {
 #[test]
 fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     let options = Options {
-        sync_test_distance: 3,
-        checksum_interval: Some(1),
+        sync_test: SyncTest::Replay { distance: NonZeroU16::new(3).unwrap(), verify: true },
+        checksum_interval: Some(NonZeroU32::MIN),
         ..Default::default()
     };
 
@@ -336,6 +338,12 @@ fn tick_arithmetic_matches_wide_integers(tc: TestCase) {
     let b = tc.draw(gs::integers::<u32>());
 
     assert_eq!(Tick(a) - Tick(b), i64::from(a) - i64::from(b));
+    assert_eq!(Tick(a).checked_sub(b), a.checked_sub(b).map(Tick));
+    let mut range = Tick(a).ticks_until(Tick(b));
+    assert_eq!(range.len(), b.saturating_sub(a) as usize);
+    if a < b {
+        assert_eq!(range.next_back(), Some(Tick(b - 1)));
+    }
     let sum = u64::from(a) + u64::from(b);
 
     assert_eq!(
@@ -348,20 +356,19 @@ fn tick_arithmetic_matches_wide_integers(tc: TestCase) {
 
 #[hegel::test]
 fn valid_limits_and_roster(tc: TestCase) {
+    let distance = tc.draw(gs::integers::<u16>());
+    let verify = tc.draw(gs::booleans());
     let options = Options {
         max_prediction: tc.draw(gs::integers::<u32>().max_value(128)),
-        sync_test_distance: tc.draw(gs::integers::<u32>().max_value(65536)),
-        checksum_interval: Some(tc.draw(gs::integers::<u32>())),
+        sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| SyncTest::Replay { distance, verify }),
+        checksum_interval: NonZeroU32::new(tc.draw(gs::integers::<u32>())),
         target_bytes: tc.draw(gs::integers::<u16>()) as usize,
         max_bytes: tc.draw(gs::integers::<u32>().max_value(65536)) as usize,
         disconnect_timeout: Duration::from_millis(tc.draw(gs::integers::<u64>())),
-        verify_replay: tc.draw(gs::booleans()),
     };
     let session = Session::<Byte>::new(A, [], options);
 
     let valid = options.max_prediction < 128
-        && options.sync_test_distance <= 65535
-        && options.checksum_interval != Some(0)
         && (64..=options.max_bytes).contains(&options.target_bytes)
         && options.max_bytes < 65536
         && options.disconnect_timeout > Duration::from_millis(500);
@@ -369,8 +376,6 @@ fn valid_limits_and_roster(tc: TestCase) {
         let error = session.err().expect("invalid options must reject session creation");
         match error {
             SessionCreationError::PredictionWindowTooLarge(ticks) => assert!(ticks > 127),
-            SessionCreationError::ReplayDistanceTooLarge(ticks) => assert!(ticks > 65535),
-            SessionCreationError::ZeroChecksumInterval => assert_eq!(options.checksum_interval, Some(0)),
             SessionCreationError::InvalidPacketLimits { target_bytes, max_bytes } => {
                 assert!(target_bytes < 64 || target_bytes > max_bytes || max_bytes > 65535);
             }
@@ -385,7 +390,7 @@ fn valid_limits_and_roster(tc: TestCase) {
     assert_eq!(session.options().max_prediction, options.max_prediction);
     assert_eq!(
         session.rollback_need(),
-        options.max_prediction.max(options.sync_test_distance) as usize
+        options.max_prediction.max(u32::from(distance)) as usize
     );
     assert!(session.is_offline());
     session.advance_tick(Byte::default).unwrap().unwrap();
@@ -484,16 +489,15 @@ fn correction_only_uses_earliest_mismatch(tc: TestCase) {
 #[hegel::test]
 fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
     let verify = tc.draw(gs::booleans());
-    let distance = tc.draw(gs::integers::<u32>().max_value(12));
+    let distance = tc.draw(gs::integers::<u16>().max_value(12));
     let period = tc.draw(gs::integers::<u32>().min_value(1).max_value(9));
 
     let mut s = Session::new(
         A,
         [],
         Options {
-            verify_replay: verify,
-            sync_test_distance: distance,
-            checksum_interval: Some(period),
+            sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| SyncTest::Replay { distance, verify }),
+            checksum_interval: NonZeroU32::new(period),
             ..Default::default()
         },
     )
@@ -502,7 +506,8 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
     for n in 0u32..10 {
         let batch = s.advance_tick(Byte::default).unwrap().unwrap();
 
-        assert_eq!(batch.start, Tick(n.saturating_sub(distance)));
+        assert_eq!(batch.start, Tick(n.saturating_sub(u32::from(distance))));
+        assert_eq!(s.earliest_replay_tick(), Tick((n + 1).saturating_sub(u32::from(distance))));
         for t in batch.start.0 + 1..=n + 1 {
             let required = verify && distance > 0 || t.is_multiple_of(period);
 
@@ -802,4 +807,22 @@ fn event_overflow_is_not_a_stall() {
     }
 
     assert_eq!(session.advance_tick(|| panic!("sampled")).unwrap_err(), AdvanceError::EventOverflow);
+}
+
+#[hegel::test]
+fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
+    let delay = tc.draw(gs::integers::<u32>().max_value(127));
+    let since = tc.draw(gs::integers::<u32>().max_value(150));
+    let mut session = Session::new(A, [], Options { max_prediction: 0, ..Default::default() }).unwrap();
+    session.set_input_delay(delay).unwrap();
+    for value in 1..=12 {
+        session.advance_tick(|| Byte(value)).unwrap().unwrap();
+    }
+
+    // With no rollback, only the last simulated input and the delayed future remain.
+    let expected = (since.max(11)..12 + delay).map(|tick| {
+        let value = (tick + 1).saturating_sub(delay) as u8;
+        (Tick(tick), Byte(value))
+    });
+    assert!(session.local_inputs_since(Tick(since)).map(|(tick, input)| (tick, input.clone())).eq(expected));
 }

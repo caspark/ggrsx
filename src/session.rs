@@ -141,12 +141,6 @@ impl<I: Input> Session<I> {
         if options.max_prediction >= WINDOW {
             return Err(SessionCreationError::PredictionWindowTooLarge(options.max_prediction));
         }
-        if options.sync_test_distance > u16::MAX.into() {
-            return Err(SessionCreationError::ReplayDistanceTooLarge(options.sync_test_distance));
-        }
-        if options.checksum_interval == Some(0) {
-            return Err(SessionCreationError::ZeroChecksumInterval);
-        }
         if options.target_bytes < 64 || options.target_bytes > options.max_bytes || options.max_bytes > 65535 {
             return Err(SessionCreationError::InvalidPacketLimits { target_bytes: options.target_bytes, max_bytes: options.max_bytes });
         }
@@ -206,6 +200,13 @@ impl<I: Input> Session<I> {
         self.confirmed
     }
 
+    /// After executing the issued batch, snapshots and reconciliation state
+    /// strictly before this tick can be pruned. A forced replay can revisit
+    /// confirmed ticks, so confirmation alone is not a retention boundary.
+    pub fn earliest_replay_tick(&self) -> Tick {
+        self.confirmed.min(self.next.history_start(self.options.sync_test.distance()))
+    }
+
     pub fn options(&self) -> Options {
         self.options
     }
@@ -220,13 +221,19 @@ impl<I: Input> Session<I> {
     pub fn rollback_need(&self) -> usize {
         self.options
             .max_prediction
-            .max(self.options.sync_test_distance) as usize
+            .max(self.options.sync_test.distance()) as usize
     }
 
     /// Borrow an accepted input from the last `max(rollback_need(), 1)` ticks
     /// or the delayed future. Earlier inputs may no longer be available.
     pub fn local_input(&self, tick: Tick) -> Option<&I> {
         self.streams[&self.local].actual.get(&tick)
+    }
+
+    /// Borrow retained local inputs in order, starting at `since` (inclusive).
+    /// Includes delayed inputs already assigned past the simulation tip.
+    pub fn local_inputs_since(&self, since: Tick) -> impl Iterator<Item = (Tick, &I)> {
+        self.streams[&self.local].actual.range(since..).map(|(&tick, input)| (tick, input))
     }
 
     pub fn input_delay(&self) -> u32 {
@@ -256,12 +263,12 @@ impl<I: Input> Session<I> {
     }
 
     fn request_checksum(&mut self, snapshot: Tick, unchanged: Tick) {
-        let verify = self.options.sync_test_distance > 0 && self.options.verify_replay;
+        let verify = self.options.sync_test.verifies();
         if verify
             || self
                 .options
                 .checksum_interval
-                .is_some_and(|n| snapshot.0.is_multiple_of(n))
+                .is_some_and(|n| snapshot.0.is_multiple_of(n.get()))
         {
             let previous = if verify && snapshot <= unchanged {
                 self.checksums.get(&snapshot).copied()
@@ -307,7 +314,7 @@ impl<I: Input> Session<I> {
         let assigned = self.next.checked_add(delay).map_err(|TickExhausted| SampleError::TickExhausted)?;
         let until = assigned.checked_add(1).map_err(|TickExhausted| SampleError::TickExhausted)?;
         let pad = (assigned > local.until).then(|| previous.map(Input::pad).unwrap_or_default());
-        let padding = (local.until.0..assigned.0).map(|n| (Tick(n), pad.as_ref().unwrap().clone()));
+        let padding = local.until.ticks_until(assigned).map(|tick| (tick, pad.as_ref().unwrap().clone()));
         let additions: Vec<_> = padding.chain(std::iter::once((assigned, input))).collect();
 
         // No accepted padding or queued retransmission may escape a failed sample.
@@ -428,11 +435,11 @@ impl<I: Input> Session<I> {
 
         let end = self.next.checked_add(u32::from(advance)).map_err(|TickExhausted| AdvanceError::TickExhausted)?;
         let unchanged = correction.unwrap_or(self.next);
-        let start = unchanged.min(self.next.history_start(self.options.sync_test_distance));
+        let start = unchanged.min(self.next.history_start(self.options.sync_test.distance()));
 
         let mut inputs = Vec::new();
 
-        for tick in (start.0..end.0).map(Tick) {
+        for tick in start.ticks_until(end) {
             let values = if tick < unchanged {
                 self.history.get(&tick).cloned()
             } else {
@@ -553,7 +560,7 @@ impl<I: Input> Session<I> {
                     && self
                         .options
                         .checksum_interval
-                        .is_some_and(|n| tick.0.is_multiple_of(n)) =>
+                        .is_some_and(|n| tick.0.is_multiple_of(n.get())) =>
             {
                 peer.checksums.entry(tick).or_insert(value);
             }
@@ -617,7 +624,7 @@ impl<I: Input> Session<I> {
                 std::ops::Bound::Excluded(self.published),
                 std::ops::Bound::Included(self.confirmed),
             )) {
-                if tick.0.is_multiple_of(interval) {
+                if tick.0.is_multiple_of(interval.get()) {
                     self.outgoing.push_back(Datagram {
                         destination: client,
                         bytes: Header::Checksum { tick, value }.bytes(),

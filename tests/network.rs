@@ -1,7 +1,7 @@
 use ggrsx::*;
 use hegel::{TestCase, generators as gs};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, num::{NonZeroU16, NonZeroU32}, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 struct Pad(u32);
@@ -36,10 +36,11 @@ fn delivery_recovers(tc: TestCase) {
         tc.draw(gs::integers::<u32>().max_value(30)),
     ];
 
+    let distance = tc.draw(gs::integers::<u16>().max_value(5));
     let options = Options {
         max_prediction: tc.draw(gs::integers::<u32>().max_value(8)),
-        sync_test_distance: tc.draw(gs::integers::<u32>().max_value(5)),
-        checksum_interval: Some(4),
+        sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| SyncTest::Replay { distance, verify: true }),
+        checksum_interval: NonZeroU32::new(4),
         ..Default::default()
     };
 
@@ -109,6 +110,8 @@ fn delivery_recovers(tc: TestCase) {
                 }
             }
             let confirmed = s.confirmed_until().0 as usize;
+            let replay_start = s.next_tick().0.saturating_sub(u32::from(distance));
+            assert_eq!(s.earliest_replay_tick(), Tick(replay_start.min(confirmed as u32)));
 
             assert_eq!(history[i][..=confirmed], reference[..=confirmed]);
             assert!(s.next_tick() - s.confirmed_until() <= options.max_prediction as i64);
@@ -210,7 +213,7 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
         IDS[0],
         [],
         Options {
-            sync_test_distance: 1,
+            sync_test: SyncTest::Replay { distance: NonZeroU16::MIN, verify: true },
             max_prediction: 0,
             ..Default::default()
         },
@@ -243,7 +246,7 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
 fn lockstep_peers_detect_different_results() {
     let [mut a, mut b] = pair(Options {
         max_prediction: 0,
-        checksum_interval: Some(1),
+        checksum_interval: Some(NonZeroU32::MIN),
         ..Default::default()
     });
 
@@ -274,8 +277,7 @@ fn lockstep_peers_detect_different_results() {
 #[test]
 fn replay_uses_departure_tick_instead_of_current_membership() {
     let [mut a, mut b] = pair(Options {
-        sync_test_distance: 3,
-        verify_replay: false,
+        sync_test: SyncTest::Replay { distance: NonZeroU16::new(3).unwrap(), verify: false },
         ..Default::default()
     });
     b.advance_tick(Pad::default).unwrap();
