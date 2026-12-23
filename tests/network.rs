@@ -65,7 +65,7 @@ fn delivery_recovers(tc: TestCase) {
 
     let mut decisions = trace.iter().copied();
     for (s, d) in sessions.iter_mut().zip(delays) {
-        s.set_input_delay(d).unwrap();
+        s.set_target_input_delay(d).unwrap();
     }
 
     for step in 0..500 {
@@ -87,12 +87,12 @@ fn delivery_recovers(tc: TestCase) {
                 })
                 .unwrap()
             {
-                assert!(values.start.0 >= tick.saturating_sub(s.rollback_need() as u32));
+                assert!(values.start.0 >= tick.saturating_sub(s.rollback_window() as u32));
                 let states = &mut history[i];
                 states.truncate(values.start.0 as usize + 1);
-                for frame in values.inputs {
-                    assert_eq!(frame.clients.len(), 2);
-                    let [a, b] = &frame.clients[..] else {
+                for step in values.steps {
+                    assert_eq!(step.inputs.clients.len(), 2);
+                    let [a, b] = &step.inputs.clients[..] else {
                         unreachable!()
                     };
 
@@ -102,9 +102,9 @@ fn delivery_recovers(tc: TestCase) {
                         .unwrap()
                         .wrapping_mul(31)
                         .wrapping_add(a.input.0 as u128 * 1000 + b.input.0 as u128);
-                    let snapshot = Tick(states.len() as u32);
-                    if s.needs_checksum(snapshot) {
-                        s.submit_checksum(snapshot, value).unwrap();
+                    assert_eq!(step.snapshot_tick, Tick(states.len() as u32));
+                    if step.needs_checksum {
+                        s.submit_checksum(step.snapshot_tick, value).unwrap();
                     }
                     states.push(value);
                 }
@@ -190,7 +190,8 @@ fn exact_prediction_limit_before_and_after_confirmation() {
             let batch = a.advance_tick(Pad::default).unwrap().unwrap();
 
             assert_eq!(batch.start, Tick(tip));
-            assert!(batch.inputs[0].clients[0].predicted);
+            assert_eq!(batch.steps[0].inputs.clients[0].input, Pad::default());
+            assert_eq!(a.confirmed_until(), Tick::ZERO);
         }
 
         assert!(a.advance_tick(Pad::default).unwrap().is_none());
@@ -200,7 +201,7 @@ fn exact_prediction_limit_before_and_after_confirmation() {
         let batch = a.advance_tick(|| unreachable!()).unwrap().unwrap();
 
         assert_eq!(batch.start, Tick(0));
-        assert_eq!(batch.inputs[0].clients[0].input, Pad(8));
+        assert_eq!(batch.steps[0].inputs.clients[0].input, Pad(8));
         assert_eq!(a.confirmed_until(), Tick(1));
         assert_eq!(a.next_tick(), Tick(max_prediction + 1));
         assert!(a.advance_tick(Pad::default).unwrap().is_none());
@@ -289,13 +290,13 @@ fn replay_uses_departure_tick_instead_of_current_membership() {
     let batch = a.advance_tick(Pad::default).unwrap().unwrap();
 
     assert_eq!(batch.start, Tick(0));
-    assert_eq!(batch.inputs[0].clients.len(), 2);
+    assert_eq!(batch.steps[0].inputs.clients.len(), 2);
     assert_eq!(
-        batch.inputs[1].membership_changes,
+        batch.steps[1].inputs.membership_changes,
         [MembershipChange::Left(IDS[1])]
     );
-    assert_eq!(batch.inputs[2].clients.len(), 1);
-    assert!(batch.inputs[2].membership_changes.is_empty());
+    assert_eq!(batch.steps[2].inputs.clients.len(), 1);
+    assert!(batch.steps[2].inputs.membership_changes.is_empty());
 }
 
 #[test]
@@ -307,7 +308,7 @@ fn ticks_never_wrap() {
 #[test]
 fn pacing_is_independent_of_submission_delay() {
     let [mut a, mut b] = pair(Options::default());
-    b.set_input_delay(30).unwrap();
+    b.set_target_input_delay(30).unwrap();
 
     for step in 0..120 {
         let now = Duration::from_millis(step * 16);

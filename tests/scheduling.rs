@@ -34,9 +34,9 @@ fn action() -> Sample {
 #[test]
 fn padded_commands_and_edges() {
     let mut session = Session::new(ClientId(9), [], Default::default()).unwrap();
-    session.set_input_delay(2).unwrap();
+    session.set_target_input_delay(2).unwrap();
     session.advance_tick(action).unwrap();
-    session.set_input_delay(4).unwrap();
+    session.set_target_input_delay(4).unwrap();
     session.advance_tick(action).unwrap();
     for (t, v) in [
         Sample::default(),
@@ -51,14 +51,14 @@ fn padded_commands_and_edges() {
     {
         assert_eq!(session.local_input(Tick(t as u32)), Some(&v));
     }
-    session.set_input_delay(0).unwrap();
+    session.set_target_input_delay(0).unwrap();
     session.advance_tick(action).unwrap();
     session.advance_tick(Sample::default).unwrap();
 
-    assert_eq!(session.input_delay(), 4);
+    assert_eq!(session.effective_input_delay(), 4);
     session.advance_tick(Sample::default).unwrap();
 
-    assert_eq!(session.input_delay(), 3);
+    assert_eq!(session.effective_input_delay(), 3);
 }
 
 #[test]
@@ -74,10 +74,10 @@ fn stalled_retries_do_not_sample_or_retarget() {
     .unwrap();
 
     assert!(s.advance_tick(action).unwrap().is_none());
-    s.set_input_delay(4).unwrap();
+    s.set_target_input_delay(4).unwrap();
 
     assert!(s.advance_tick(|| unreachable!()).unwrap().is_none());
-    assert_eq!(s.input_delay(), 0);
+    assert_eq!(s.effective_input_delay(), 0);
     let mut peer = Session::new(
         ClientId(1),
         [ClientId(9)],
@@ -95,8 +95,8 @@ fn stalled_retries_do_not_sample_or_retarget() {
     );
     let values = s.advance_tick(|| unreachable!()).unwrap().unwrap();
 
-    assert_eq!(values.inputs[0].clients[0].client, ClientId(1));
-    assert_eq!(values.inputs[0].clients[1].input, action());
+    assert_eq!(values.steps[0].inputs.clients[0].client, ClientId(1));
+    assert_eq!(values.steps[0].inputs.clients[1].input, action());
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn restore_out_of_order_records_in_a_single_pass() {
         let batch = receiver.advance_tick(Sample::default).unwrap().unwrap();
 
         assert_eq!(
-            batch.inputs[0].clients[0].input.command,
+            batch.steps[0].inputs.clients[0].input.command,
             Some(format!("{i}").repeat(90))
         );
     }
@@ -245,7 +245,7 @@ fn three_clients_with_changing_delay(tc: hegel::TestCase) {
             if next_input[i] == now {
                 next_input[i] += Duration::from_millis(15 + i as u64);
                 let (target, input) = plan(i, samples[i]);
-                s.set_input_delay(target).unwrap();
+                s.set_target_input_delay(target).unwrap();
                 if let Some(batch) = s
                     .advance_tick(|| {
                         samples[i] += 1;
@@ -254,8 +254,8 @@ fn three_clients_with_changing_delay(tc: hegel::TestCase) {
                     .unwrap()
                 {
                     world[i].truncate(batch.start.0 as usize);
-                    for frame in batch.inputs {
-                        world[i].push(frame.clients.into_iter().map(|c| c.input).collect());
+                    for step in batch.steps {
+                        world[i].push(step.inputs.clients.into_iter().map(|c| c.input).collect());
                     }
                 }
 
@@ -309,7 +309,7 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
         },
     )
     .unwrap();
-    s.set_input_delay(delay).unwrap();
+    s.set_target_input_delay(delay).unwrap();
     s.handle_timeout(std::time::Duration::ZERO);
     s.pop_outgoing().unwrap(); // initial probe
     let oversized = Sample {
@@ -356,7 +356,7 @@ fn resume_large_reordered_inputs_at_the_next_deadline() {
     for _ in 0..2 {
         let batch = b.advance_tick(Sample::default).unwrap().unwrap();
 
-        assert_eq!(batch.inputs[0].clients[0].input, command);
-        assert!(!batch.inputs[0].clients[0].predicted);
+        assert_eq!(batch.steps[0].inputs.clients[0].input, command);
+        assert_eq!(b.confirmed_until(), b.next_tick());
     }
 }

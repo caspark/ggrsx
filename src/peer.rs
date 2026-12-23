@@ -11,7 +11,7 @@ pub struct NetworkStats {
     /// Signed local simulation lead in ticks. Negative means the peer is ahead.
     pub tick_advantage: f64,
     /// Unacknowledged input records, independent of transport queue sizes.
-    pub send_queue_len: u32,
+    pub unacked_inputs: u32,
 }
 
 #[derive(Default)]

@@ -98,7 +98,7 @@ pub enum AdvanceError {
     /// A delayed input or simulation result needs a tick beyond `u32::MAX`.
     TickExhausted,
     /// A fresh sample or its padding could not be serialized.
-    InvalidInput,
+    InputSerializationFailed,
     /// A single input exceeds the decoded limit or cannot fit in a datagram.
     InputTooLarge,
 }
@@ -111,7 +111,7 @@ impl fmt::Display for AdvanceError {
             Self::ReplayMismatch(tick) => ChecksumError::ReplayMismatch(*tick).fmt(f),
             Self::HistoryUnavailable(tick) => write!(f, "cannot revise input {} outside rollback history", tick.0),
             Self::TickExhausted => TickExhausted.fmt(f),
-            Self::InvalidInput => f.write_str("cannot serialize local input or padding with Postcard"),
+            Self::InputSerializationFailed => f.write_str("cannot serialize local input or padding with Postcard"),
             Self::InputTooLarge => f.write_str("reduce local input size to fit the 8 MiB expansion limit and configured datagram size"),
         }
     }

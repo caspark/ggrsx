@@ -2,7 +2,7 @@
 
 use crate::{
     AdvanceError, ChecksumError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
-    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SimulationBatch,
+    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SimulationBatch, SimulationStep,
     Tick, TickExhausted, TickInputs,
     peer::{PROBE, Peer, RESEND},
     wire::{self, Header, WINDOW},
@@ -29,7 +29,7 @@ impl Failure {
     fn advance_error(self) -> AdvanceError {
         match self {
             Self::Sample(SampleError::TickExhausted) => AdvanceError::TickExhausted,
-            Self::Sample(SampleError::Encoding(wire::EncodingError::InvalidInput)) => AdvanceError::InvalidInput,
+            Self::Sample(SampleError::Encoding(wire::EncodingError::InputSerializationFailed)) => AdvanceError::InputSerializationFailed,
             Self::Sample(SampleError::Encoding(wire::EncodingError::InputTooLarge)) => AdvanceError::InputTooLarge,
             Self::ReplayMismatch(tick) => AdvanceError::ReplayMismatch(tick),
             Self::HistoryUnavailable(tick) => AdvanceError::HistoryUnavailable(tick),
@@ -55,13 +55,9 @@ impl<I: Input> Stream<I> {
         self.until = until;
     }
 
-    fn at(&mut self, tick: Tick) -> Option<(I, bool)> {
+    fn at(&mut self, tick: Tick) -> Option<I> {
         if tick < self.until {
-            return self
-                .actual
-                .get(&tick)
-                .cloned()
-                .map(|input| (input, false));
+            return self.actual.get(&tick).cloned();
         }
 
         let value = self.prediction.get_or_insert_with(|| {
@@ -70,7 +66,7 @@ impl<I: Input> Stream<I> {
                 .map(|(_, last)| last.predict())
                 .unwrap_or_default()
         });
-        Some((value.clone(), true))
+        Some(value.clone())
     }
 }
 
@@ -213,18 +209,23 @@ impl<I: Input> Session<I> {
 
     /// Whether the starting roster contained only this machine. Losing all
     /// peers later does not turn an online session into an offline session.
-    pub fn is_offline(&self) -> bool {
+    pub fn started_offline(&self) -> bool {
         self.streams.len() == 1
     }
 
     /// Retain this many prior snapshots in addition to the current one.
-    pub fn rollback_need(&self) -> usize {
+    pub fn rollback_window(&self) -> usize {
         self.options
             .max_prediction
             .max(self.options.sync_test.distance()) as usize
     }
 
-    /// Borrow an accepted input from the last `max(rollback_need(), 1)` ticks
+    /// Number of snapshots to retain, including the current simulation tip.
+    pub fn required_snapshot_count(&self) -> usize {
+        self.rollback_window() + 1
+    }
+
+    /// Borrow an accepted input from the last `max(rollback_window(), 1)` ticks
     /// or the delayed future. Earlier inputs may no longer be available.
     pub fn local_input(&self, tick: Tick) -> Option<&I> {
         self.streams[&self.local].actual.get(&tick)
@@ -236,10 +237,13 @@ impl<I: Input> Session<I> {
         self.streams[&self.local].actual.range(since..).map(|(&tick, input)| (tick, input))
     }
 
-    pub fn input_delay(&self) -> u32 {
+    /// Current delay after padding and any safe reductions so far.
+    pub fn effective_input_delay(&self) -> u32 {
         self.delay
     }
 
+    /// Requested delay. The effective delay can still differ while stalled or
+    /// waiting for a sample the application permits us to skip.
     pub fn target_input_delay(&self) -> u32 {
         self.target
     }
@@ -250,7 +254,7 @@ impl<I: Input> Session<I> {
     /// Each reduction discards one skippable fresh sample, never buffered input.
     /// It can wait indefinitely if every sample matters.
     /// An invalid delay leaves both the target and effective delay unchanged.
-    pub fn set_input_delay(&mut self, ticks: u32) -> Result<(), InvalidInputDelay> {
+    pub fn set_target_input_delay(&mut self, ticks: u32) -> Result<(), InvalidInputDelay> {
         if ticks >= WINDOW {
             return Err(InvalidInputDelay(ticks));
         }
@@ -262,7 +266,7 @@ impl<I: Input> Session<I> {
         Ok(())
     }
 
-    fn request_checksum(&mut self, snapshot: Tick, unchanged: Tick) {
+    fn request_checksum(&mut self, snapshot: Tick, unchanged: Tick) -> bool {
         let verify = self.options.sync_test.verifies();
         if verify
             || self
@@ -276,12 +280,10 @@ impl<I: Input> Session<I> {
                 None
             };
             self.requested.insert(snapshot, previous);
+            true
+        } else {
+            false
         }
-    }
-
-    /// Query with the snapshot produced *after* a simulated tick.
-    pub fn needs_checksum(&self, tick: Tick) -> bool {
-        self.requested.contains_key(&tick)
     }
 
     /// Submit each requested result exactly once before advancing again.
@@ -339,12 +341,7 @@ impl<I: Input> Session<I> {
             if stream.left.is_some_and(|end| tick >= end) {
                 continue;
             }
-            let (input, predicted) = stream.at(tick)?;
-            clients.push(ClientInput {
-                client,
-                input,
-                predicted,
-            });
+            clients.push(ClientInput { client, input: stream.at(tick)? });
         }
         Some(TickInputs {
             clients,
@@ -437,20 +434,24 @@ impl<I: Input> Session<I> {
         let unchanged = correction.unwrap_or(self.next);
         let start = unchanged.min(self.next.history_start(self.options.sync_test.distance()));
 
-        let mut inputs = Vec::new();
+        let mut steps = Vec::with_capacity(start.ticks_until(end).len());
 
         for tick in start.ticks_until(end) {
-            let values = if tick < unchanged {
+            let inputs = if tick < unchanged {
                 self.history.get(&tick).cloned()
             } else {
                 self.inputs(tick)
             }.ok_or(AdvanceError::HistoryUnavailable(tick))?;
 
-            self.history.insert(tick, values.clone());
-            inputs.push(values);
+            self.history.insert(tick, inputs.clone());
 
             // The exclusive end is representable, so every resulting snapshot is too.
-            self.request_checksum(Tick(tick.0 + 1), unchanged);
+            let snapshot_tick = Tick(tick.0 + 1);
+            steps.push(SimulationStep {
+                snapshot_tick,
+                inputs,
+                needs_checksum: self.request_checksum(snapshot_tick, unchanged),
+            });
         }
 
         if advance {
@@ -460,7 +461,7 @@ impl<I: Input> Session<I> {
         self.next = end;
         self.confirmed = known.min(end);
 
-        let oldest = end.history_start(self.rollback_need().max(1) as u32);
+        let oldest = end.history_start(self.rollback_window().max(1) as u32);
         self.history.retain(|&t, _| t >= oldest);
         for stream in self.streams.values_mut() {
             stream
@@ -468,13 +469,13 @@ impl<I: Input> Session<I> {
                 .retain(|&t, _| t >= oldest || t.0 + 1 == stream.until.0);
         }
 
-        Ok(Some(SimulationBatch { start, inputs }))
+        Ok(Some(SimulationBatch { start, steps }))
     }
 
     pub fn network_stats(&self, id: ClientId) -> Option<NetworkStats> {
         let p = self.peers.get(&id)?;
         Some(NetworkStats {
-            send_queue_len: self.output.until.0 - p.acked.0,
+            unacked_inputs: self.output.until.0 - p.acked.0,
             ..p.stats
         })
     }
@@ -612,7 +613,7 @@ impl<I: Input> Session<I> {
     fn publish_checksums(&mut self) {
         let oldest = self
             .next
-            .history_start((self.rollback_need() as u32).max(2 * WINDOW));
+            .history_start((self.rollback_window() as u32).max(2 * WINDOW));
         self.checksums.retain(|&tick, _| tick >= oldest);
 
         let Some(interval) = self.options.checksum_interval else {

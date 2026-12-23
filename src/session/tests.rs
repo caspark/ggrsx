@@ -91,14 +91,14 @@ fn held_suffix_is_atomic_and_retryable() {
 #[test]
 fn skipped_sample_resends_once_even_when_timer_fires() {
     let mut s = new();
-    s.set_input_delay(1).unwrap();
+    s.set_target_input_delay(1).unwrap();
     s.advance_tick(Byte::default).unwrap();
     let first = s.pop_outgoing().unwrap().bytes;
-    s.set_input_delay(0).unwrap();
+    s.set_target_input_delay(0).unwrap();
     s.handle_timeout(Duration::ZERO);
     s.advance_tick(Byte::default).unwrap();
 
-    assert_eq!(s.input_delay(), 0);
+    assert_eq!(s.effective_input_delay(), 0);
     let packets = std::iter::from_fn(|| s.pop_outgoing())
         .filter(|p| p.bytes == first)
         .count();
@@ -109,11 +109,11 @@ fn skipped_sample_resends_once_even_when_timer_fires() {
 #[test]
 fn resend_the_entire_unacknowledged_window_then_resume() {
     let mut s = new();
-    s.set_input_delay(30).unwrap();
+    s.set_target_input_delay(30).unwrap();
     let mut last = vec![];
 
     let mut receiver = Session::<Byte>::new(B, [A], Options::default()).unwrap();
-    receiver.set_input_delay(WINDOW - 1).unwrap();
+    receiver.set_target_input_delay(WINDOW - 1).unwrap();
     receiver.advance_tick(Byte::default).unwrap();
     s.receive(Duration::ZERO, B, &receiver.pop_outgoing().unwrap().bytes);
 
@@ -211,14 +211,16 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
 
             assert_eq!(s.confirmed_until(), Tick(0));
         }
-        for tick in batch.start.0 + 1..=s.next_tick().0 {
-            s.submit_checksum(Tick(tick), 0).unwrap();
+
+        for step in batch.steps {
+            assert!(step.needs_checksum);
+            s.submit_checksum(step.snapshot_tick, 0).unwrap();
         }
     }
     let corrected = s.advance_tick(Byte::default).unwrap().unwrap();
 
     assert_eq!(corrected.start, Tick(0));
-    assert_eq!(corrected.inputs[1].clients[0].input, Byte(5));
+    assert_eq!(corrected.steps[1].inputs.clients[0].input, Byte(5));
     assert_eq!(s.requested[&Tick(1)], Some(0));
     assert_eq!(s.requested[&Tick(2)], None);
     s.submit_checksum(Tick(1), 0).unwrap();
@@ -389,10 +391,11 @@ fn valid_limits_and_roster(tc: TestCase) {
 
     assert_eq!(session.options().max_prediction, options.max_prediction);
     assert_eq!(
-        session.rollback_need(),
+        session.rollback_window(),
         options.max_prediction.max(u32::from(distance)) as usize
     );
-    assert!(session.is_offline());
+    assert_eq!(session.required_snapshot_count(), session.rollback_window() + 1);
+    assert!(session.started_offline());
     session.advance_tick(Byte::default).unwrap().unwrap();
 
     assert_eq!(session.next_timeout(), None);
@@ -422,7 +425,7 @@ fn sorted_unique_machine_ids(tc: TestCase) {
         .unwrap();
 
     assert_eq!(
-        batch.inputs[0]
+        batch.steps[0].inputs
             .clients
             .iter()
             .map(|c| c.client)
@@ -450,9 +453,9 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
 
     for _ in 0..gap {
         let batch = s.advance_tick(Byte::default).unwrap().unwrap();
-        let remote = &batch.inputs[0].clients[0];
+        let remote = &batch.steps[0].inputs.clients[0];
 
-        assert!(remote.predicted);
+        assert_eq!(s.confirmed_until(), Tick(1));
         assert_eq!(remote.input, Byte(seed.wrapping_add(1)));
     }
 
@@ -481,7 +484,8 @@ fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     let batch = s.advance_tick(|| unreachable!()).unwrap().unwrap();
 
     assert_eq!(batch.start, Tick(first.min(second)));
-    assert_eq!(batch.start.0 + batch.inputs.len() as u32, 8);
+    assert_eq!(batch.steps.last().unwrap().snapshot_tick, Tick(8));
+    assert!(batch.steps.iter().all(|step| !step.needs_checksum));
     assert_eq!(s.next_tick(), Tick(8));
     assert_eq!(s.confirmed_until(), Tick(0));
 }
@@ -508,10 +512,12 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 
         assert_eq!(batch.start, Tick(n.saturating_sub(u32::from(distance))));
         assert_eq!(s.earliest_replay_tick(), Tick((n + 1).saturating_sub(u32::from(distance))));
-        for t in batch.start.0 + 1..=n + 1 {
+        assert_eq!(batch.steps.len(), (n + 1 - batch.start.0) as usize);
+        for (t, step) in (batch.start.0 + 1..=n + 1).zip(batch.steps) {
+            assert_eq!(step.snapshot_tick, Tick(t));
             let required = verify && distance > 0 || t.is_multiple_of(period);
 
-            assert_eq!(s.needs_checksum(Tick(t)), required);
+            assert_eq!(step.needs_checksum, required);
             if required {
                 s.submit_checksum(Tick(t), u128::from(t)).unwrap();
             }
@@ -554,7 +560,7 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
     assert!(s.network_stats(B).is_none());
     assert_eq!(s.next_timeout(), None);
     assert!(s.pop_outgoing().is_none());
-    assert!(!s.is_offline());
+    assert!(!s.started_offline());
 }
 
 #[hegel::test]
@@ -641,7 +647,7 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
 
     let mut s = Session::new(A, [B, c], Options::default()).unwrap();
     let delay = tc.draw(gs::integers::<u32>().max_value(127));
-    s.set_input_delay(delay).unwrap();
+    s.set_target_input_delay(delay).unwrap();
     s.advance_tick(Byte::default).unwrap();
     while s.pop_outgoing().is_some() {}
     let prefix = tc.draw(gs::integers::<u32>().max_value(129));
@@ -650,9 +656,9 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
     let sent = delay + 1;
     let expected = sent.checked_sub(prefix).unwrap_or(sent);
 
-    assert_eq!(s.network_stats(B).unwrap().send_queue_len, expected);
-    assert_eq!(s.network_stats(c).unwrap().send_queue_len, sent);
-    assert_eq!(s.set_input_delay(128), Err(InvalidInputDelay(128)));
+    assert_eq!(s.network_stats(B).unwrap().unacked_inputs, expected);
+    assert_eq!(s.network_stats(c).unwrap().unacked_inputs, sent);
+    assert_eq!(s.set_target_input_delay(128), Err(InvalidInputDelay(128)));
     assert_eq!(s.target_input_delay(), delay);
 }
 
@@ -678,7 +684,7 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     // single accidental prediction inside the authoritative gap is observable.
     let mut a = new();
     let mut b = Session::<Byte>::new(B, [A], Options { max_prediction: 0, ..Default::default() }).unwrap();
-    a.set_input_delay(initial).unwrap();
+    a.set_target_input_delay(initial).unwrap();
     a.advance_tick(|| held.clone()).unwrap();
     while let Some(packet) = a.pop_outgoing() {
         b.receive(Duration::ZERO, A, &packet.bytes);
@@ -691,9 +697,9 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     // next sample is assigned to tick 128.
     let first = b.advance_tick(Byte::default).unwrap().unwrap();
     let expected = if initial == 0 { held.clone() } else { Byte::default() };
-    assert_eq!(first.inputs[0].clients[1].input, expected);
+    assert_eq!(first.steps[0].inputs.clients[1].input, expected);
 
-    a.set_input_delay(target).unwrap();
+    a.set_target_input_delay(target).unwrap();
     a.advance_tick(Byte::default).unwrap().unwrap();
     while let Some(packet) = a.pop_outgoing() {
         b.receive(Duration::ZERO, A, &packet.bytes);
@@ -711,8 +717,8 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
             b.receive(Duration::ZERO, A, &packet.bytes);
         }
         let batch = b.advance_tick(Byte::default).unwrap().unwrap();
-        assert_eq!(batch.inputs[0].clients[1].input, expected);
-        assert!(!batch.inputs[0].clients[1].predicted);
+        assert_eq!(batch.steps[0].inputs.clients[1].input, expected);
+        assert_eq!(b.confirmed_until(), Tick(tick + 1));
     }
 }
 
@@ -739,8 +745,8 @@ fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
 
     for tick in confirmed..=received {
         let batch = session.advance_tick(Byte::default).unwrap().unwrap();
-        assert_eq!(batch.inputs[0].clients.len(), if tick == received { 1 } else { 2 });
-        assert_eq!(batch.inputs[0].membership_changes.is_empty(), tick != received);
+        assert_eq!(batch.steps[0].inputs.clients.len(), if tick == received { 1 } else { 2 });
+        assert_eq!(batch.steps[0].inputs.membership_changes.is_empty(), tick != received);
     }
 }
 
@@ -748,12 +754,12 @@ fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
 fn rejected_delay_preserves_the_previous_target(tc: TestCase) {
     let mut session = new();
     let previous = tc.draw(gs::integers::<u32>().max_value(127));
-    session.set_input_delay(previous).unwrap();
+    session.set_target_input_delay(previous).unwrap();
     let invalid = tc.draw(gs::integers::<u32>().min_value(128));
 
-    assert_eq!(session.set_input_delay(invalid), Err(InvalidInputDelay(invalid)));
+    assert_eq!(session.set_target_input_delay(invalid), Err(InvalidInputDelay(invalid)));
     assert_eq!(session.target_input_delay(), previous);
-    assert_eq!(session.input_delay(), previous);
+    assert_eq!(session.effective_input_delay(), previous);
 }
 
 #[test]
@@ -793,7 +799,7 @@ impl Input for Unencodable {
 fn serialization_failure_is_terminal_and_publishes_nothing() {
     let mut session = Session::new(A, [B], Options::default()).unwrap();
     let failure = session.advance_tick(|| Unencodable).unwrap_err();
-    assert_eq!(failure, AdvanceError::InvalidInput);
+    assert_eq!(failure, AdvanceError::InputSerializationFailed);
     assert_eq!(session.advance_tick(|| panic!("resampled")).unwrap_err(), failure);
     assert!(session.pop_outgoing().is_none());
     assert!(session.local_input(Tick(0)).is_none());
@@ -814,7 +820,7 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
     let delay = tc.draw(gs::integers::<u32>().max_value(127));
     let since = tc.draw(gs::integers::<u32>().max_value(150));
     let mut session = Session::new(A, [], Options { max_prediction: 0, ..Default::default() }).unwrap();
-    session.set_input_delay(delay).unwrap();
+    session.set_target_input_delay(delay).unwrap();
     for value in 1..=12 {
         session.advance_tick(|| Byte(value)).unwrap().unwrap();
     }

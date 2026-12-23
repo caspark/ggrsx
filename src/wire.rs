@@ -98,7 +98,7 @@ pub(super) struct InputTooLarge;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum EncodingError {
-    InvalidInput,
+    InputSerializationFailed,
     InputTooLarge,
 }
 
@@ -148,7 +148,7 @@ impl Output {
         let mut last = None;
         let mut additions = Vec::with_capacity(values.len());
         for (tick, value) in values {
-            let bytes = postcard::to_allocvec(value).map_err(|_| EncodingError::InvalidInput)?;
+            let bytes = postcard::to_allocvec(value).map_err(|_| EncodingError::InputSerializationFailed)?;
             let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max).map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
             last = Some(bytes);
             additions.push((*tick, record));

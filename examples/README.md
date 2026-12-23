@@ -18,8 +18,8 @@ both launches, so traffic left over from an earlier game cannot move a box.
 This trusts the configured loopback address. Tokens are not authentication.
 
 `box_game/main.rs` shows the drive loop, integer simulation and snapshot timeline.
-Restore once per batch, replace affected snapshots and submit checksums of
-the results. The terminals periodically print confirmed checksums for comparison.
+Restore once per batch and replace affected snapshots. Each step names its
+resulting snapshot and says whether to submit its checksum. The terminals periodically print confirmed checksums for comparison.
 The example displays operation errors and stops play. A larger integration can
 retry `AdvanceError::MissingChecksum` after submitting the requested result.
 `box_game/link.rs` handles the UDP envelope and readiness exchange.

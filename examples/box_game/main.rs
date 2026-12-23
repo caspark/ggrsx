@@ -71,18 +71,18 @@ impl Timeline {
     fn execute(&mut self, session: &mut Session<Controls>, batch: SimulationBatch<Controls>) -> Result<()> {
         // Snapshot N precedes input N. Restore once and replace every affected
         // result, including any speculative checksums requested again.
-        let mut tick = batch.start;
-        let mut world = self.0.get(&tick).ok_or("Missing rollback snapshot")?.clone();
-        for inputs in batch.inputs {
-            world.step(inputs);
-            tick = tick.checked_add(1)?;
-            if session.needs_checksum(tick) {
-                session.submit_checksum(tick, world.checksum())?;
+        let mut world = self.0.get(&batch.start).ok_or("Missing rollback snapshot")?.clone();
+        for step in batch.steps {
+            world.step(step.inputs);
+            if step.needs_checksum {
+                session.submit_checksum(step.snapshot_tick, world.checksum())?;
             }
-            self.0.insert(tick, world.clone());
+            self.0.insert(step.snapshot_tick, world.clone());
         }
 
-        self.0.retain(|&t, _| tick - t <= session.rollback_need() as i64);
+        while self.0.len() > session.required_snapshot_count() {
+            self.0.pop_first();
+        }
         Ok(())
     }
 }
@@ -107,7 +107,7 @@ async fn play() -> Result<()> {
     // Only connected players have a timeout, a simulation clock or a world.
     let options = Options { checksum_interval: std::num::NonZeroU32::new(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
     let mut session = Session::new(link.local, [link.remote], options)?;
-    session.set_input_delay(3)?;
+    session.set_target_input_delay(3)?;
     let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, link.remote))]));
     let origin = Instant::now();
     let mut due = origin;

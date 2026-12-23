@@ -6,7 +6,7 @@
 //!
 //! # Drive loop
 //!
-//! 1. Create a [`Session`] and save snapshot zero. Keep `rollback_need() + 1`
+//! 1. Create a [`Session`] and save snapshot zero. Keep `required_snapshot_count()`
 //!    snapshots, including the current one.
 //! 2. Call `receive` for arrivals and `handle_timeout` at `next_timeout`, using
 //!    one local monotonic origin. Drain `pop_event` and `pop_outgoing` until empty.
@@ -191,9 +191,6 @@ pub enum MembershipChange {
 pub struct ClientInput<I> {
     pub client: ClientId,
     pub input: I,
-    /// Diagnostic provenance of this execution. An unchanged replay prefix
-    /// retains the original flag. Never branch simulation on the flag.
-    pub predicted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,13 +200,23 @@ pub struct TickInputs<I> {
     pub membership_changes: Vec<MembershipChange>,
 }
 
+/// One simulation tick. Apply membership changes before the inputs. The
+/// snapshot and its optional checksum describe the result, not the starting state.
 #[derive(Debug)]
-/// Restore snapshot `start` once. Execute every input in order and retain
-/// the new snapshots, replacing any speculative versions. Apply membership
-/// changes before the corresponding tick. Never replay from live peer state.
+pub struct SimulationStep<I> {
+    pub snapshot_tick: Tick,
+    pub inputs: TickInputs<I>,
+    /// Submit the result under `snapshot_tick` before the next advance.
+    pub needs_checksum: bool,
+}
+
+/// Restore snapshot `start` once and execute every step in order. Replace
+/// speculative snapshots with the results. The batch contains everything a
+/// simulation worker needs from the session, including the checksum schedule.
+#[derive(Debug)]
 pub struct SimulationBatch<I> {
     pub start: Tick,
-    pub inputs: Vec<TickInputs<I>>,
+    pub steps: Vec<SimulationStep<I>>,
 }
 
 #[derive(Debug)]
