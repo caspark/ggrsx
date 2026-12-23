@@ -27,7 +27,7 @@ fn action() -> Sample {
 }
 #[test]
 fn padded_commands_and_edges() {
-    let mut session = Session::new(ClientId(9), []).unwrap();
+    let mut session = Session::new(ClientId(9), [], Default::default()).unwrap();
     session.set_input_delay(2).unwrap();
     session.advance_tick(action).unwrap();
     session.set_input_delay(4).unwrap();
@@ -54,13 +54,19 @@ fn padded_commands_and_edges() {
 }
 #[test]
 fn stalled_retries_do_not_sample_or_retarget() {
-    let mut s = Session::new(ClientId(9), [ClientId(1)]).unwrap();
+    let mut s = Session::new(ClientId(9), [ClientId(1)], Options::default()).unwrap();
     assert!(s.advance_tick(action).unwrap().is_none());
     s.set_input_delay(4).unwrap();
     assert!(s.advance_tick(|| unreachable!()).unwrap().is_none());
     assert_eq!(s.input_delay(), 0);
-    s.accept(ClientId(1), Tick(0), Sample::default()).unwrap();
+    let mut peer = Session::new(ClientId(1), [ClientId(9)], Options::default()).unwrap();
+    peer.advance_tick(Sample::default).unwrap();
+    s.receive(
+        std::time::Duration::ZERO,
+        ClientId(1),
+        &peer.pop_outgoing().unwrap().bytes,
+    );
     let values = s.advance_tick(|| unreachable!()).unwrap().unwrap();
-    assert_eq!(values[0].client, ClientId(1));
-    assert_eq!(values[1].input, action());
+    assert_eq!(values.clients[0].client, ClientId(1));
+    assert_eq!(values.clients[1].input, action());
 }

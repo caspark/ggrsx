@@ -10,7 +10,7 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run --all-features --test-threads 1
+      - run: cargo nextest run --all-features
       - run: cargo build --examples
       - run: cargo clippy --all-targets --all-features --no-deps
       - run: cargo doc --no-deps

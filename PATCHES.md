@@ -13,3 +13,8 @@ The derivative drops spectator endpoints, late replay and spectator catch-up.
 Each preconnected client owns one variable-sized input stream, independent of the number of people at that machine.
 The input type owns prediction, authoritative padding and the decision to skip a fresh sample when reducing delay.
 This replaces the old handle registry, queue ring and predictor configuration.
+
+Provide monotonic time and authenticated source IDs from the application.
+Service timers while stalled. Drain events and datagrams after each call.
+Probe round trips using simulation ticks, never delayed input ticks.
+The deterministic tests use generated delivery schedules with no sleeps or ports.

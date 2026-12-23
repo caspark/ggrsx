@@ -1,6 +1,6 @@
 //! Run two copies: `cargo run --example box_game -- 7000 7001` and
 //! `cargo run --example box_game -- 7001 7000`. Use WASD to move.
-use ggrsx::{ClientId, Input, Session, Tick};
+use ggrsx::{ClientId, Input, Session};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,12 +42,12 @@ async fn main() {
     let address = SocketAddr::from(([127, 0, 0, 1], ports[1]));
     let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, ports[0])).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let mut session = Session::<Controls>::new(local, [remote]).unwrap();
+    let mut session = Session::<Controls>::new(local, [remote], Default::default()).unwrap();
     session.set_input_delay(3).unwrap();
     let mut world = BTreeMap::new();
     let mut due = Instant::now();
     let interval = Duration::from_secs_f64(1. / 60.);
-    let mut ack = 0;
+    let origin = Instant::now();
     loop {
         let mut buf = [0; 65536];
         for _ in 0..256 {
@@ -57,19 +57,13 @@ async fn main() {
                 Err(e) => panic!("{e}"),
             };
             if from == address {
-                if let Ok(((tick, value, until), [])) =
-                    postcard::take_from_bytes::<(u32, Controls, u32)>(&buf[..len])
-                {
-                    let _ = session.accept(remote, Tick(tick), value);
-                    if until <= session.received_until(local).unwrap().0 {
-                        ack = ack.max(until);
-                    }
-                }
+                session.receive(origin.elapsed(), remote, &buf[..len]);
             }
         }
+        session.handle_timeout(origin.elapsed());
         if Instant::now() >= due {
             if let Some(inputs) = session.advance_tick(controls).unwrap() {
-                for v in inputs {
+                for v in inputs.clients {
                     let (x, y) = world.entry(v.client).or_insert((
                         if v.client == local.min(remote) {
                             100i32
@@ -85,17 +79,12 @@ async fn main() {
             } else {
                 due = Instant::now();
             }
-            for tick in ack..session.received_until(local).unwrap().0 {
-                if let Some(v) = session.local_input(Tick(tick)) {
-                    let bytes = postcard::to_allocvec(&(
-                        tick,
-                        v,
-                        session.received_until(remote).unwrap().0,
-                    ))
-                    .unwrap();
-                    socket.send_to(&bytes, address).unwrap();
-                }
-            }
+        }
+        while let Some(packet) = session.pop_outgoing() {
+            socket.send_to(&packet.bytes, address).unwrap();
+        }
+        while let Some(event) = session.pop_event() {
+            println!("{event:?}");
         }
         clear_background(BLACK);
         for (&id, &(x, y)) in &world {

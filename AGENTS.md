@@ -4,8 +4,10 @@ Maintain a standalone Rust rollback library. Keep the public API, examples, test
 
 Run from the repository root:
 
-- `cargo nextest run --all-features --test-threads 1` (network tests share UDP ports)
+- `cargo nextest run --all-features`
 - `cargo build --examples`
 - `cargo clippy --all-targets --all-features --no-deps`
 - `cargo doc --no-deps`
 - `cargo check --lib --target wasm32-unknown-unknown --all-features`
+
+Use Hegel for generated state-machine and wire tests. The `hegel` and `hegel-review` Pi skills and license in `.pi/skills` come from https://github.com/hegeldev/hegel-skill at `88dc42e0751539d8c68208a8210f70f34f3e275d`.
