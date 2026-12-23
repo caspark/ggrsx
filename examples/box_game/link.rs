@@ -25,7 +25,10 @@ enum Envelope {
 // socket operation. The other window may not have started yet, or it may
 // have closed. Retries and the session timeout handle both as packet loss.
 fn peer_unreachable(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused)
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// The two windows use their port numbers as client IDs. The IDs can repeat
@@ -86,7 +89,13 @@ impl Link {
 
     pub fn send_game(&self, bytes: &[u8]) -> Result<()> {
         let receiver = self.peer.ok_or("Peer is not ready")?;
-        self.send(Envelope::Game { sender: self.token, receiver }, bytes)
+        self.send(
+            Envelope::Game {
+                sender: self.token,
+                receiver,
+            },
+            bytes,
+        )
     }
 
     pub fn poll(&mut self, mut deliver: impl FnMut(ClientId, &[u8])) -> Result<bool> {
@@ -114,13 +123,25 @@ impl Link {
             match header {
                 // The other game may have missed our reply. Keep answering
                 // its requests even after we have started playing.
-                Envelope::Hello(token) if payload.is_empty() && self.peer.is_none_or(|p| p == token) => {
-                    self.send(Envelope::Ready { sender: self.token, echo: token }, &[])?;
+                Envelope::Hello(token)
+                    if payload.is_empty() && self.peer.is_none_or(|p| p == token) =>
+                {
+                    self.send(
+                        Envelope::Ready {
+                            sender: self.token,
+                            echo: token,
+                        },
+                        &[],
+                    )?;
                 }
-                Envelope::Ready { sender, echo } if payload.is_empty() && echo == self.token && self.peer.is_none() => {
+                Envelope::Ready { sender, echo }
+                    if payload.is_empty() && echo == self.token && self.peer.is_none() =>
+                {
                     self.peer = Some(sender);
                 }
-                Envelope::Game { sender, receiver } if self.peer == Some(sender) && receiver == self.token => {
+                Envelope::Game { sender, receiver }
+                    if self.peer == Some(sender) && receiver == self.token =>
+                {
                     deliver(self.remote, payload);
                 }
                 _ => (),

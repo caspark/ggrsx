@@ -7,7 +7,10 @@ use std::{error::Error, fmt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCreationError {
     PredictionWindowTooLarge(u32),
-    InvalidPacketLimits { target_bytes: usize, max_bytes: usize },
+    InvalidPacketLimits {
+        target_bytes: usize,
+        max_bytes: usize,
+    },
     DisconnectTimeoutTooShort(std::time::Duration),
     /// The ID occurs twice, possibly once as the local client.
     DuplicateClient(ClientId),
@@ -16,9 +19,19 @@ pub enum SessionCreationError {
 impl fmt::Display for SessionCreationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PredictionWindowTooLarge(ticks) => write!(f, "max_prediction {ticks} exceeds 127 ticks"),
-            Self::InvalidPacketLimits { target_bytes, max_bytes } => write!(f, "packet target {target_bytes} and maximum {max_bytes} must both be between 64 and 65535 bytes, and the target cannot exceed the maximum"),
-            Self::DisconnectTimeoutTooShort(timeout) => write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms"),
+            Self::PredictionWindowTooLarge(ticks) => {
+                write!(f, "max_prediction {ticks} exceeds 127 ticks")
+            }
+            Self::InvalidPacketLimits {
+                target_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "packet target {target_bytes} and maximum {max_bytes} must both be between 64 and 65535 bytes, and the target cannot exceed the maximum"
+            ),
+            Self::DisconnectTimeoutTooShort(timeout) => {
+                write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms")
+            }
             Self::DuplicateClient(id) => write!(f, "client {} occurs twice in the roster", id.0),
         }
     }
@@ -75,7 +88,10 @@ pub enum ChecksumError {
 impl fmt::Display for ChecksumError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnexpectedChecksum(tick) => write!(f, "the session is not waiting for a checksum for snapshot {tick}"),
+            Self::UnexpectedChecksum(tick) => write!(
+                f,
+                "the session is not waiting for a checksum for snapshot {tick}"
+            ),
             Self::SessionFailed(failure) => failure.fmt(f),
         }
     }
@@ -101,7 +117,10 @@ pub enum AdvanceError {
 impl fmt::Display for AdvanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingChecksum(tick) => write!(f, "submit the checksum for snapshot {tick} before advancing"),
+            Self::MissingChecksum(tick) => write!(
+                f,
+                "submit the checksum for snapshot {tick} before advancing"
+            ),
             Self::SessionFailed(failure) => failure.fmt(f),
         }
     }

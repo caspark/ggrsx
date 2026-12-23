@@ -53,12 +53,18 @@ mod peer;
 mod session;
 mod wire;
 
-pub use error::{AdvanceError, ChecksumError, InvalidInputDelay, NotActivePeer, SessionCreationError, SessionFailure, TickExhausted};
+pub use error::{
+    AdvanceError, ChecksumError, InvalidInputDelay, NotActivePeer, SessionCreationError,
+    SessionFailure, TickExhausted,
+};
 pub use peer::NetworkStats;
 pub use session::Session;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{num::{NonZeroU16, NonZeroU32}, time::Duration};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 /// The application gives each machine a distinct ID. All machines must use
 /// the same IDs because the simulation receives inputs in that order.
@@ -92,16 +98,16 @@ impl Tick {
     }
 
     /// Iterate from this tick up to but excluding `end`. A reversed range is empty.
-    pub fn ticks_until(self, end: Self) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator {
+    pub fn ticks_until(
+        self,
+        end: Self,
+    ) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator {
         (self.0..end.0).map(Self)
     }
 
     /// Return `TickExhausted` instead of wrapping past `u32::MAX`.
     pub fn checked_add(self, offset: u32) -> Result<Self, TickExhausted> {
-        self.0
-            .checked_add(offset)
-            .map(Self)
-            .ok_or(TickExhausted)
+        self.0.checked_add(offset).map(Self).ok_or(TickExhausted)
     }
 }
 

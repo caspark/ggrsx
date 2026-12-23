@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Format a copy of the staged files so rustfmt cannot follow a module
+# declaration into a working file that the author is still editing.
+set -euo pipefail
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs' > "$scratch/paths"
+if [[ ! -s "$scratch/paths" ]]; then
+    exit 0
+fi
+
+git checkout-index --all --prefix="$scratch/tree/"
+(
+    cd "$scratch/tree"
+    cargo +stable fmt --all
+)
+
+# Check every file before writing any changes. If the staged version already
+# passes, leave the working copy alone even when it has unstaged edits.
+changed=()
+while IFS= read -r -d '' path; do
+    formatted="$scratch/tree/$path"
+    if [[ -L "$formatted" || ! -f "$formatted" ]]; then
+        echo "Cannot safely format $path. Stage a regular file." >&2
+        exit 1
+    fi
+
+    git show ":$path" > "$scratch/before"
+    if cmp -s "$formatted" "$scratch/before"; then
+        continue
+    fi
+
+    if [[ -L "$path" ]] || ! cmp -s "$path" "$scratch/before"; then
+        echo "Cannot format $path without disturbing unstaged work." >&2
+        echo 'Run cargo +stable fmt --all and stage your intended changes.' >&2
+        exit 1
+    fi
+    changed+=("$path")
+done < "$scratch/paths"
+
+if (( ${#changed[@]} )); then
+    for path in "${changed[@]}"; do
+        cat "$scratch/tree/$path" > "$path"
+    done
+    git --literal-pathspecs add -- "${changed[@]}"
+fi

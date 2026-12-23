@@ -2,12 +2,15 @@
 
 use crate::{
     AdvanceError, ChecksumError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
-    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SessionFailure, SimulationBatch, SimulationStep,
-    Tick, TickExhausted, TickInputs,
+    MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SessionFailure,
+    SimulationBatch, SimulationStep, Tick, TickExhausted, TickInputs,
     peer::{PROBE, Peer, RESEND},
     wire::{self, Header, WINDOW},
 };
-use std::{collections::{BTreeMap, VecDeque}, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 // Sampling may fail before encoding, when a delayed tick cannot be represented.
 #[derive(Debug, Clone, Copy)]
@@ -20,7 +23,9 @@ impl SampleError {
     fn failure(self) -> SessionFailure {
         match self {
             Self::TickExhausted => SessionFailure::TickExhausted,
-            Self::Encoding(wire::EncodingError::InputSerializationFailed) => SessionFailure::InputSerializationFailed,
+            Self::Encoding(wire::EncodingError::InputSerializationFailed) => {
+                SessionFailure::InputSerializationFailed
+            }
             Self::Encoding(wire::EncodingError::InputTooLarge) => SessionFailure::InputTooLarge,
         }
     }
@@ -168,13 +173,23 @@ impl<I: Input> Session<I> {
         options: Options,
     ) -> Result<Self, SessionCreationError> {
         if options.max_prediction >= WINDOW {
-            return Err(SessionCreationError::PredictionWindowTooLarge(options.max_prediction));
+            return Err(SessionCreationError::PredictionWindowTooLarge(
+                options.max_prediction,
+            ));
         }
-        if options.target_bytes < 64 || options.target_bytes > options.max_bytes || options.max_bytes > 65535 {
-            return Err(SessionCreationError::InvalidPacketLimits { target_bytes: options.target_bytes, max_bytes: options.max_bytes });
+        if options.target_bytes < 64
+            || options.target_bytes > options.max_bytes
+            || options.max_bytes > 65535
+        {
+            return Err(SessionCreationError::InvalidPacketLimits {
+                target_bytes: options.target_bytes,
+                max_bytes: options.max_bytes,
+            });
         }
         if options.disconnect_timeout <= PROBE * 2 {
-            return Err(SessionCreationError::DisconnectTimeoutTooShort(options.disconnect_timeout));
+            return Err(SessionCreationError::DisconnectTimeoutTooShort(
+                options.disconnect_timeout,
+            ));
         }
 
         let mut streams = BTreeMap::from([(local, Stream::default())]);
@@ -237,7 +252,8 @@ impl<I: Input> Session<I> {
     /// this tick. For example, if all ten inputs are confirmed but the game
     /// replays the last two ticks on every advance, it still needs snapshot 8.
     pub fn earliest_replay_tick(&self) -> Tick {
-        self.confirmed.min(self.next.history_start(self.options.sync_test.distance()))
+        self.confirmed
+            .min(self.next.history_start(self.options.sync_test.distance()))
     }
 
     pub fn options(&self) -> Options {
@@ -277,7 +293,10 @@ impl<I: Input> Session<I> {
     /// if available. They arrive in tick order and include controls already
     /// assigned to future ticks.
     pub fn local_inputs_since(&self, since: Tick) -> impl Iterator<Item = (Tick, &I)> {
-        self.streams[&self.local].actual.range(since..).map(|(&tick, input)| (tick, input))
+        self.streams[&self.local]
+            .actual
+            .range(since..)
+            .map(|(&tick, input)| (tick, input))
     }
 
     /// This is the delay, in ticks, that the session currently applies to local
@@ -362,16 +381,26 @@ impl<I: Input> Session<I> {
         }
 
         let delay = self.delay.max(self.target);
-        let assigned = self.next.checked_add(delay).map_err(|TickExhausted| SampleError::TickExhausted)?;
-        let until = assigned.checked_add(1).map_err(|TickExhausted| SampleError::TickExhausted)?;
+        let assigned = self
+            .next
+            .checked_add(delay)
+            .map_err(|TickExhausted| SampleError::TickExhausted)?;
+        let until = assigned
+            .checked_add(1)
+            .map_err(|TickExhausted| SampleError::TickExhausted)?;
         let pad = (assigned > local.until).then(|| previous.map(Input::pad).unwrap_or_default());
-        let padding = local.until.ticks_until(assigned).map(|tick| (tick, pad.as_ref().unwrap().clone()));
+        let padding = local
+            .until
+            .ticks_until(assigned)
+            .map(|tick| (tick, pad.as_ref().unwrap().clone()));
         let additions: Vec<_> = padding.chain(std::iter::once((assigned, input))).collect();
 
         // Encode the whole group before accepting any padding. If the actual
         // sample is too large, no peer should receive just the padding.
         if !self.peers.is_empty() {
-            self.output.append(&additions, self.options.max_bytes).map_err(SampleError::Encoding)?;
+            self.output
+                .append(&additions, self.options.max_bytes)
+                .map_err(SampleError::Encoding)?;
         }
 
         local.actual.extend(additions);
@@ -391,7 +420,10 @@ impl<I: Input> Session<I> {
             if stream.left.is_some_and(|end| tick >= end) {
                 continue;
             }
-            clients.push(ClientInput { client, input: stream.at(tick)? });
+            clients.push(ClientInput {
+                client,
+                input: stream.at(tick)?,
+            });
         }
         Some(TickInputs {
             clients,
@@ -479,9 +511,12 @@ impl<I: Input> Session<I> {
             return Ok(None);
         }
 
-        let end = self.next.checked_add(u32::from(advance)).map_err(|TickExhausted| {
-            AdvanceError::SessionFailed(self.events.fail(SessionFailure::TickExhausted))
-        })?;
+        let end = self
+            .next
+            .checked_add(u32::from(advance))
+            .map_err(|TickExhausted| {
+                AdvanceError::SessionFailed(self.events.fail(SessionFailure::TickExhausted))
+            })?;
         let unchanged = correction.unwrap_or(self.next);
         let start = unchanged.min(self.next.history_start(self.options.sync_test.distance()));
 
@@ -492,8 +527,11 @@ impl<I: Input> Session<I> {
                 self.history.get(&tick).cloned()
             } else {
                 self.inputs(tick)
-            }.ok_or_else(|| {
-                AdvanceError::SessionFailed(self.events.fail(SessionFailure::HistoryUnavailable(tick)))
+            }
+            .ok_or_else(|| {
+                AdvanceError::SessionFailed(
+                    self.events.fail(SessionFailure::HistoryUnavailable(tick)),
+                )
             })?;
 
             self.history.insert(tick, inputs.clone());
@@ -823,7 +861,8 @@ impl<I: Input> Session<I> {
                 lost.push(id);
                 continue;
             }
-            if now.saturating_sub(last) >= self.options.disconnect_timeout / 2 && !peer.interrupted {
+            if now.saturating_sub(last) >= self.options.disconnect_timeout / 2 && !peer.interrupted
+            {
                 self.events.push_back(Event::Interrupted {
                     client: id,
                     deadline: last.saturating_add(self.options.disconnect_timeout),

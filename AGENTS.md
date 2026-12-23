@@ -25,3 +25,11 @@ Write for someone integrating rollback for the first time. Explain what callers 
 Leave blank lines between meaningful steps inside functions, including examples and tests. Keep field initializers together.
 
 Separate consecutive functions, trait methods, types, impl blocks and other distinct items with a blank line. Keep attributes and documentation attached to their item. Inspect these boundaries by hand in addition to checking formatting.
+
+## Formatting
+
+Use stable rustfmt with its default settings. Install it with `rustup component add rustfmt --toolchain stable`, then run `cargo +stable fmt --all`. CI runs `cargo fmt --all -- --check` on stable.
+
+Before installing the hook, run `git config --show-origin --get core.hooksPath` and inspect `.git/hooks`. If you have no existing hooks or custom hook directory, run `git config --local core.hooksPath .githooks` in this repository. Otherwise, have your existing pre-commit hook call `.githooks/pre-commit` and stop the commit if it fails.
+
+The Bash hook formats a temporary copy of the files you staged. It updates only changed Rust files whose working copies still match the staged versions. If formatting would overwrite an unstaged edit, the hook stops so you can format the file yourself and stage only the changes you intend to commit.

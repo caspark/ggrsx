@@ -6,7 +6,10 @@ use ggrsx::{ClientId, Event, Input, Options, Session, SimulationBatch, Tick, Tic
 use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::{Duration, Instant}};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -44,7 +47,10 @@ struct World(BTreeMap<ClientId, (i32, i32)>);
 
 impl World {
     fn initial(a: ClientId, b: ClientId) -> Self {
-        Self(BTreeMap::from([(a.min(b), (100, 100)), (a.max(b), (300, 100))]))
+        Self(BTreeMap::from([
+            (a.min(b), (100, 100)),
+            (a.max(b), (300, 100)),
+        ]))
     }
 
     fn step(&mut self, inputs: TickInputs<Controls>) {
@@ -53,7 +59,10 @@ impl World {
         }
 
         for entry in inputs.clients {
-            let (x, y) = self.0.get_mut(&entry.client).expect("each active client should have a box");
+            let (x, y) = self
+                .0
+                .get_mut(&entry.client)
+                .expect("each active client should have a box");
             *x = (*x + i32::from(entry.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
             *y = (*y + i32::from(entry.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
         }
@@ -69,11 +78,19 @@ impl World {
 struct Timeline(BTreeMap<Tick, World>);
 
 impl Timeline {
-    fn execute(&mut self, session: &mut Session<Controls>, batch: SimulationBatch<Controls>) -> Result<()> {
+    fn execute(
+        &mut self,
+        session: &mut Session<Controls>,
+        batch: SimulationBatch<Controls>,
+    ) -> Result<()> {
         // If input 5 was wrong, start from snapshot 5 and replace snapshots
         // 6 onward. The session may ask again for a checksum we calculated
         // earlier because the correction can change every later result.
-        let mut world = self.0.get(&batch.start).ok_or("Missing rollback snapshot")?.clone();
+        let mut world = self
+            .0
+            .get(&batch.start)
+            .ok_or("Missing rollback snapshot")?
+            .clone();
 
         for step in batch.steps {
             world.step(step.inputs);
@@ -93,7 +110,13 @@ impl Timeline {
 fn draw(world: &World, local: ClientId, status: &str) {
     clear_background(BLACK);
     for (&id, &(x, y)) in &world.0 {
-        draw_rectangle(x as f32, y as f32, 24., 24., if id == local { GREEN } else { BLUE });
+        draw_rectangle(
+            x as f32,
+            y as f32,
+            24.,
+            24.,
+            if id == local { GREEN } else { BLUE },
+        );
     }
     draw_text(status, 16., 28., 22., WHITE);
 }
@@ -109,10 +132,17 @@ async fn play() -> Result<()> {
 
     // Start the clocks only after both players are ready. Waiting for the
     // other window to open should never count towards a disconnect.
-    let options = Options { checksum_interval: std::num::NonZeroU32::new(60), max_bytes: link::MAX_GAME_BYTES, ..Default::default() };
+    let options = Options {
+        checksum_interval: std::num::NonZeroU32::new(60),
+        max_bytes: link::MAX_GAME_BYTES,
+        ..Default::default()
+    };
     let mut session = Session::new(link.local, [link.remote], options)?;
     session.set_target_input_delay(3)?;
-    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(link.local, link.remote))]));
+    let mut timeline = Timeline(BTreeMap::from([(
+        Tick(0),
+        World::initial(link.local, link.remote),
+    )]));
     let origin = Instant::now();
     let mut due = origin;
     let mut interrupted = false;
@@ -128,7 +158,9 @@ async fn play() -> Result<()> {
                 Event::Interrupted { .. } => interrupted = true,
                 Event::Resumed(_) => interrupted = false,
                 Event::Disconnected(_) => return Err("Peer disconnected".into()),
-                Event::Desync { tick, .. } => return Err(format!("Worlds disagree at tick {tick}").into()),
+                Event::Desync { tick, .. } => {
+                    return Err(format!("Worlds disagree at tick {tick}").into());
+                }
             }
         }
 
@@ -168,7 +200,11 @@ async fn play() -> Result<()> {
         let status = if interrupted {
             "Connection interrupted...".to_string()
         } else {
-            format!("WASD: green box   Tick {}   Confirmed {}", session.next_tick(), confirmed)
+            format!(
+                "WASD: green box   Tick {}   Confirmed {}",
+                session.next_tick(),
+                confirmed
+            )
         };
         draw(&timeline.0[&session.next_tick()], link.local, &status);
         next_frame().await;

@@ -1,8 +1,8 @@
 use super::*;
 use crate::SyncTest;
-use std::num::{NonZeroU16, NonZeroU32};
-use serde::{Deserialize, Serialize};
 use hegel::{TestCase, generators as gs};
+use serde::{Deserialize, Serialize};
+use std::num::{NonZeroU16, NonZeroU32};
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 struct Byte(u8);
@@ -201,7 +201,10 @@ fn arbitrary_datagrams_and_retry(tc: TestCase) {
 #[test]
 fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     let options = Options {
-        sync_test: SyncTest::Replay { distance: NonZeroU16::new(3).unwrap(), verify: true },
+        sync_test: SyncTest::Replay {
+            distance: NonZeroU16::new(3).unwrap(),
+            verify: true,
+        },
         checksum_interval: Some(NonZeroU32::MIN),
         ..Default::default()
     };
@@ -235,7 +238,9 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     assert_eq!(s.requested[&Tick(2)], Some(5));
     assert_eq!(
         s.submit_checksum(Tick(2), 0),
-        Err(ChecksumError::SessionFailed(SessionFailure::ReplayMismatch(Tick(2))))
+        Err(ChecksumError::SessionFailed(
+            SessionFailure::ReplayMismatch(Tick(2))
+        ))
     );
 }
 
@@ -302,7 +307,9 @@ fn departure_cannot_revoke_confirmation() {
     );
     assert!(matches!(
         s.advance_tick(|| unreachable!()),
-        Err(AdvanceError::SessionFailed(SessionFailure::HistoryUnavailable(Tick(0))))
+        Err(AdvanceError::SessionFailed(
+            SessionFailure::HistoryUnavailable(Tick(0))
+        ))
     ));
 }
 
@@ -354,9 +361,7 @@ fn tick_arithmetic_matches_wide_integers(tc: TestCase) {
 
     assert_eq!(
         Tick(a).checked_add(b),
-        u32::try_from(sum)
-            .map(Tick)
-            .map_err(|_| TickExhausted)
+        u32::try_from(sum).map(Tick).map_err(|_| TickExhausted)
     );
 }
 
@@ -366,7 +371,9 @@ fn valid_limits_and_roster(tc: TestCase) {
     let verify = tc.draw(gs::booleans());
     let options = Options {
         max_prediction: tc.draw(gs::integers::<u32>().max_value(128)),
-        sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| SyncTest::Replay { distance, verify }),
+        sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| {
+            SyncTest::Replay { distance, verify }
+        }),
         checksum_interval: NonZeroU32::new(tc.draw(gs::integers::<u32>())),
         target_bytes: tc.draw(gs::integers::<u16>()) as usize,
         max_bytes: tc.draw(gs::integers::<u32>().max_value(65536)) as usize,
@@ -379,14 +386,23 @@ fn valid_limits_and_roster(tc: TestCase) {
         && options.max_bytes < 65536
         && options.disconnect_timeout > Duration::from_millis(500);
     if !valid {
-        let error = session.err().expect("invalid options must reject session creation");
+        let error = session
+            .err()
+            .expect("invalid options must reject session creation");
         match error {
             SessionCreationError::PredictionWindowTooLarge(ticks) => assert!(ticks > 127),
-            SessionCreationError::InvalidPacketLimits { target_bytes, max_bytes } => {
+            SessionCreationError::InvalidPacketLimits {
+                target_bytes,
+                max_bytes,
+            } => {
                 assert!(target_bytes < 64 || target_bytes > max_bytes || max_bytes > 65535);
             }
-            SessionCreationError::DisconnectTimeoutTooShort(timeout) => assert!(timeout <= Duration::from_millis(500)),
-            SessionCreationError::DuplicateClient(id) => panic!("unexpected duplicate {id:?} in an offline session"),
+            SessionCreationError::DisconnectTimeoutTooShort(timeout) => {
+                assert!(timeout <= Duration::from_millis(500))
+            }
+            SessionCreationError::DuplicateClient(id) => {
+                panic!("unexpected duplicate {id:?} in an offline session")
+            }
         }
         return;
     }
@@ -398,7 +414,10 @@ fn valid_limits_and_roster(tc: TestCase) {
         session.rollback_window(),
         options.max_prediction.max(u32::from(distance)) as usize
     );
-    assert_eq!(session.required_snapshot_count(), session.rollback_window() + 1);
+    assert_eq!(
+        session.required_snapshot_count(),
+        session.rollback_window() + 1
+    );
     assert!(session.started_offline());
     session.advance_tick(Byte::default).unwrap().unwrap();
 
@@ -419,7 +438,10 @@ fn sorted_unique_machine_ids(tc: TestCase) {
 
     let result = Session::new(A, reversed, Options::default());
     if expected.len() != ids.len() + 3 {
-        assert!(matches!(result, Err(SessionCreationError::DuplicateClient(_))));
+        assert!(matches!(
+            result,
+            Err(SessionCreationError::DuplicateClient(_))
+        ));
         return;
     }
     let batch = result
@@ -429,7 +451,8 @@ fn sorted_unique_machine_ids(tc: TestCase) {
         .unwrap();
 
     assert_eq!(
-        batch.steps[0].inputs
+        batch.steps[0]
+            .inputs
             .clients
             .iter()
             .map(|c| c.client)
@@ -504,7 +527,9 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
         A,
         [],
         Options {
-            sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| SyncTest::Replay { distance, verify }),
+            sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| {
+                SyncTest::Replay { distance, verify }
+            }),
             checksum_interval: NonZeroU32::new(period),
             ..Default::default()
         },
@@ -515,7 +540,10 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
         let batch = s.advance_tick(Byte::default).unwrap().unwrap();
 
         assert_eq!(batch.start, Tick(n.saturating_sub(u32::from(distance))));
-        assert_eq!(s.earliest_replay_tick(), Tick((n + 1).saturating_sub(u32::from(distance))));
+        assert_eq!(
+            s.earliest_replay_tick(),
+            Tick((n + 1).saturating_sub(u32::from(distance)))
+        );
         assert_eq!(batch.steps.len(), (n + 1 - batch.start.0) as usize);
         for (t, step) in (batch.start.0 + 1..=n + 1).zip(batch.steps) {
             assert_eq!(step.snapshot_tick, Tick(t));
@@ -560,7 +588,10 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
     );
     s.handle_timeout(timeout);
 
-    assert!(matches!(s.pop_event().unwrap(), Some(Event::Disconnected(B))));
+    assert!(matches!(
+        s.pop_event().unwrap(),
+        Some(Event::Disconnected(B))
+    ));
     assert!(s.network_stats(B).is_none());
     assert_eq!(s.next_timeout(), None);
     assert!(s.pop_outgoing().is_none());
@@ -687,7 +718,15 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     // Byte::pad repeats a held value. Its predictor increments it, so even a
     // single prediction in place of padding changes the observed input.
     let mut a = new();
-    let mut b = Session::<Byte>::new(B, [A], Options { max_prediction: 0, ..Default::default() }).unwrap();
+    let mut b = Session::<Byte>::new(
+        B,
+        [A],
+        Options {
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     a.set_target_input_delay(initial).unwrap();
     a.advance_tick(|| held.clone()).unwrap();
     while let Some(packet) = a.pop_outgoing() {
@@ -700,7 +739,11 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     // The receiver can look ahead only 128 ticks. It must run tick zero
     // before it can accept the next sample at tick 128.
     let first = b.advance_tick(Byte::default).unwrap().unwrap();
-    let expected = if initial == 0 { held.clone() } else { Byte::default() };
+    let expected = if initial == 0 {
+        held.clone()
+    } else {
+        Byte::default()
+    };
     assert_eq!(first.steps[0].inputs.clients[1].input, expected);
 
     a.set_target_input_delay(target).unwrap();
@@ -710,7 +753,11 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     }
 
     for tick in 1..=target + 1 {
-        let expected = if (initial..=target).contains(&tick) { held.clone() } else { Byte::default() };
+        let expected = if (initial..=target).contains(&tick) {
+            held.clone()
+        } else {
+            Byte::default()
+        };
         assert_eq!(a.local_input(Tick(tick)), Some(&expected));
 
         // Send receipts back to the other machine so it can keep sampling.
@@ -732,7 +779,11 @@ fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
     let confirmed = tc.draw(gs::integers::<u32>().max_value(received));
     let mut session = new();
     if received > 0 {
-        session.receive(Duration::ZERO, B, &inputs(0, 0, &vec![1; received as usize]));
+        session.receive(
+            Duration::ZERO,
+            B,
+            &inputs(0, 0, &vec![1; received as usize]),
+        );
     }
     for _ in 0..confirmed {
         session.advance_tick(Byte::default).unwrap().unwrap();
@@ -744,13 +795,22 @@ fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
     }
     assert_eq!(session.disconnect(B), Ok(()));
     assert_eq!(session.disconnect(B), Err(NotActivePeer { client: B }));
-    assert!(matches!(session.pop_event().unwrap(), Some(Event::Disconnected(B))));
+    assert!(matches!(
+        session.pop_event().unwrap(),
+        Some(Event::Disconnected(B))
+    ));
     assert!(session.pop_event().unwrap().is_none());
 
     for tick in confirmed..=received {
         let batch = session.advance_tick(Byte::default).unwrap().unwrap();
-        assert_eq!(batch.steps[0].inputs.clients.len(), if tick == received { 1 } else { 2 });
-        assert_eq!(batch.steps[0].inputs.membership_changes.is_empty(), tick != received);
+        assert_eq!(
+            batch.steps[0].inputs.clients.len(),
+            if tick == received { 1 } else { 2 }
+        );
+        assert_eq!(
+            batch.steps[0].inputs.membership_changes.is_empty(),
+            tick != received
+        );
     }
 }
 
@@ -761,7 +821,10 @@ fn rejected_delay_preserves_the_previous_target(tc: TestCase) {
     session.set_target_input_delay(previous).unwrap();
     let invalid = tc.draw(gs::integers::<u32>().min_value(128));
 
-    assert_eq!(session.set_target_input_delay(invalid), Err(InvalidInputDelay(invalid)));
+    assert_eq!(
+        session.set_target_input_delay(invalid),
+        Err(InvalidInputDelay(invalid))
+    );
     assert_eq!(session.target_input_delay(), previous);
     assert_eq!(session.effective_input_delay(), previous);
 }
@@ -772,8 +835,16 @@ fn a_failed_sample_cannot_be_collected_again() {
     session.next = Tick(u32::MAX);
     session.output.until = session.next;
     session.peers.get_mut(&B).unwrap().acked = session.next;
-    assert_eq!(session.advance_tick(Byte::default).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
-    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::TickExhausted));
+    assert_eq!(
+        session.advance_tick(Byte::default).unwrap_err(),
+        AdvanceError::SessionFailed(SessionFailure::TickExhausted)
+    );
+    assert_eq!(
+        session
+            .advance_tick(|| panic!("a failed session asked for another sample"))
+            .unwrap_err(),
+        AdvanceError::SessionFailed(SessionFailure::TickExhausted)
+    );
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -803,8 +874,16 @@ impl Input for Unencodable {
 fn serialization_failure_is_terminal_and_publishes_nothing() {
     let mut session = Session::new(A, [B], Options::default()).unwrap();
     let failure = session.advance_tick(|| Unencodable).unwrap_err();
-    assert_eq!(failure, AdvanceError::SessionFailed(SessionFailure::InputSerializationFailed));
-    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), failure);
+    assert_eq!(
+        failure,
+        AdvanceError::SessionFailed(SessionFailure::InputSerializationFailed)
+    );
+    assert_eq!(
+        session
+            .advance_tick(|| panic!("a failed session asked for another sample"))
+            .unwrap_err(),
+        failure
+    );
     assert!(session.pop_outgoing().is_none());
     assert!(session.local_input(Tick(0)).is_none());
 }
@@ -816,15 +895,31 @@ fn event_overflow_is_not_a_stall() {
         session.events.push_back(Event::Resumed(B));
     }
 
-    assert_eq!(session.pop_event().unwrap_err(), SessionFailure::EventOverflow);
-    assert_eq!(session.advance_tick(|| panic!("the session collected input after its event queue overflowed")).unwrap_err(), AdvanceError::SessionFailed(SessionFailure::EventOverflow));
+    assert_eq!(
+        session.pop_event().unwrap_err(),
+        SessionFailure::EventOverflow
+    );
+    assert_eq!(
+        session
+            .advance_tick(|| panic!("the session collected input after its event queue overflowed"))
+            .unwrap_err(),
+        AdvanceError::SessionFailed(SessionFailure::EventOverflow)
+    );
 }
 
 #[hegel::test]
 fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
     let delay = tc.draw(gs::integers::<u32>().max_value(127));
     let since = tc.draw(gs::integers::<u32>().max_value(150));
-    let mut session = Session::new(A, [], Options { max_prediction: 0, ..Default::default() }).unwrap();
+    let mut session = Session::new(
+        A,
+        [],
+        Options {
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     session.set_target_input_delay(delay).unwrap();
     for value in 1..=12 {
         session.advance_tick(|| Byte(value)).unwrap().unwrap();
@@ -836,7 +931,12 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
         let value = (tick + 1).saturating_sub(delay) as u8;
         (Tick(tick), Byte(value))
     });
-    assert!(session.local_inputs_since(Tick(since)).map(|(tick, input)| (tick, input.clone())).eq(expected));
+    assert!(
+        session
+            .local_inputs_since(Tick(since))
+            .map(|(tick, input)| (tick, input.clone()))
+            .eq(expected)
+    );
 }
 
 #[hegel::test]
@@ -844,10 +944,18 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     let cutoff = Tick(tc.draw(gs::integers::<u32>().max_value(1)));
     let bad_replay_first = tc.draw(gs::booleans());
     let c = ClientId(13);
-    let mut session = Session::new(A, [B, c], Options {
-        sync_test: SyncTest::Replay { distance: NonZeroU16::MIN, verify: true },
-        ..Default::default()
-    }).unwrap();
+    let mut session = Session::new(
+        A,
+        [B, c],
+        Options {
+            sync_test: SyncTest::Replay {
+                distance: NonZeroU16::MIN,
+                verify: true,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
     for id in [B, c] {
         session.receive(Duration::ZERO, id, &inputs(0, 0, &[1, 1]));
     }
@@ -864,21 +972,40 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     assert!(!session.outgoing.0.is_empty());
     let cause = if bad_replay_first {
         let mismatch = SessionFailure::ReplayMismatch(Tick(1));
-        assert_eq!(session.submit_checksum(Tick(1), 32), Err(ChecksumError::SessionFailed(mismatch)));
+        assert_eq!(
+            session.submit_checksum(Tick(1), 32),
+            Err(ChecksumError::SessionFailed(mismatch))
+        );
         mismatch
     } else {
         SessionFailure::HistoryUnavailable(cutoff)
     };
 
-    session.receive(Duration::from_secs(3), B, &Header::Departure { client: c, until: cutoff }.bytes());
+    session.receive(
+        Duration::from_secs(3),
+        B,
+        &Header::Departure {
+            client: c,
+            until: cutoff,
+        }
+        .bytes(),
+    );
     assert_eq!(session.pop_event().unwrap_err(), cause);
     for step in batch.steps {
-        assert_eq!(session.submit_checksum(step.snapshot_tick, 32), Err(ChecksumError::SessionFailed(cause)));
+        assert_eq!(
+            session.submit_checksum(step.snapshot_tick, 32),
+            Err(ChecksumError::SessionFailed(cause))
+        );
     }
 
     session.handle_timeout(Duration::MAX);
     assert_eq!(session.pop_event().unwrap_err(), cause);
     assert!(session.pop_outgoing().is_none());
     assert!(session.next_timeout().is_none());
-    assert_eq!(session.advance_tick(|| panic!("a failed session asked for another sample")).unwrap_err(), AdvanceError::SessionFailed(cause));
+    assert_eq!(
+        session
+            .advance_tick(|| panic!("a failed session asked for another sample"))
+            .unwrap_err(),
+        AdvanceError::SessionFailed(cause)
+    );
 }

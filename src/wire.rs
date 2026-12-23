@@ -160,12 +160,18 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn append(&mut self, values: &[(Tick, impl Serialize)], max: usize) -> Result<(), EncodingError> {
+    pub fn append(
+        &mut self,
+        values: &[(Tick, impl Serialize)],
+        max: usize,
+    ) -> Result<(), EncodingError> {
         let mut last = None;
         let mut additions = Vec::with_capacity(values.len());
         for (tick, value) in values {
-            let bytes = postcard::to_allocvec(value).map_err(|_| EncodingError::InputSerializationFailed)?;
-            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max).map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
+            let bytes = postcard::to_allocvec(value)
+                .map_err(|_| EncodingError::InputSerializationFailed)?;
+            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max)
+                .map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
             last = Some(bytes);
             additions.push((*tick, record));
         }
