@@ -11,6 +11,7 @@ Run these checks from the repository root:
 - `cargo clippy --all-targets --all-features --no-deps`
 - `cargo doc --no-deps`
 - `cargo check --lib --target wasm32-unknown-unknown --all-features`
+- `bash verification/check.sh` checks the Lean proofs and compares the model with Rust sessions. See [verification/README.md](verification/README.md) for setup, assumptions and examples.
 
 Use Hegel to exercise different sequences of session operations and packet deliveries. The `hegel` and `hegel-review` Pi skills and license in `.pi/skills` come from https://github.com/hegeldev/hegel-skill at `88dc42e0751539d8c68208a8210f70f34f3e275d`.
 

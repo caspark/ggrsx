@@ -1,6 +1,6 @@
 # What can a game safely confirm when a player leaves?
 
-A and B both see C leave. A received one more input from C than B did.
+A and B both see C leave. B received one more input from C than A did.
 Can either game take back a shot it has already confirmed? Can the games
 confirm different shots? This model answers **no** to the first question
 and **yes** to the second. The difference matters when the game commits
@@ -35,8 +35,9 @@ input. If this would change an already confirmed tick, the session stops.
 Lean checks three results for arbitrarily long lists of local actions:
 
 - `View.preserves` shows that one step preserves the bounds in `View.Safe`
-  and never reduces confirmation. `View.runSafe` establishes the bounds
-  from the initial state. Confirmation cannot exceed known or issued inputs.
+  and never reduces confirmation.
+- `View.runSafe` establishes the bounds from the initial state.
+  Confirmation cannot exceed known or issued inputs.
   At most one issued tick remains speculative, and C's cutoff cannot exceed
   the number of inputs received from C.
 - `View.stableHistory` shows that a later step preserves the exact frame at
@@ -57,17 +58,28 @@ departure report. A conflict ends the search on that path.
 
 Each survivor can have one outstanding batch. A packet may arrive while
 the worker runs. The game waits for the worker before advancing again.
-The search checks the requested restore against the **previous** completed
-snapshot and its predecessor. It keeps a separate record of committed inputs
-and compares it with every later revision. It checks the buttons and roster
-in confirmed frames independently of the rule that constructs them.
+The search requires a restore at the first changed or new input. The game
+keeps the last completed snapshot and its predecessor, but can discard
+snapshots before its last completed confirmation. The search keeps a separate
+record of committed inputs and compares it with every later revision. It
+checks the buttons and roster independently of the rule that constructs
+them. If A and B accepted the same number of inputs from C, they must
+agree on C's inputs and membership for every tick both have committed.
 
-The search reaches 52,304 states and checks 282,712 transitions. For every
-state without a departure, it also tries one schedule after delivery recovers.
-In each round both games finish outstanding work, receive all available
-inputs and ask for another tick if needed. Both must finish the second tick
-within four rounds. This does not require that the last guess is confirmed.
-It is a bounded check of one schedule, not a liveness proof or a time bound.
+The search reaches 52,304 states and checks 282,712 transitions. Two additional
+checks allow a third local sample, so a game can correct its final guess:
+
+- For every state without a departure, Lean tries one schedule after delivery
+  recovers. In each round both games finish outstanding work, receive all
+  available inputs and ask for another tick if needed. Both must commit two
+  real presses from each player within four rounds. This is a bounded check
+  of one schedule, not a liveness proof or a time bound.
+- After each transition, the search checks whether the survivor that just
+  acted can correct tick 1. If the worker is idle and a button or membership
+  changed, the next batch must restore snapshot 1 and apply that change.
+  The search checks the batch but does not explore any further deliveries
+  on that path. Rust replays all 22,248 such requests, for a total of
+  304,960 comparisons.
 
 ## Reading a counterexample
 

@@ -15,7 +15,7 @@ lean -DwarningAsError=true --run Search.lean "$work/traces"
 cd ..
 export GGRSX_TRACES="$work/traces"
 cargo nextest run --test model --no-capture 2>&1 | tee "$work/results"
-grep -Fq 'Compared 282712 distinct paths' "$work/results"
+grep -Fq 'Compared 304960 distinct paths' "$work/results"
 
 # A's first step guesses both missing presses. Claim that A confirmed it.
 # A compiler failure or missing test must not count as a rejected observation.

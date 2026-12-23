@@ -76,6 +76,7 @@ impl Observer {
         if let Some(batch) = work {
             assert!(!batch.steps.is_empty());
             assert!(batch.start.0 <= self.completed && self.completed - batch.start.0 <= 1);
+            assert!(batch.start.0 as usize >= self.committed.len());
             self.pending = Some(batch.start);
             self.issued.truncate(batch.start.0 as usize);
             for step in batch.steps {
@@ -131,6 +132,11 @@ impl Observer {
         }
 
         assert_eq!(self.session.next_tick().0 as usize, self.issued.len());
+        assert_eq!(
+            self.session.earliest_replay_tick(),
+            self.session.confirmed_until()
+        );
+
         match self.session.pop_event() {
             Ok(None) => {}
             Ok(Some(Event::Disconnected(C))) => {
@@ -145,6 +151,7 @@ impl Observer {
                     SessionFailure::HistoryUnavailable(tick)
                 );
                 assert!(self.session.pop_outgoing().is_none());
+                assert!(self.session.next_timeout().is_none());
             }
             event => panic!("unexpected event: {event:?}"),
         }
@@ -218,7 +225,7 @@ fn compare_session_histories() {
             "unexpected observations on path {path}"
         );
     }
-    assert_eq!(paths.len(), 282_712, "incomplete graph");
+    assert_eq!(paths.len(), 304_960, "incomplete graph");
     println!("Compared {} distinct paths", paths.len());
 }
 
