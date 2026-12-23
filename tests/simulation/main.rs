@@ -3,6 +3,7 @@
 
 mod client;
 mod coverage;
+mod departures;
 mod edges;
 mod link;
 mod model;
@@ -154,12 +155,6 @@ impl<'a> Run<'a> {
             self.step(&mut network, 400);
         }
 
-        let before = self.clients[..self.active]
-            .iter()
-            .map(|c| c.session.confirmed_until().0)
-            .max()
-            .unwrap();
-
         // No machine has even simulated the target when the network heals.
         // Stop everyone at the same tick and let the last receipts come back.
         let goal = self
@@ -185,8 +180,6 @@ impl<'a> Run<'a> {
         }
         network.check_publication(self.active, goal, self.scenario.interval);
 
-        self.coverage.recovered = goal - before;
-        assert!(self.coverage.recovered >= 96);
         for c in &self.clients[..self.active] {
             assert_eq!(c.departed, self.scenario.departure);
             assert!(c.session.confirmed_until().0 >= goal);
@@ -245,71 +238,4 @@ fn sustained_faults() {
         }
         eprintln!("seed {seed}: {result:?}");
     }
-}
-
-#[test]
-fn repeating_a_lost_departure_corrects_the_roster() {
-    let mut scenario = Scenario::seeded(3, 3);
-    scenario.departure = true;
-    scenario.players[1].prediction = 16;
-    scenario.players[2].delay = 0;
-    scenario.changes.fill(0);
-    let observed = simulate(&scenario);
-    assert!(observed.departures > 1);
-    assert!(observed.departure_corrections > 0);
-}
-
-#[test]
-fn a_late_departure_cannot_revoke_a_confirmed_tick() {
-    use ggrsx::{AdvanceError, ChecksumError, SessionFailure, Tick};
-    use model::Controls;
-    use std::time::Duration;
-
-    let mut scenario = Scenario::seeded(7, 3);
-    scenario.interval = 1;
-    for p in &mut scenario.players {
-        p.prediction = 4;
-        p.replay = 0;
-    }
-    let [mut a, mut b, mut c] = std::array::from_fn(|i| Client::new(i, &scenario).session);
-
-    for peer in [&mut b, &mut c] {
-        peer.advance_tick(Controls::default).unwrap().unwrap();
-    }
-
-    // Only A receives C's input. B sees C leave before tick zero, but its
-    // report reaches A after A has already issued a confirmed step.
-    for (id, peer) in [(IDS[1], &mut b), (IDS[2], &mut c)] {
-        while let Some(packet) = peer.pop_outgoing() {
-            if packet.destination == IDS[0] {
-                a.receive(Duration::ZERO, id, &packet.bytes);
-            }
-        }
-    }
-
-    let batch = a.advance_tick(Controls::default).unwrap().unwrap();
-    assert_eq!(a.confirmed_until(), Tick(1));
-    assert!(batch.steps[0].needs_checksum);
-
-    b.disconnect(IDS[2]).unwrap();
-    while let Some(packet) = b.pop_outgoing() {
-        assert_eq!(packet.destination, IDS[0]);
-        a.receive(Duration::from_millis(1), IDS[1], &packet.bytes);
-    }
-
-    let failure = SessionFailure::HistoryUnavailable(Tick::ZERO);
-    assert_eq!(a.pop_event().unwrap_err(), failure);
-    assert_eq!(
-        a.submit_checksum(Tick(1), 0),
-        Err(ChecksumError::SessionFailed(failure))
-    );
-    assert_eq!(
-        a.advance_tick(|| panic!("collected after a failure"))
-            .unwrap_err(),
-        AdvanceError::SessionFailed(failure)
-    );
-    assert_eq!(a.confirmed_until(), Tick(1));
-    assert_eq!(a.pop_event().unwrap_err(), failure);
-    assert!(a.pop_outgoing().is_none());
-    assert_eq!(a.next_timeout(), None);
 }

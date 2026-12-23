@@ -112,10 +112,17 @@ impl Scenario {
             "packet target",
             gs::integers::<usize>().min_value(64).max_value(1200),
         );
+
+        // If everyone buffers dozens of ticks, the game can finish without
+        // ever correcting a prediction. Also draw games in which the whole
+        // group plays with just a few ticks of delay.
+        let short = tc.draw_named("short buffers", gs::booleans());
+        let limit = if short { 8 } else { 127 };
+        let replay = if short { 3 } else { 12 };
         for p in &mut scenario.players {
-            p.delay = tc.draw_named("initial delay", gs::integers::<u32>().max_value(127));
-            p.prediction = tc.draw_named("prediction", gs::integers::<u32>().max_value(127));
-            p.replay = tc.draw_named("replay", gs::integers::<u16>().max_value(12));
+            p.delay = tc.draw_named("initial delay", gs::integers::<u32>().max_value(limit));
+            p.prediction = tc.draw_named("prediction", gs::integers::<u32>().max_value(limit));
+            p.replay = tc.draw_named("replay", gs::integers::<u16>().max_value(replay));
             p.verify = tc.draw_named("verify", gs::booleans());
             p.period_ms =
                 tc.draw_named("tick ms", gs::integers::<u64>().min_value(14).max_value(19));
@@ -125,7 +132,7 @@ impl Scenario {
         if count == 3 {
             scenario.changes = tc.draw_named(
                 "delay changes",
-                gs::vecs(gs::integers::<u8>().max_value(127))
+                gs::vecs(gs::integers::<u8>().max_value(limit as u8))
                     .min_size(1)
                     .max_size(16),
             );
