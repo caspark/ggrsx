@@ -54,12 +54,28 @@ fn padded_commands_and_edges() {
 }
 #[test]
 fn stalled_retries_do_not_sample_or_retarget() {
-    let mut s = Session::new(ClientId(9), [ClientId(1)], Options::default()).unwrap();
+    let mut s = Session::new(
+        ClientId(9),
+        [ClientId(1)],
+        Options {
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(s.advance_tick(action).unwrap().is_none());
     s.set_input_delay(4).unwrap();
     assert!(s.advance_tick(|| unreachable!()).unwrap().is_none());
     assert_eq!(s.input_delay(), 0);
-    let mut peer = Session::new(ClientId(1), [ClientId(9)], Options::default()).unwrap();
+    let mut peer = Session::new(
+        ClientId(1),
+        [ClientId(9)],
+        Options {
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     peer.advance_tick(Sample::default).unwrap();
     s.receive(
         std::time::Duration::ZERO,
@@ -67,6 +83,6 @@ fn stalled_retries_do_not_sample_or_retarget() {
         &peer.pop_outgoing().unwrap().bytes,
     );
     let values = s.advance_tick(|| unreachable!()).unwrap().unwrap();
-    assert_eq!(values.clients[0].client, ClientId(1));
-    assert_eq!(values.clients[1].input, action());
+    assert_eq!(values.inputs[0].clients[0].client, ClientId(1));
+    assert_eq!(values.inputs[0].clients[1].input, action());
 }

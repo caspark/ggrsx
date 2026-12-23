@@ -18,6 +18,7 @@ pub(super) struct Peer {
     last_seen: Option<Duration>,
     interrupted: bool,
     stats: NetworkStats,
+    checksums: BTreeMap<u32, u128>,
 }
 impl Peer {
     pub fn send(
@@ -105,12 +106,33 @@ impl<I: Input> Session<I> {
                     return;
                 };
                 let stream = self.streams.get_mut(&id).unwrap();
+                if !values.is_empty() {
+                    stream.prediction = None;
+                }
                 stream.actual.extend(values);
                 stream.until = peer.rx.until;
                 peer.acked = peer.acked.max(ack);
                 reply = Some(Header::Ack(stream.until));
             }
             _ if !rest.is_empty() => return,
+            Header::Checksum { tick, value }
+                if tick != 0
+                    && tick.abs_diff(self.next) <= 2 * WINDOW
+                    && self
+                        .options
+                        .checksum_interval
+                        .is_some_and(|n| tick.is_multiple_of(n)) =>
+            {
+                peer.checksums.entry(tick).or_insert(value);
+            }
+            Header::Departure { client, until }
+                if client != self.local && client != id && self.streams.contains_key(&client) =>
+            {
+                if let Err(err) = self.depart(client, until) {
+                    self.error = Some(err);
+                }
+                return;
+            }
             Header::Ack(ack) if ack <= self.output.until => peer.acked = peer.acked.max(ack),
             Header::Ping { sent, tick } if tick.abs_diff(self.next) <= 2 * WINDOW => {
                 reply = Some(Header::Pong {
@@ -145,14 +167,77 @@ impl<I: Input> Session<I> {
         }
         peer.last_seen = Some(now);
     }
+
+    // Do not publish the result of an outstanding batch. A received checksum
+    // may also precede the actual inputs that make its snapshot authoritative.
+    pub(super) fn publish_checksums(&mut self) {
+        let oldest = self
+            .next
+            .saturating_sub((self.rollback_need() as u32).max(2 * WINDOW));
+        self.checksums.retain(|&tick, _| tick >= oldest);
+        let Some(interval) = self.options.checksum_interval else {
+            return;
+        };
+        for (&client, peer) in &mut self.peers {
+            for (&tick, &value) in self.checksums.range((
+                std::ops::Bound::Excluded(self.published),
+                std::ops::Bound::Included(self.confirmed),
+            )) {
+                if tick.is_multiple_of(interval) {
+                    self.outgoing.push_back(Datagram {
+                        destination: client,
+                        bytes: Header::Checksum { tick, value }.bytes(),
+                    });
+                }
+            }
+            while let Some((&tick, &remote)) = peer.checksums.first_key_value() {
+                if tick > self.confirmed {
+                    break;
+                }
+                peer.checksums.pop_first();
+                if let Some(&local) = self.checksums.get(&tick)
+                    && local != remote
+                {
+                    self.events.push_back(Event::Desync {
+                        client,
+                        tick: Tick(tick),
+                        local,
+                        remote,
+                    });
+                }
+            }
+        }
+        self.published = self.confirmed;
+    }
+    /// End a stream at the end of its received prefix. Reports of a shorter
+    /// prefix cannot revoke already confirmed inputs: fail instead of attempting
+    /// a rollback beyond the application's retained timeline.
     pub fn disconnect(&mut self, id: ClientId) -> Result<(), Error> {
-        if self.peers.remove(&id).is_none() {
+        if !self.peers.contains_key(&id) {
             return Err(Error::InvalidClient);
         }
+        self.depart(id, self.streams[&id].until)
+    }
+    fn depart(&mut self, id: ClientId, reported: u32) -> Result<(), Error> {
         let stream = self.streams.get_mut(&id).unwrap();
-        stream.left = Some(stream.until.min(self.next));
-        self.events.push_back(Event::Disconnected(id));
+        let until = stream.until.min(reported);
+        if stream.left.is_some_and(|old| old <= until) {
+            return Ok(());
+        }
+        if until < self.confirmed {
+            return Err(Error::HistoryUnavailable);
+        }
+        stream.left = Some(until);
+        if self.peers.remove(&id).is_some() {
+            self.events.push_back(Event::Disconnected(id));
+        }
         self.outgoing.retain(|d| d.destination != id);
+        for &destination in self.peers.keys() {
+            self.outgoing.push_back(Datagram {
+                destination,
+                bytes: Header::Departure { client: id, until }.bytes(),
+            });
+        }
         Ok(())
     }
     pub fn next_timeout(&self) -> Option<Duration> {
@@ -217,7 +302,9 @@ impl<I: Input> Session<I> {
             }
         }
         for id in lost {
-            self.disconnect(id).unwrap();
+            if let Err(err) = self.disconnect(id) {
+                self.error = Some(err);
+            }
         }
     }
 }

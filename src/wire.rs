@@ -13,6 +13,14 @@ pub enum Header {
         ack: u32,
     },
     Ack(u32),
+    Checksum {
+        tick: u32,
+        value: u128,
+    },
+    Departure {
+        client: ClientId,
+        until: u32,
+    },
     Ping {
         sent: Duration,
         tick: u32,

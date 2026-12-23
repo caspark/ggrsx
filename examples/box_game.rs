@@ -1,6 +1,6 @@
 //! Run two copies: `cargo run --example box_game -- 7000 7001` and
 //! `cargo run --example box_game -- 7001 7000`. Use WASD to move.
-use ggrsx::{ClientId, Input, Session};
+use ggrsx::{ClientId, Input, Options, Session, Tick};
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,9 +42,17 @@ async fn main() {
     let address = SocketAddr::from(([127, 0, 0, 1], ports[1]));
     let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, ports[0])).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let mut session = Session::<Controls>::new(local, [remote], Default::default()).unwrap();
+    let mut session = Session::<Controls>::new(
+        local,
+        [remote],
+        Options {
+            checksum_interval: Some(60),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     session.set_input_delay(3).unwrap();
-    let mut world = BTreeMap::new();
+    let mut timeline = BTreeMap::from([(Tick(0), BTreeMap::new())]);
     let mut due = Instant::now();
     let interval = Duration::from_secs_f64(1. / 60.);
     let origin = Instant::now();
@@ -62,19 +70,42 @@ async fn main() {
         }
         session.handle_timeout(origin.elapsed());
         if Instant::now() >= due {
-            if let Some(inputs) = session.advance_tick(controls).unwrap() {
-                for v in inputs.clients {
-                    let (x, y) = world.entry(v.client).or_insert((
-                        if v.client == local.min(remote) {
-                            100i32
-                        } else {
-                            300i32
-                        },
-                        100i32,
-                    ));
-                    *x = (*x + i32::from(v.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
-                    *y = (*y + i32::from(v.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
+            let tip = session.next_tick();
+            if let Some(batch) = session.advance_tick(controls).unwrap() {
+                let mut tick = batch.start;
+                let mut world = timeline[&tick].clone();
+                for inputs in batch.inputs {
+                    for change in inputs.membership_changes {
+                        let ggrsx::MembershipChange::Left(id) = change;
+                        world.remove(&id);
+                    }
+                    for v in inputs.clients {
+                        let (x, y) = world.entry(v.client).or_insert((
+                            if v.client == local.min(remote) {
+                                100i32
+                            } else {
+                                300i32
+                            },
+                            100i32,
+                        ));
+                        *x = (*x + i32::from(v.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
+                        *y = (*y + i32::from(v.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
+                    }
+                    tick = tick.checked_add(1).unwrap();
+                    if session.needs_checksum(tick) {
+                        let sum = world.iter().fold(0u128, |h, (id, &(x, y))| {
+                            h.wrapping_mul(31)
+                                ^ ((id.0 as u128) << 64)
+                                ^ ((x as u128) << 32)
+                                ^ y as u128
+                        });
+                        session.submit_checksum(tick, sum).unwrap();
+                    }
+                    timeline.insert(tick, world.clone());
                 }
+                timeline.retain(|&t, _| tick - t <= session.rollback_need() as i64);
+            }
+            if session.next_tick() > tip {
                 due += interval;
             } else {
                 due = Instant::now();
@@ -87,7 +118,7 @@ async fn main() {
             println!("{event:?}");
         }
         clear_background(BLACK);
-        for (&id, &(x, y)) in &world {
+        for (&id, &(x, y)) in &timeline[&session.next_tick()] {
             draw_rectangle(
                 x as f32,
                 y as f32,

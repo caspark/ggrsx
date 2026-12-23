@@ -18,3 +18,10 @@ Provide monotonic time and authenticated source IDs from the application.
 Service timers while stalled. Drain events and datagrams after each call.
 Probe round trips using simulation ticks, never delayed input ticks.
 The deterministic tests use generated delivery schedules with no sleeps or ports.
+
+Simulation uses exclusive tick boundaries. A batch restores one snapshot and
+runs consecutive inputs. Applications own their timeline, including offline
+and lockstep sessions. Forced replay verifies only the unchanged prefix.
+Compare peers' results only after the corresponding snapshot is confirmed.
+An earlier departure that conflicts with confirmed history is a session error,
+not a request to restore a snapshot that may no longer exist.

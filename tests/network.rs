@@ -29,7 +29,26 @@ fn delivery_recovers(tc: TestCase) {
         tc.draw(gs::integers::<u32>().max_value(30)),
         tc.draw(gs::integers::<u32>().max_value(30)),
     ];
-    let mut sessions = pair(Options::default());
+    let options = Options {
+        max_prediction: tc.draw(gs::integers::<u32>().max_value(8)),
+        sync_test_distance: tc.draw(gs::integers::<u32>().max_value(5)),
+        checksum_interval: Some(4),
+        ..Default::default()
+    };
+    let mut sessions = pair(options);
+    let mut history = [vec![0u128], vec![0u128]];
+    let mut reference = vec![0u128];
+    for tick in 0u32..500 {
+        let expected = (tick + 1).saturating_sub(delays[1]) as u128 * 1000
+            + (tick + 1).saturating_sub(delays[0]) as u128;
+        reference.push(
+            reference
+                .last()
+                .unwrap()
+                .wrapping_mul(31)
+                .wrapping_add(expected),
+        );
+    }
     let mut scheduled = BTreeMap::<u64, Vec<(usize, Vec<u8>)>>::new();
     let mut samples = [0u32; 2];
     let mut decisions = trace.iter().copied();
@@ -52,12 +71,30 @@ fn delivery_recovers(tc: TestCase) {
                 })
                 .unwrap()
             {
-                assert_eq!(values.clients.len(), 2);
-                for (v, j) in values.clients.iter().zip([1, 0]) {
-                    assert_eq!(v.client, IDS[j]);
-                    assert_eq!(v.input, Pad((tick + 1).saturating_sub(delays[j])));
+                assert!(values.start.0 >= tick.saturating_sub(s.rollback_need() as u32));
+                let states = &mut history[i];
+                states.truncate(values.start.0 as usize + 1);
+                for frame in values.inputs {
+                    assert_eq!(frame.clients.len(), 2);
+                    let [a, b] = &frame.clients[..] else {
+                        unreachable!()
+                    };
+                    assert_eq!((a.client, b.client), (IDS[1], IDS[0]));
+                    let value = states
+                        .last()
+                        .unwrap()
+                        .wrapping_mul(31)
+                        .wrapping_add(a.input.0 as u128 * 1000 + b.input.0 as u128);
+                    let snapshot = Tick(states.len() as u32);
+                    if s.needs_checksum(snapshot) {
+                        s.submit_checksum(snapshot, value).unwrap();
+                    }
+                    states.push(value);
                 }
             }
+            let confirmed = s.confirmed_until().0 as usize;
+            assert_eq!(history[i][..=confirmed], reference[..=confirmed]);
+            assert!(s.next_tick() - s.confirmed_until() <= options.max_prediction as i64);
             while let Some(packet) = s.pop_outgoing() {
                 let choice = decisions.next().unwrap_or(1);
                 if choice % 4 == 0 {
@@ -106,4 +143,142 @@ fn timer_deadlines_and_recovery() {
     a.handle_timeout(start + Duration::from_secs(8));
     assert!(matches!(a.pop_event(), Some(Event::Disconnected(_))));
     assert_eq!(a.next_timeout(), None);
+}
+
+fn deliver(from: &mut Session<Pad>, id: ClientId, to: &mut Session<Pad>) {
+    while let Some(packet) = from.pop_outgoing() {
+        to.receive(Duration::ZERO, id, &packet.bytes);
+    }
+}
+#[test]
+fn exact_prediction_limit_before_and_after_confirmation() {
+    for max_prediction in [0, 1, 8] {
+        let [mut a, mut b] = pair(Options {
+            max_prediction,
+            ..Default::default()
+        });
+        for tip in 0..max_prediction {
+            let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+            assert_eq!(batch.start, Tick(tip));
+            assert!(batch.inputs[0].clients[0].predicted);
+        }
+        assert!(a.advance_tick(Pad::default).unwrap().is_none());
+        assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
+        b.advance_tick(|| Pad(8)).unwrap();
+        deliver(&mut b, IDS[1], &mut a);
+        let batch = a.advance_tick(|| unreachable!()).unwrap().unwrap();
+        assert_eq!(batch.start, Tick(0));
+        assert_eq!(batch.inputs[0].clients[0].input, Pad(8));
+        assert_eq!(a.confirmed_until(), Tick(1));
+        assert_eq!(a.next_tick(), Tick(max_prediction + 1));
+        assert!(a.advance_tick(Pad::default).unwrap().is_none());
+    }
+}
+#[test]
+fn distance_one_compares_replayed_result_and_requires_submission() {
+    let mut s = Session::new(
+        IDS[0],
+        [],
+        Options {
+            sync_test_distance: 1,
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.advance_tick(Pad::default).unwrap();
+    assert!(matches!(
+        s.advance_tick(|| unreachable!()),
+        Err(Error::MissingChecksum(Tick(1)))
+    ));
+    s.submit_checksum(Tick(1), 7).unwrap();
+    assert_eq!(
+        s.submit_checksum(Tick(1), 7),
+        Err(Error::UnexpectedChecksum(Tick(1)))
+    );
+    let batch = s.advance_tick(Pad::default).unwrap().unwrap();
+    assert_eq!(batch.start, Tick(0));
+    assert_eq!(
+        s.submit_checksum(Tick(1), 8),
+        Err(Error::ReplayMismatch(Tick(1)))
+    );
+}
+#[test]
+fn lockstep_peers_detect_different_results() {
+    let [mut a, mut b] = pair(Options {
+        max_prediction: 0,
+        checksum_interval: Some(1),
+        ..Default::default()
+    });
+    assert!(a.advance_tick(Pad::default).unwrap().is_none());
+    deliver(&mut a, IDS[0], &mut b);
+    b.advance_tick(Pad::default).unwrap().unwrap();
+    deliver(&mut b, IDS[1], &mut a);
+    a.advance_tick(|| unreachable!()).unwrap().unwrap();
+    a.submit_checksum(Tick(1), 42).unwrap();
+    b.submit_checksum(Tick(1), 99).unwrap();
+    a.advance_tick(Pad::default).unwrap();
+    deliver(&mut a, IDS[0], &mut b);
+    assert!(b.pop_event().is_none());
+    b.advance_tick(Pad::default).unwrap();
+    assert!(matches!(
+        b.pop_event(),
+        Some(Event::Desync {
+            tick: Tick(1),
+            local: 99,
+            remote: 42,
+            ..
+        })
+    ));
+}
+#[test]
+fn replay_uses_departure_tick_instead_of_current_membership() {
+    let [mut a, mut b] = pair(Options {
+        sync_test_distance: 3,
+        verify_replay: false,
+        ..Default::default()
+    });
+    b.advance_tick(Pad::default).unwrap();
+    deliver(&mut b, IDS[1], &mut a);
+    for _ in 0..3 {
+        a.advance_tick(Pad::default).unwrap();
+    }
+    a.disconnect(IDS[1]).unwrap();
+    let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+    assert_eq!(batch.start, Tick(0));
+    assert_eq!(batch.inputs[0].clients.len(), 2);
+    assert_eq!(
+        batch.inputs[1].membership_changes,
+        [MembershipChange::Left(IDS[1])]
+    );
+    assert_eq!(batch.inputs[2].clients.len(), 1);
+    assert!(batch.inputs[2].membership_changes.is_empty());
+}
+#[test]
+fn ticks_never_wrap() {
+    assert_eq!(Tick(u32::MAX).checked_add(1), Err(Error::TickExhausted));
+    assert_eq!(Tick(0) - Tick(u32::MAX), -i64::from(u32::MAX));
+}
+#[test]
+fn pacing_is_independent_of_submission_delay() {
+    let [mut a, mut b] = pair(Options::default());
+    b.set_input_delay(30).unwrap();
+    for step in 0..120 {
+        let now = Duration::from_millis(step * 16);
+        for s in [&mut a, &mut b] {
+            s.advance_tick(Pad::default).unwrap().unwrap();
+            s.handle_timeout(now);
+        }
+        while let Some(d) = a.pop_outgoing() {
+            b.receive(now, IDS[0], &d.bytes);
+        }
+        while let Some(d) = b.pop_outgoing() {
+            a.receive(now, IDS[1], &d.bytes);
+        }
+        while let Some(d) = a.pop_outgoing() {
+            b.receive(now, IDS[0], &d.bytes);
+        }
+        assert_eq!(a.tick_advantage(), 0.);
+        assert_eq!(b.tick_advantage(), 0.);
+    }
 }

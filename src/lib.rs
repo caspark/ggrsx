@@ -18,6 +18,20 @@ pub struct ClientId(pub u64);
 /// Snapshot N precedes input N. Boundaries are exclusive, including confirmation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub u32);
+impl Tick {
+    pub fn checked_add(self, offset: u32) -> Result<Self, Error> {
+        self.0
+            .checked_add(offset)
+            .map(Self)
+            .ok_or(Error::TickExhausted)
+    }
+}
+impl std::ops::Sub for Tick {
+    type Output = i64;
+    fn sub(self, rhs: Self) -> i64 {
+        i64::from(self.0) - i64::from(rhs.0)
+    }
+}
 
 /// One client's input per tick. Bound all collections in your deserializer,
 /// including nested fields. A packet byte limit cannot bound allocations made by serde.
@@ -37,13 +51,27 @@ pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    /// Maximum number of speculative ticks. Zero selects lockstep.
+    pub max_prediction: u32,
+    /// Replay this many previous ticks before each new tick. Zero disables forced replay.
+    pub sync_test_distance: u32,
+    /// Verify repeated executions during a sync test. Disable for profiling.
+    pub verify_replay: bool,
+    /// Compare confirmed snapshot checksums with peers at multiples of this interval.
+    pub checksum_interval: Option<u32>,
+    /// Split datagrams between records at this soft limit.
     pub target_bytes: usize,
+    /// Hard limit after reserving space for application headers.
     pub max_bytes: usize,
     pub disconnect_timeout: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
+            max_prediction: 8,
+            sync_test_distance: 0,
+            verify_replay: true,
+            checksum_interval: None,
             target_bytes: 1200,
             max_bytes: 65507,
             disconnect_timeout: Duration::from_secs(5),
@@ -58,6 +86,9 @@ pub enum Error {
     InvalidInput,
     TickExhausted,
     HistoryUnavailable,
+    MissingChecksum(Tick),
+    UnexpectedChecksum(Tick),
+    ReplayMismatch(Tick),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,6 +113,14 @@ pub struct TickInputs<I> {
     pub membership_changes: Vec<MembershipChange>,
 }
 #[derive(Debug)]
+/// Restore snapshot `start` once. Execute every input in order and retain
+/// the new snapshots, replacing any speculative versions. Apply membership
+/// changes before the corresponding tick. Never replay from live peer state.
+pub struct SimulationBatch<I> {
+    pub start: Tick,
+    pub inputs: Vec<TickInputs<I>>,
+}
+#[derive(Debug)]
 pub struct Datagram {
     pub destination: ClientId,
     pub bytes: Vec<u8>,
@@ -94,17 +133,24 @@ pub enum Event {
     },
     Resumed(ClientId),
     Disconnected(ClientId),
+    Desync {
+        client: ClientId,
+        tick: Tick,
+        local: u128,
+        remote: u128,
+    },
 }
 
-/// Actual, consecutive inputs. Predictions only live in the issued simulation history.
+/// Cache one prediction per gap. Receiving actual inputs invalidates the cache.
 #[derive(Default)]
 struct Stream<I> {
     actual: BTreeMap<u32, I>,
     until: u32,
     left: Option<u32>,
+    prediction: Option<I>,
 }
 impl<I: Input> Stream<I> {
-    fn at(&self, tick: u32) -> Result<(I, bool), Error> {
+    fn at(&mut self, tick: u32) -> Result<(I, bool), Error> {
         if tick < self.until {
             return self
                 .actual
@@ -113,16 +159,18 @@ impl<I: Input> Stream<I> {
                 .map(|input| (input, false))
                 .ok_or(Error::HistoryUnavailable);
         }
-        Ok((
+        let value = self.prediction.get_or_insert_with(|| {
             self.actual
                 .last_key_value()
                 .map(|(_, last)| last.predict())
-                .unwrap_or_default(),
-            true,
-        ))
+                .unwrap_or_default()
+        });
+        Ok((value.clone(), true))
     }
 }
 
+/// Advance only after executing the entire previous batch and submitting its
+/// requested checksums. You can service datagrams and timers while it runs.
 pub struct Session<I> {
     local: ClientId,
     options: Options,
@@ -136,6 +184,10 @@ pub struct Session<I> {
     sampled: bool,
     next: u32,
     confirmed: u32,
+    history: BTreeMap<u32, TickInputs<I>>,
+    checksums: BTreeMap<u32, u128>,
+    requested: BTreeMap<u32, Option<u128>>,
+    published: u32,
     error: Option<Error>,
 }
 impl<I: Input> Session<I> {
@@ -144,7 +196,10 @@ impl<I: Input> Session<I> {
         remotes: impl IntoIterator<Item = ClientId>,
         options: Options,
     ) -> Result<Self, Error> {
-        if options.target_bytes < 64
+        if options.max_prediction >= WINDOW
+            || options.sync_test_distance > u16::MAX.into()
+            || options.checksum_interval == Some(0)
+            || options.target_bytes < 64
             || options.target_bytes > options.max_bytes
             || options.max_bytes > 65535
             || options.disconnect_timeout.is_zero()
@@ -172,12 +227,27 @@ impl<I: Input> Session<I> {
             sampled: false,
             next: 0,
             confirmed: 0,
+            history: Default::default(),
+            checksums: Default::default(),
+            requested: Default::default(),
+            published: 0,
             error: None,
         })
     }
     pub fn next_tick(&self) -> Tick {
         Tick(self.next)
     }
+    pub fn inputs_known_until(&self) -> Tick {
+        Tick(
+            self.streams
+                .values()
+                .filter(|s| s.left.is_none())
+                .map(|s| s.until)
+                .min()
+                .unwrap_or(self.next),
+        )
+    }
+    /// Exclusive end of the authoritative prefix after executing the issued batch.
     pub fn confirmed_until(&self) -> Tick {
         Tick(self.confirmed)
     }
@@ -186,6 +256,12 @@ impl<I: Input> Session<I> {
     }
     pub fn is_offline(&self) -> bool {
         self.streams.len() == 1
+    }
+    /// Retain this many prior snapshots in addition to the current one.
+    pub fn rollback_need(&self) -> usize {
+        self.options
+            .max_prediction
+            .max(self.options.sync_test_distance) as usize
     }
     pub fn local_input(&self, tick: Tick) -> Option<&I> {
         self.streams[&self.local].actual.get(&tick.0)
@@ -205,6 +281,23 @@ impl<I: Input> Session<I> {
         if self.output.until == 0 {
             self.delay = ticks;
         }
+        Ok(())
+    }
+    /// Query with the snapshot produced *after* a simulated tick.
+    pub fn needs_checksum(&self, tick: Tick) -> bool {
+        self.requested.contains_key(&tick.0)
+    }
+    /// Submit each requested result exactly once before advancing again.
+    pub fn submit_checksum(&mut self, tick: Tick, value: u128) -> Result<(), Error> {
+        let expected = self
+            .requested
+            .remove(&tick.0)
+            .ok_or(Error::UnexpectedChecksum(tick))?;
+        if expected.is_some_and(|old| old != value) {
+            self.error = Some(Error::ReplayMismatch(tick));
+            return Err(Error::ReplayMismatch(tick));
+        }
+        self.checksums.insert(tick.0, value);
         Ok(())
     }
     fn sample(&mut self, input: I) -> Result<(), Error> {
@@ -249,10 +342,10 @@ impl<I: Input> Session<I> {
         }
         Ok(())
     }
-    fn inputs(&self, tick: u32) -> Result<TickInputs<I>, Error> {
+    fn inputs(&mut self, tick: u32) -> Result<TickInputs<I>, Error> {
         let mut clients = Vec::with_capacity(self.streams.len());
         let mut membership_changes = Vec::new();
-        for (&client, stream) in &self.streams {
+        for (&client, stream) in &mut self.streams {
             if stream.left == Some(tick) {
                 membership_changes.push(MembershipChange::Left(client));
             }
@@ -276,10 +369,14 @@ impl<I: Input> Session<I> {
     pub fn advance_tick(
         &mut self,
         collect: impl FnOnce() -> I,
-    ) -> Result<Option<TickInputs<I>>, Error> {
+    ) -> Result<Option<SimulationBatch<I>>, Error> {
         if let Some(err) = &self.error {
             return Err(err.clone());
         }
+        if let Some((&tick, _)) = self.requested.first_key_value() {
+            return Err(Error::MissingChecksum(Tick(tick)));
+        }
+        self.publish_checksums();
         let ack = self
             .peers
             .values()
@@ -294,26 +391,77 @@ impl<I: Input> Session<I> {
             self.error = Some(err.clone());
             return Err(err);
         }
-        let known = self
-            .streams
-            .values()
-            .filter(|s| s.left.is_none())
-            .map(|s| s.until)
-            .min()
-            .unwrap_or(self.next);
-
-        if !self.sampled || self.next >= known {
+        let known = self.inputs_known_until().0;
+        // Compare only actual arrivals against predictions. A partially received
+        // run must not replace a prediction just because its basis changed.
+        let correction = self
+            .history
+            .range(self.confirmed..)
+            .find_map(|(&tick, old)| {
+                old.clients
+                    .iter()
+                    .any(|v| {
+                        let s = &self.streams[&v.client];
+                        s.left.is_some_and(|end| tick >= end)
+                            || s.actual.get(&tick).is_some_and(|actual| actual != &v.input)
+                    })
+                    .then_some(tick)
+            });
+        let advance = self.sampled && self.next < known.saturating_add(self.options.max_prediction);
+        if !advance && correction.is_none() {
+            self.confirmed = self.next.min(known);
+            self.publish_checksums();
             return Ok(None);
         }
-        let values = self.inputs(self.next)?;
-        self.next = self.next.checked_add(1).ok_or(Error::TickExhausted)?;
-        self.confirmed = self.next;
-        self.sampled = false;
+        let end = self
+            .next
+            .checked_add(u32::from(advance))
+            .ok_or(Error::TickExhausted)?;
+        let unchanged = correction.unwrap_or(self.next);
+        let start = unchanged.min(self.next.saturating_sub(self.options.sync_test_distance));
+        let mut inputs = Vec::new();
+        for tick in start..end {
+            let values = if tick < unchanged {
+                self.history
+                    .get(&tick)
+                    .ok_or(Error::HistoryUnavailable)?
+                    .clone()
+            } else {
+                self.inputs(tick)?
+            };
+            self.history.insert(tick, values.clone());
+            inputs.push(values);
+            let snapshot = tick + 1;
+            let verify = self.options.sync_test_distance > 0 && self.options.verify_replay;
+            if verify
+                || self
+                    .options
+                    .checksum_interval
+                    .is_some_and(|n| snapshot.is_multiple_of(n))
+            {
+                let previous = if verify && snapshot <= unchanged {
+                    self.checksums.get(&snapshot).copied()
+                } else {
+                    None
+                };
+                self.requested.insert(snapshot, previous);
+            }
+        }
+        if advance {
+            self.sampled = false;
+        }
+        self.next = end;
+        self.confirmed = known.min(end);
+        let oldest = end.saturating_sub(self.rollback_need().max(1) as u32);
+        self.history.retain(|&t, _| t >= oldest);
         for stream in self.streams.values_mut() {
             stream
                 .actual
-                .retain(|&t, _| t >= self.next.saturating_sub(WINDOW));
+                .retain(|&t, _| t >= oldest || t + 1 == stream.until);
         }
-        Ok(Some(values))
+        Ok(Some(SimulationBatch {
+            start: Tick(start),
+            inputs,
+        }))
     }
 }
