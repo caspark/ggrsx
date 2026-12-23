@@ -9,15 +9,27 @@ const INPUT_QUEUE_LENGTH: usize = 128;
 /// larger values would otherwise panic while filling the queue.
 pub(crate) const MAX_INPUT_DELAY: usize = INPUT_QUEUE_LENGTH - 1;
 
-/// `InputQueue` handles inputs for a single player and saves them in a circular array. Valid Inputs are between `head` and `tail`.
+/// How to reduce a local player's input delay after the first submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayReduction {
+    /// Apply the new delay immediately. Drop submissions that overlap buffered frames.
+    Immediate,
+    /// Wait for ticks where [`InputPredictor::can_skip`] returns `true`. Each such tick
+    /// discards the new sample and removes one tick of delay. Retries do not count.
+    /// The delay can stay above the target indefinitely. The default predictor never skips.
+    WhenSkippable,
+}
+
+/// A circular buffer of one player's inputs. The `length` valid entries start at `tail`.
+/// `head` is `(tail + length) % INPUT_QUEUE_LENGTH`.
 #[derive(Debug, Clone)]
 pub(crate) struct InputQueue<T>
 where
     T: Config,
 {
-    /// The head of the queue. The newest `PlayerInput` is saved here
+    /// The next write position. The newest input is at `prev_pos(head)` when nonempty.
     head: usize,
-    /// The tail of the queue. The oldest `PlayerInput` still valid is saved here.
+    /// The oldest retained input when nonempty.
     tail: usize,
     /// The current length of the queue.
     length: usize,
@@ -34,8 +46,9 @@ where
     /// The last frame that has been requested. We make sure to never delete anything after this, as we would throw away important data.
     last_requested_frame: Frame,
 
-    /// The delay in frames by which inputs are sent back to the user. This can be set during initialization.
+    /// The effective delay exceeds the target while waiting for skippable inputs
     frame_delay: usize,
+    target_frame_delay: usize,
 
     /// Our cyclic input queue
     inputs: Vec<PlayerInput<T::Input>>,
@@ -58,6 +71,7 @@ impl<T: Config> InputQueue<T> {
             tail: 0,
             length: 0,
             frame_delay: 0,
+            target_frame_delay: 0,
             first_frame: true,
             last_added_frame: NULL_FRAME,
             last_user_frame: NULL_FRAME,
@@ -79,24 +93,46 @@ impl<T: Config> InputQueue<T> {
     /// Changes the frame delay and returns any fill inputs that were implicitly added to bridge the
     /// gap. The caller is responsible for sending these to remote peers so they see consecutive
     /// frame numbers.
-    pub(crate) fn set_frame_delay(&mut self, delay: usize) -> Vec<PlayerInput<T::Input>> {
-        let old_delay = self.frame_delay;
+    pub(crate) fn set_frame_delay(
+        &mut self,
+        delay: usize,
+        reduction: DelayReduction,
+    ) -> Vec<PlayerInput<T::Input>> {
+        self.target_frame_delay = delay;
         self.frame_delay = delay;
-
-        if delay <= old_delay || self.last_added_frame == NULL_FRAME {
+        if self.last_added_frame == NULL_FRAME {
             return Vec::new();
         }
 
-        let fill_count = delay - old_delay;
-        let fill_start = self.last_added_frame + 1;
-        let last_input = &self.inputs[Self::prev_pos(self.head)];
-        (0..fill_count as i32)
-            .map(|i| PlayerInput::new(fill_start + i, last_input.input.clone()))
-            .collect()
+        // A decrease can leave inputs buffered beyond the configured delay. Only fill
+        // frames past the last accepted input, even if the delay changes again.
+        let buffered = (self.last_added_frame - self.last_user_frame) as usize;
+        if delay <= buffered {
+            if matches!(reduction, DelayReduction::WhenSkippable) {
+                self.frame_delay = buffered;
+            }
+            return Vec::new();
+        }
+
+        // Predict once so local playback and the outgoing frames agree. Repeating the
+        // original input could issue a one-shot command a second time.
+        let fill = T::InputPredictor::predict(&self.inputs[Self::prev_pos(self.head)].input);
+        let mut fills = Vec::with_capacity(delay - buffered);
+        for _ in buffered..delay {
+            let frame = self.last_added_frame + 1;
+            let input = PlayerInput::new(frame, fill.clone());
+            self.add_input_by_frame(input.clone(), frame);
+            fills.push(input);
+        }
+        fills
     }
 
     pub(crate) fn frame_delay(&self) -> usize {
         self.frame_delay
+    }
+
+    pub(crate) fn target_frame_delay(&self) -> usize {
+        self.target_frame_delay
     }
 
     pub(crate) fn input_for_frame(&self, frame: Frame) -> Option<&T::Input> {
@@ -132,7 +168,8 @@ impl<T: Config> InputQueue<T> {
         panic!("SyncLayer::confirmed_input(): There is no confirmed input for the requested frame");
     }
 
-    /// Discards confirmed frames up to given `frame` from the queue. All confirmed frames are guaranteed to be synchronized between players, so there is no need to save the inputs anymore.
+    /// Discards confirmed inputs before `frame`. Always retain the newest input and
+    /// any inputs from the last requested frame onward.
     pub(crate) fn discard_confirmed_frames(&mut self, mut frame: Frame) {
         // With no stored input, `last_added_frame` is NULL_FRAME and any
         // non-negative frame would take the "delete all but most recent" path,
@@ -150,8 +187,8 @@ impl<T: Config> InputQueue<T> {
 
         // move the tail to "delete inputs", wrap around if necessary
         if frame >= self.last_added_frame {
-            // delete all but most recent
-            self.tail = self.head;
+            // With one input left, the oldest and newest input occupy the same slot
+            self.tail = Self::prev_pos(self.head);
             self.length = 1;
         } else if frame <= self.inputs[self.tail].frame {
             // we don't need to delete anything
@@ -230,6 +267,18 @@ impl<T: Config> InputQueue<T> {
         }
         self.last_user_frame = input.frame;
 
+        // Check only fresh submissions. A stalled frame can retry with a placeholder
+        // input, but it must not consume another tick of delay.
+        if self.frame_delay > self.target_frame_delay {
+            let previous = &self.inputs[Self::prev_pos(self.head)].input;
+            if T::InputPredictor::can_skip(previous, &input.input) {
+                // One tick less would place this sample on the newest buffered frame.
+                // Keep that frame and resume with the next submission.
+                self.frame_delay -= 1;
+                return NULL_FRAME;
+            }
+        }
+
         // Move the queue head to the correct point in preparation to input the frame into the queue.
         let new_frame = self.advance_queue_head(input.frame);
         // if the frame is valid, then add the input
@@ -294,8 +343,8 @@ impl<T: Config> InputQueue<T> {
             return NULL_FRAME;
         }
 
-        // This can occur when the frame delay has been increased since the last time we shoved a frame into the system.
-        // We need to replicate the last frame in the queue several times in order to fill the space left.
+        // The first input can start after frame zero. Both peers pad these frames with
+        // default input because there is no previous input to predict from.
         // Refuse the input rather than overrunning the circular queue if the configured delay is
         // larger than the queue itself.
         if input_frame - expected_frame >= INPUT_QUEUE_LENGTH as i32 {
@@ -347,7 +396,7 @@ mod input_queue_tests {
     #[test]
     fn test_oversized_frame_delay_drops_input_instead_of_panicking() {
         let mut queue = InputQueue::<TestConfig>::new();
-        queue.set_frame_delay(usize::MAX);
+        queue.set_frame_delay(usize::MAX, DelayReduction::Immediate);
         assert_eq!(
             queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
             NULL_FRAME
@@ -399,7 +448,7 @@ mod input_queue_tests {
     fn test_delayed_inputs() {
         let mut queue = InputQueue::<TestConfig>::new();
         let delay: i32 = 2;
-        queue.set_frame_delay(delay as usize);
+        queue.set_frame_delay(delay as usize, DelayReduction::Immediate);
         for i in 0..10 {
             let input = PlayerInput::new(i, TestInput { inp: i as u8 });
             queue.add_input(input);
@@ -495,6 +544,16 @@ mod input_queue_tests {
         let len_before = queue.length;
         queue.discard_confirmed_frames(5);
         assert!(queue.length < len_before);
+
+        // Wrap the write position to zero before discarding through the newest frame
+        let last = INPUT_QUEUE_LENGTH as Frame - 1;
+        for frame in 10..=last {
+            queue.add_input(PlayerInput::new(frame, TestInput { inp: frame as u8 }));
+        }
+        queue.discard_confirmed_frames(last);
+        assert_eq!(queue.length, 1);
+        assert!(queue.input_for_frame(last - 1).is_none());
+        assert_eq!(queue.input_for_frame(last).map(|input| input.inp), Some(last as u8));
     }
 
     #[test]
@@ -507,7 +566,7 @@ mod input_queue_tests {
         }
 
         // Increase delay from 0 to 2
-        queue.set_frame_delay(2);
+        queue.set_frame_delay(2, DelayReduction::Immediate);
 
         // The next sequential game frame (5) must still be accepted
         let result = queue.add_input(PlayerInput::new(5, TestInput { inp: 5 }));
@@ -526,7 +585,7 @@ mod input_queue_tests {
         }
 
         // Increase delay from 0 to 2; the fills should be stamped with the last known input
-        let fills = queue.set_frame_delay(2);
+        let fills = queue.set_frame_delay(2, DelayReduction::Immediate);
 
         assert_eq!(fills.len(), 2);
         // Both fill frames carry the last input value (inp=4)
@@ -539,14 +598,14 @@ mod input_queue_tests {
     #[test]
     fn test_decrease_delay_mid_session_continues_sequentially() {
         let mut queue = InputQueue::<TestConfig>::new();
-        queue.set_frame_delay(3);
+        queue.set_frame_delay(3, DelayReduction::Immediate);
         for i in 0..5_i32 {
             let result = queue.add_input(PlayerInput::new(i, TestInput { inp: i as u8 }));
             assert_ne!(result, NULL_FRAME, "frame {i} should be accepted");
         }
 
         // Decrease delay from 3 to 1
-        queue.set_frame_delay(1);
+        queue.set_frame_delay(1, DelayReduction::Immediate);
 
         // Some inputs will be dropped (the ones that would land before last_added_frame),
         // but eventually the queue accepts sequential inputs again

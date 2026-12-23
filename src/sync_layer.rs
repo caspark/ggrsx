@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::frame_info::{GameState, PlayerInput};
-use crate::input_queue::InputQueue;
+use crate::input_queue::{DelayReduction, InputQueue};
 use crate::network::messages::ConnectionStatus;
 use crate::{Config, Frame, GgrsRequest, InputStatus, PlayerHandle, NULL_FRAME};
 
@@ -217,13 +217,18 @@ impl<T: Config> SyncLayer<T> {
         &mut self,
         player_handle: PlayerHandle,
         delay: usize,
+        reduction: DelayReduction,
     ) -> Vec<PlayerInput<T::Input>> {
         assert!(player_handle < self.num_players as PlayerHandle);
-        self.input_queues[player_handle].set_frame_delay(delay)
+        self.input_queues[player_handle].set_frame_delay(delay, reduction)
     }
 
     pub(crate) fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
         self.input_queues.get(player_handle).map(InputQueue::frame_delay)
+    }
+
+    pub(crate) fn target_input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        self.input_queues.get(player_handle).map(InputQueue::target_frame_delay)
     }
 
     pub(crate) fn input_for_frame(
@@ -269,8 +274,7 @@ impl<T: Config> SyncLayer<T> {
         }
     }
 
-    /// Adds local input to the corresponding input queue. Checks if the prediction threshold has been reached. Returns the frame number where the input is actually added to.
-    /// This number will only be different if the input delay was set to a number higher than 0.
+    /// Returns the assigned frame, or `NULL_FRAME` for a retry or a skipped input.
     pub(crate) fn add_local_input(
         &mut self,
         player_handle: PlayerHandle,
@@ -512,8 +516,8 @@ mod sync_layer_tests {
         let mut sync_layer = SyncLayer::<TestConfig>::new(2, 8);
         let p1_delay = 2;
         let p2_delay = 0;
-        sync_layer.set_frame_delay(0, p1_delay);
-        sync_layer.set_frame_delay(1, p2_delay);
+        sync_layer.set_frame_delay(0, p1_delay, DelayReduction::Immediate);
+        sync_layer.set_frame_delay(1, p2_delay, DelayReduction::Immediate);
 
         let mut dummy_connect_status = Vec::new();
         dummy_connect_status.push(ConnectionStatus::default());

@@ -1,7 +1,7 @@
 mod stubs;
 mod stubs_enum;
 
-use ggrs::{GgrsError, GgrsRequest, SessionBuilder};
+use ggrs::{DelayReduction, GgrsError, GgrsRequest, SessionBuilder};
 use stubs::{StubConfig, StubInput};
 
 #[test]
@@ -79,6 +79,36 @@ fn delayed_local_input_can_be_inspected_at_its_assigned_frame() -> Result<(), Gg
     assert_eq!(sess.local_input_for_frame(0, 2).map(|input| input.inp), Some(42));
     assert_eq!(sess.local_input_for_frame(0, 3).map(|input| input.inp), None);
 
+    Ok(())
+}
+
+#[test]
+fn immediate_reduction_overrides_a_pending_target_without_replacing_buffered_inputs() -> Result<(), GgrsError> {
+    let mut session = SessionBuilder::<StubConfig>::new()
+        .with_num_players(1)?
+        .with_input_delay(2)
+        .with_check_distance(0)
+        .start_synctest_session()?;
+
+    // The default predictor cannot assume that identical samples are redundant.
+    // Switching policy must keep both sevens and discard only the overlapping submissions.
+    let mut played = Vec::new();
+    for (frame, inp) in [7, 7, 8, 9, 10].into_iter().enumerate() {
+        if frame == 1 {
+            session.set_input_delay(0, 0, DelayReduction::WhenSkippable)?;
+        } else if frame == 2 {
+            assert_eq!(session.target_input_delay(0), Some(0));
+            assert_eq!(session.input_delay(0), Some(2));
+            session.set_input_delay(0, 0, DelayReduction::Immediate)?;
+        }
+        session.add_local_input(0, StubInput { inp })?;
+        for request in session.advance_frame()? {
+            if let GgrsRequest::AdvanceFrame { inputs } = request {
+                played.push(inputs[0].0.inp);
+            }
+        }
+    }
+    assert_eq!(played, [0, 0, 7, 7, 10]);
     Ok(())
 }
 

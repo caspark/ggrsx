@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::error::GgrsError;
 use crate::frame_info::PlayerInput;
+use crate::input_queue::{DelayReduction, MAX_INPUT_DELAY};
 use crate::network::messages::ConnectionStatus;
 use crate::sync_layer::SyncLayer;
 use crate::{Config, Frame, GgrsRequest, PlayerHandle};
@@ -66,7 +67,7 @@ impl<T: Config> SyncTestSession<T> {
 
         let mut sync_layer = SyncLayer::new(num_players, max_prediction);
         for i in 0..num_players {
-            sync_layer.set_frame_delay(i, input_delay);
+            sync_layer.set_frame_delay(i, input_delay, DelayReduction::Immediate);
         }
 
         Self {
@@ -187,7 +188,33 @@ impl<T: Config> SyncTestSession<T> {
         self.num_players
     }
 
-    /// Returns the configured input delay for a local player handle.
+    /// Replaces the target delay, as in [`crate::P2PSession::set_input_delay`].
+    /// After the first input, [`DelayReduction::WhenSkippable`] reduces the delay by one
+    /// only on ticks where [`crate::InputPredictor::can_skip`] returns `true`.
+    ///
+    /// # Errors
+    /// Returns [`GgrsError::InvalidRequest`] for an invalid player or delay.
+    pub fn set_input_delay(
+        &mut self,
+        player_handle: PlayerHandle,
+        delay: usize,
+        reduction: DelayReduction,
+    ) -> Result<(), GgrsError> {
+        if player_handle >= self.num_players || delay > MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!("Invalid input delay {delay} for player {player_handle}."),
+            });
+        }
+        self.sync_layer.set_frame_delay(player_handle, delay, reduction);
+        Ok(())
+    }
+
+    /// Returns the requested delay, including any pending reduction.
+    pub fn target_input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        self.sync_layer.target_input_delay(player_handle)
+    }
+
+    /// Returns the effective input delay for a local player handle.
     pub fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
         self.sync_layer.input_delay(player_handle)
     }

@@ -99,7 +99,14 @@ Call `add_local_input` once per local handle before calling `advance_frame`.
 
 ## Runtime Input Delay
 
-Input delay can also be adjusted during a running `P2PSession` with `set_input_delay(local_handle, delay)`. Decreasing delay may drop inputs that now land before the newest queued frame. Increasing delay fills the gap by repeating the last known input so remote peers still receive consecutive frames.
+In `P2PSession` and `SyncTestSession`, `set_input_delay(local_handle, delay, reduction)` replaces the target and any pending reduction. Increases apply immediately. The predictor fills the gap, and peers receive the same inputs as the local queue.
+
+After the first input, `reduction` controls how the delay decreases:
+
+- `DelayReduction::Immediate` drops submissions that overlap buffered frames without consulting the predictor.
+- `DelayReduction::WhenSkippable` waits for ticks where `InputPredictor::can_skip(previous, current)` returns `true`. Each such tick discards the new sample and removes one tick of delay. Retrying a stalled frame does not reduce the delay again. The default `can_skip` always returns `false`, so implement it to permit reductions.
+
+`target_input_delay(handle)` reports the request. `input_delay(handle)` reports the effective delay, which can stay above the target indefinitely.
 
 ---
 

@@ -1,6 +1,6 @@
 use crate::error::GgrsError;
 use crate::frame_info::PlayerInput;
-use crate::input_queue::MAX_INPUT_DELAY;
+use crate::input_queue::{DelayReduction, MAX_INPUT_DELAY};
 use crate::network::messages::ConnectionStatus;
 use crate::network::network_stats::NetworkStats;
 use crate::network::protocol::{InputBytes, UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE};
@@ -201,7 +201,7 @@ impl<T: Config> P2PSession<T> {
         let mut sync_layer = SyncLayer::new(num_players, max_prediction);
         for (player_handle, player_type) in &players.handles {
             if matches!(player_type, PlayerType::Local) {
-                sync_layer.set_frame_delay(*player_handle, input_delay);
+                sync_layer.set_frame_delay(*player_handle, input_delay, DelayReduction::Immediate);
             }
         }
 
@@ -575,21 +575,19 @@ impl<T: Config> P2PSession<T> {
         }
     }
 
-    /// Changes the input delay for a local player. This can be called at any point during a session.
-    ///
-    /// When decreasing delay, inputs that fall inside the now-removed frames are dropped.
-    /// When increasing delay, the last known input is replicated to fill the created gap.
-    /// Delays larger than the internal input queue are rejected.
+    /// Replaces the local player's target delay and any pending reduction.
+    /// Increases apply immediately and use predicted inputs to fill the gap on all peers.
+    /// After the first input, [`DelayReduction::WhenSkippable`] reduces [`Self::input_delay`]
+    /// by one only on ticks where [`crate::InputPredictor::can_skip`] returns `true`.
+    /// [`DelayReduction::Immediate`] can drop inputs without consulting the predictor.
     ///
     /// # Errors
-    /// - Returns [`InvalidRequest`] if the handle does not refer to a local player.
-    /// - Returns [`InvalidRequest`] if the delay exceeds the internal input queue.
-    ///
-    /// [`InvalidRequest`]: GgrsError::InvalidRequest
+    /// Returns [`GgrsError::InvalidRequest`] for a nonlocal handle or an excessive delay.
     pub fn set_input_delay(
         &mut self,
         player_handle: PlayerHandle,
         delay: usize,
+        reduction: DelayReduction,
     ) -> Result<(), GgrsError> {
         match self.player_reg.handles.get(&player_handle) {
             Some(PlayerType::Local) => {
@@ -600,10 +598,9 @@ impl<T: Config> P2PSession<T> {
                         ),
                     });
                 }
-                let fills = self.sync_layer.set_frame_delay(player_handle, delay);
+                let fills = self.sync_layer.set_frame_delay(player_handle, delay, reduction);
 
-                // When delay increases, the InputQueue silently replicates the last input to fill
-                // the gap. Send those fill inputs to remote peers so they see consecutive frames.
+                // Send the same fill inputs to remote peers so they see consecutive frames
                 for fill_input in fills {
                     if fill_input.frame != NULL_FRAME {
                         self.local_connect_status[player_handle].last_frame = fill_input.frame;
@@ -701,7 +698,15 @@ impl<T: Config> P2PSession<T> {
         self.max_prediction
     }
 
-    /// Returns the configured input delay for a local player handle.
+    /// Returns the requested delay, including any pending reduction.
+    pub fn target_input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
+        if !matches!(self.player_reg.handles.get(&player_handle), Some(PlayerType::Local)) {
+            return None;
+        }
+        self.sync_layer.target_input_delay(player_handle)
+    }
+
+    /// Returns the effective input delay for a local player handle.
     pub fn input_delay(&self, player_handle: PlayerHandle) -> Option<usize> {
         if !matches!(self.player_reg.handles.get(&player_handle), Some(PlayerType::Local)) {
             return None;
@@ -1510,6 +1515,62 @@ mod tests {
             Duration::from_millis(2000),
             Duration::from_millis(500),
         )
+    }
+
+    #[test]
+    fn lockstep_retries_do_not_drain_delay_or_lose_button_edges() -> Result<(), GgrsError> {
+        struct Buttons;
+        impl Config for Buttons {
+            type Input = u8;
+            type InputPredictor = Self;
+            type State = ();
+            type Address = SocketAddr;
+        }
+        impl crate::InputPredictor<u8> for Buttons {
+            fn predict(previous: &u8) -> u8 {
+                *previous
+            }
+
+            fn can_skip(previous: &u8, current: &u8) -> bool {
+                previous == current
+            }
+        }
+
+        let remote = SocketAddr::from(([127, 0, 0, 1], 9000));
+        let mut session = crate::SessionBuilder::<Buttons>::new()
+            .with_preconnected_peers()
+            .with_max_prediction_window(0)
+            .with_input_delay(3)
+            .add_player(PlayerType::Local, 0)?
+            .add_player(PlayerType::Remote(remote), 1)?
+            .start_p2p_session(NoopSocket)?;
+
+        // Hold back each remote input until the local submission has stalled and retried.
+        // The press and release must survive as consecutive frames after the initial delay.
+        let samples = [0, 1, 1, 0, 0, 0, 1];
+        let delays =  [3, 3, 2, 2, 1, 0, 0];
+        let played =  [0, 0, 0, 0, 1, 0, 1];
+        for (frame, sample) in samples.into_iter().enumerate() {
+            if frame == 1 {
+                session.set_input_delay(0, 0, DelayReduction::WhenSkippable)?;
+            }
+            session.add_local_input(0, sample)?;
+            for _ in 0..3 {
+                assert!(session.advance_frame()?.is_empty());
+                assert_eq!(session.input_delay(0), Some(delays[frame]));
+            }
+            session.handle_event(
+                Event::Input { player: 1, input: PlayerInput::new(frame as Frame, 0) },
+                vec![1],
+                remote,
+            );
+            let requests = session.advance_frame()?;
+            let [GgrsRequest::AdvanceFrame { inputs }] = requests.as_slice() else {
+                panic!("expected exactly one lockstep advance at frame {frame}");
+            };
+            assert_eq!(inputs[0], (played[frame], InputStatus::Confirmed));
+        }
+        Ok(())
     }
 
     #[test]

@@ -112,6 +112,7 @@ use std::{
 };
 
 pub use error::GgrsError;
+pub use input_queue::DelayReduction;
 pub use network::messages::Message;
 pub use network::network_stats::NetworkStats;
 pub use network::udp_socket::UdpNonBlockingSocket;
@@ -599,6 +600,17 @@ pub trait InputPredictor<I> {
     /// GGRS will use [I::default()](Default::default) instead of calling the predictor.
     ///
     fn predict(previous: &I) -> I;
+
+    /// May GGRS discard this local sample to reduce a pending target input delay?
+    /// `previous` is the newest buffered input. `current` is the new submission.
+    /// Each `true` discards `current` and reduces the effective input delay by one tick.
+    /// A `false` preserves both the input and the delay. Retries do not count.
+    ///
+    /// The default never skips: even identical inputs can represent separate commands.
+    /// Override this to allow reductions with [`DelayReduction::WhenSkippable`].
+    fn can_skip(_previous: &I, _current: &I) -> bool {
+        false
+    }
 }
 
 /// An [InputPredictor] that predicts that the next input for any player will be identical to the

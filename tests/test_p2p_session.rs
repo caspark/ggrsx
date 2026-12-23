@@ -1,7 +1,7 @@
 mod stubs;
 
 use ggrs::{
-    DesyncDetection, GgrsError, GgrsEvent, GgrsRequest, InputStatus, PlayerType, SessionBuilder,
+    DelayReduction, DesyncDetection, GgrsError, GgrsEvent, GgrsRequest, InputStatus, PlayerType, SessionBuilder,
     SessionState, UdpNonBlockingSocket,
 };
 use instant::Duration;
@@ -433,7 +433,7 @@ fn test_input_delay_beyond_queue_is_rejected() {
 fn test_set_input_delay_beyond_queue_is_rejected() {
     let (mut sess1, _sess2) = stubs::make_p2p_sessions(7781, 8881);
     let error = sess1
-        .set_input_delay(0, usize::MAX)
+        .set_input_delay(0, usize::MAX, DelayReduction::Immediate)
         .expect_err("oversized input delay must be rejected");
     assert!(matches!(error, GgrsError::InvalidRequest { .. }));
 }
@@ -475,8 +475,8 @@ fn test_set_input_delay_mid_session() -> Result<(), GgrsError> {
     }
 
     // increase delay mid-session
-    sess1.set_input_delay(0, 4).unwrap();
-    sess2.set_input_delay(1, 4).unwrap();
+    sess1.set_input_delay(0, 4, DelayReduction::Immediate)?;
+    sess2.set_input_delay(1, 4, DelayReduction::Immediate)?;
 
     for i in 0..20 {
         sess1.poll_remote_clients();
@@ -488,8 +488,8 @@ fn test_set_input_delay_mid_session() -> Result<(), GgrsError> {
     }
 
     // decrease delay mid-session
-    sess1.set_input_delay(0, 1).unwrap();
-    sess2.set_input_delay(1, 1).unwrap();
+    sess1.set_input_delay(0, 1, DelayReduction::Immediate)?;
+    sess2.set_input_delay(1, 1, DelayReduction::Immediate)?;
 
     for i in 0..10 {
         sess1.poll_remote_clients();
@@ -530,8 +530,8 @@ fn test_increase_input_delay_does_not_freeze() -> Result<(), GgrsError> {
     let frame_before = stub1.gs.frame;
 
     // Increase delay by 1 — this was the exact scenario that caused the freeze
-    sess1.set_input_delay(0, 1).unwrap();
-    sess2.set_input_delay(1, 1).unwrap();
+    sess1.set_input_delay(0, 1, DelayReduction::Immediate)?;
+    sess2.set_input_delay(1, 1, DelayReduction::Immediate)?;
 
     for i in 0..10 {
         sess1.poll_remote_clients();
@@ -595,7 +595,7 @@ fn test_input_delay_change_with_multiple_local_players() -> Result<(), GgrsError
 
     let frame_before = stub1.gs.frame;
 
-    sess1.set_input_delay(0, 2).unwrap();
+    sess1.set_input_delay(0, 2, DelayReduction::Immediate)?;
 
     for i in 5..25 {
         sess1.poll_remote_clients();
