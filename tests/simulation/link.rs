@@ -183,7 +183,7 @@ impl Network {
                 }
             }
             Message::Checksum(tick, value) => {
-                assert!(Tick(tick) <= run.clients[source].session.confirmed_until());
+                assert!(Tick(tick) <= run.clients[source].settled);
                 assert!(
                     tick > 0 && scenario.interval != 0 && tick.is_multiple_of(scenario.interval)
                 );

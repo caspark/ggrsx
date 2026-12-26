@@ -4,7 +4,7 @@ use super::{
     model::{Controls, Reference, World},
     scenario::{IDS, Scenario, choice},
 };
-use ggrsx::{AdvanceError, ChecksumError, Event, Session, SimulationBatch, Tick, TickInputs};
+use ggrsx::{AdvanceError, Event, Session, SimulationBatch, Tick, TickInputs};
 use std::{collections::VecDeque, time::Duration};
 
 struct Snapshot {
@@ -38,22 +38,27 @@ impl Game {
         &self.snapshots[(tick - self.oldest) as usize]
     }
 
-    fn commit(&mut self, until: u32, reference: &Reference) {
-        assert!(until >= self.committed);
+    fn commit(&mut self, until: u32, settled: Tick, reference: &Reference) {
+        // Validate the whole actual-input prefix immediately, even if the
+        // game must wait for deliberate replays before releasing effects.
+        assert!((self.committed..=settled.0).contains(&until));
         let first_shot = self.shots.len();
-        for n in self.committed..until {
+        for n in self.committed..settled.0 {
             let actual = &self.snapshots[(n + 1 - self.oldest) as usize];
             assert_eq!(
                 actual.inputs.as_ref().unwrap(),
                 &reference.inputs[n as usize],
-                "confirmed input {n}"
+                "actual input {n}"
             );
             assert_eq!(
                 actual.world,
                 reference.states[n as usize + 1],
-                "confirmed snapshot {}",
+                "snapshot {} with actual inputs",
                 n + 1
             );
+            if n >= until {
+                continue;
+            }
             for entry in &actual.inputs.as_ref().unwrap().clients {
                 if let Some(shot) = entry.input.shot {
                     assert!(!self.shots.contains(&(entry.client.0, shot)));
@@ -72,6 +77,7 @@ impl Game {
 }
 
 struct Work {
+    previously_settled: Tick,
     finish: u64,
     batch: SimulationBatch<Controls>,
 }
@@ -93,6 +99,8 @@ pub struct Client {
     offset: u64,
     interrupted: [bool; 3],
     pub departed: bool,
+    /// Actual inputs at the last advance, including those still checked by forced replay.
+    pub settled: Tick,
     /// A receipt we emitted proves we had already accepted these inputs.
     received: [u32; 3],
     /// Only an actual change to outstanding work counts as an invalidation.
@@ -121,6 +129,7 @@ impl Client {
             offset,
             interrupted: [false; 3],
             departed: false,
+            settled: Tick::ZERO,
             received: [0; 3],
             invalidated: false,
             blocked: false,
@@ -256,13 +265,18 @@ impl Client {
         let end = self.session.next_tick().0;
         let confirmed = self.session.confirmed_until().0;
         assert!(previous.0 <= confirmed && confirmed <= end);
-        assert_eq!(confirmed, end.min(self.session.inputs_known_until().0));
+        let previously_settled = self.settled;
+        self.settled = self
+            .session
+            .next_tick()
+            .min(self.session.inputs_known_until());
+        assert!(self.settled >= previously_settled);
         assert!(end == tip || end == tip + 1);
         assert!(end <= self.sampled && self.sampled <= tip + 1);
-        assert!(end - confirmed <= player.prediction);
+        assert!(end - self.settled.0 <= player.prediction);
         assert_eq!(
-            self.session.earliest_replay_tick().0,
-            confirmed.min(end.saturating_sub(player.replay.into()))
+            confirmed,
+            self.settled.0.min(end.saturating_sub(player.replay.into()))
         );
         assert_eq!(
             self.session.required_snapshot_count(),
@@ -285,7 +299,7 @@ impl Client {
                 .eq((first..self.assigned).map(|n| (Tick(n), &script.inputs[n as usize])))
         );
 
-        coverage.prediction = coverage.prediction.max(end - confirmed);
+        coverage.prediction = coverage.prediction.max(end - self.settled.0);
         coverage.stalls += u64::from(end == tip);
         self.blocked = self.sampled == tip;
         coverage.blocked += u64::from(self.blocked);
@@ -295,14 +309,16 @@ impl Client {
             self.check_batch(&batch, tip, rebuild, scenario, reference);
             coverage.corrections_only += u64::from(end == tip);
             let duration = choice(scenario.seed ^ self.id as u64, time) % (player.worker_ms + 1);
+            assert!(batch.start >= previous);
             self.work = Some(Work {
+                previously_settled,
                 finish: time + duration,
                 batch,
             });
         } else {
             assert_eq!(end, tip);
             coverage.no_batch_confirm += u64::from(confirmed > previous.0);
-            self.game.commit(confirmed, reference);
+            self.game.commit(confirmed, self.settled, reference);
         }
     }
 
@@ -402,7 +418,11 @@ impl Client {
     }
 
     fn complete(&mut self, reference: &Reference, coverage: &mut Coverage) {
-        let batch = self.work.take().unwrap().batch;
+        let Work {
+            batch,
+            previously_settled,
+            ..
+        } = self.work.take().unwrap();
         let mut tick = batch.start.0;
         let mut world = self.game.snapshot(tick).world;
         let mut results = Vec::new();
@@ -427,11 +447,11 @@ impl Client {
 
             let index = (tick - self.game.oldest) as usize;
             if let Some(old) = self.game.snapshots.get_mut(index) {
-                if tick <= self.game.committed {
+                if tick <= previously_settled.0 {
                     assert_eq!(
                         old.inputs.as_ref(),
                         Some(&inputs),
-                        "changed committed inputs at {}",
+                        "changed actual inputs at {}",
                         tick - 1
                     );
                     assert_eq!(old.world, world);
@@ -469,7 +489,7 @@ impl Client {
         coverage.replaced +=
             u64::from(changed_checksum && self.session.options().sync_test.verifies());
         self.game
-            .commit(self.session.confirmed_until().0, reference);
+            .commit(self.session.confirmed_until().0, self.settled, reference);
 
         if let Some(&(first, _)) = results.first() {
             assert_eq!(
@@ -479,12 +499,8 @@ impl Client {
                 AdvanceError::MissingChecksum(first)
             );
             for (snapshot, value) in results.into_iter().rev() {
-                self.session.submit_checksum(snapshot, value).unwrap();
+                self.session.submit_checksum(snapshot, value);
             }
-            assert_eq!(
-                self.session.submit_checksum(first, 0),
-                Err(ChecksumError::UnexpectedChecksum(first))
-            );
         }
     }
 
@@ -531,7 +547,7 @@ impl Client {
             self.acked[peer] = ack;
             network.observe_progress(self.id, peer, ack, self.blocked && gap == 128, coverage);
             assert!(self.session.inputs_known_until().0 <= network.received(peer, self.id));
-            assert!(self.session.confirmed_until().0 <= network.received(peer, self.id));
+            assert!(self.settled.0 <= network.received(peer, self.id));
             coverage.backlog = coverage.backlog.max(gap);
         }
     }

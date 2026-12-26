@@ -148,7 +148,7 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         // A guessed B's first input and computed checksum 11. B has both
         // real inputs and computed 22. Let B's checksum overtake its input.
         local.advance_tick(Controls::default).unwrap().unwrap();
-        local.submit_checksum(Tick(1), 11).unwrap();
+        local.submit_checksum(Tick(1), 11);
         peer.receive(Duration::ZERO, a, &local.pop_outgoing().unwrap().bytes);
         peer.advance_tick(|| Controls {
             number: 1,
@@ -156,7 +156,7 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         })
         .unwrap()
         .unwrap();
-        peer.submit_checksum(Tick(1), 22).unwrap();
+        peer.submit_checksum(Tick(1), 22);
         peer.advance_tick(Controls::default).unwrap().unwrap();
 
         let mut inputs = Vec::new();
@@ -185,22 +185,19 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         assert!(local.pop_event().unwrap().is_none());
 
         for step in correction.steps {
-            local
-                .submit_checksum(step.snapshot_tick, corrected)
-                .unwrap();
+            local.submit_checksum(step.snapshot_tick, corrected);
         }
         local.advance_tick(Controls::default).unwrap();
         if corrected != 22 {
             let Some(Event::Desync {
-                client,
+                first: (us, ours),
                 tick,
-                local: ours,
-                remote,
+                second: (client, remote),
             }) = local.pop_event().unwrap()
             else {
                 panic!("expected a mismatch after the corrected checksum was submitted");
             };
-            assert_eq!((client, tick, ours, remote), (b, Tick(1), 33, 22));
+            assert_eq!((us, client, tick, ours, remote), (a, b, Tick(1), 33, 22));
         }
         assert!(local.pop_event().unwrap().is_none());
     }

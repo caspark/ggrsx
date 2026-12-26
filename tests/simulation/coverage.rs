@@ -59,7 +59,7 @@ impl Coverage {
             ("confirmed without a batch", self.no_batch_confirm > 0),
             ("received a correction during a batch", self.invalidated > 0),
             (
-                "replayed confirmed inputs and corrected a prediction in one batch",
+                "replayed unchanged inputs and corrected a prediction in one batch",
                 self.replay_correction > 0,
             ),
             (

@@ -1,5 +1,10 @@
 # What can a game safely confirm when a player leaves?
 
+The model calls an input confirmed once it has been simulated with actual
+inputs through that tick. The trace comparisons use no deliberate replay,
+so this is also the prefix before `confirmed_until()`. With deliberate
+replay, the game keeps the replay window even when all inputs are final.
+
 A and B both see C leave. B received one more input from C than A did.
 Can either game take back a shot it has already confirmed? Can the games
 confirm different shots? This model answers **no** to the first question

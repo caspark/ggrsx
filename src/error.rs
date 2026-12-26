@@ -77,35 +77,6 @@ impl fmt::Display for TickExhausted {
 
 impl Error for TickExhausted {}
 
-/// The application can correct a mistaken snapshot tick. A failed session cannot
-/// accept a result, even if a simulation worker was already computing it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChecksumError {
-    UnexpectedChecksum(Tick),
-    SessionFailed(SessionFailure),
-}
-
-impl fmt::Display for ChecksumError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnexpectedChecksum(tick) => write!(
-                f,
-                "the session is not waiting for a checksum for snapshot {tick}"
-            ),
-            Self::SessionFailed(failure) => failure.fmt(f),
-        }
-    }
-}
-
-impl Error for ChecksumError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::UnexpectedChecksum(_) => None,
-            Self::SessionFailed(failure) => Some(failure),
-        }
-    }
-}
-
 /// If a checksum is missing, submit it and try again. The session has not
 /// sampled another input. A terminal failure instead requires stopping play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,8 +112,6 @@ impl Error for AdvanceError {
 pub enum SessionFailure {
     /// The application did not drain events before the queue filled.
     EventOverflow,
-    /// Replaying the same inputs produced a different checksum for this snapshot.
-    ReplayMismatch(Tick),
     /// The session cannot safely revise this input because it is already
     /// confirmed or no longer retained.
     HistoryUnavailable(Tick),
@@ -158,7 +127,6 @@ impl fmt::Display for SessionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EventOverflow => f.write_str("the event queue filled up; drain events after processing each group of packets"),
-            Self::ReplayMismatch(tick) => write!(f, "replaying the same inputs changed the checksum for snapshot {tick}"),
             Self::HistoryUnavailable(tick) => write!(f, "the session cannot change input {tick} because it is already confirmed or no longer available"),
             Self::TickExhausted => TickExhausted.fmt(f),
             Self::InputSerializationFailed => f.write_str("Postcard could not serialize a local input or its padding"),

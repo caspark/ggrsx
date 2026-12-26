@@ -220,7 +220,7 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
 
         for step in batch.steps {
             assert!(step.needs_checksum);
-            s.submit_checksum(step.snapshot_tick, 0).unwrap();
+            s.submit_checksum(step.snapshot_tick, 0);
         }
     }
     let corrected = s.advance_tick(Byte::default).unwrap().unwrap();
@@ -229,19 +229,22 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     assert_eq!(corrected.steps[1].inputs.clients[0].input, Byte(5));
     assert_eq!(s.requested[&Tick(1)], Some(0));
     assert_eq!(s.requested[&Tick(2)], None);
-    s.submit_checksum(Tick(1), 0).unwrap();
+    s.submit_checksum(Tick(1), 0);
     for t in 2..=4 {
-        s.submit_checksum(Tick(t), 5).unwrap();
+        s.submit_checksum(Tick(t), 5);
     }
     s.advance_tick(Byte::default).unwrap().unwrap();
 
     assert_eq!(s.requested[&Tick(2)], Some(5));
-    assert_eq!(
-        s.submit_checksum(Tick(2), 0),
-        Err(ChecksumError::SessionFailed(
-            SessionFailure::ReplayMismatch(Tick(2))
-        ))
-    );
+    s.submit_checksum(Tick(2), 0);
+    assert!(matches!(
+        s.pop_event().unwrap(),
+        Some(Event::Desync {
+            tick: Tick(2),
+            first: (A, 5),
+            second: (A, 0)
+        })
+    ));
 }
 
 #[test]
@@ -541,7 +544,7 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 
         assert_eq!(batch.start, Tick(n.saturating_sub(u32::from(distance))));
         assert_eq!(
-            s.earliest_replay_tick(),
+            s.confirmed_until(),
             Tick((n + 1).saturating_sub(u32::from(distance)))
         );
         assert_eq!(batch.steps.len(), (n + 1 - batch.start.0) as usize);
@@ -551,13 +554,10 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 
             assert_eq!(step.needs_checksum, required);
             if required {
-                s.submit_checksum(Tick(t), u128::from(t)).unwrap();
+                s.submit_checksum(Tick(t), u128::from(t));
             }
 
-            assert_eq!(
-                s.submit_checksum(Tick(t), 0),
-                Err(ChecksumError::UnexpectedChecksum(Tick(t)))
-            );
+            assert!(!s.requested.contains_key(&Tick(t)));
         }
     }
 }
@@ -889,11 +889,29 @@ fn serialization_failure_is_terminal_and_publishes_nothing() {
 }
 
 #[test]
+#[should_panic(expected = "checksum for snapshot 9")]
+fn an_unrequested_checksum_is_a_programming_error() {
+    new().submit_checksum(Tick(9), 0);
+}
+
+#[test]
+#[should_panic(expected = "checksum for snapshot 2")]
+fn a_different_snapshot_cannot_satisfy_a_checksum_request() {
+    let mut session = new();
+    session.requested.insert(Tick(1), None);
+    session.submit_checksum(Tick(2), 0);
+}
+
+#[test]
 fn event_overflow_is_not_a_stall() {
     let mut session = new();
-    for _ in 0..=4096 {
+    for _ in 0..4096 {
         session.events.push_back(Event::Resumed(B));
     }
+
+    session.requested.insert(Tick(1), Some(7));
+    session.submit_checksum(Tick(1), 8);
+    assert!(!session.checksums.contains_key(&Tick(1)));
 
     assert_eq!(
         session.pop_event().unwrap_err(),
@@ -960,26 +978,20 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
         session.receive(Duration::ZERO, id, &inputs(0, 0, &[1, 1]));
     }
     session.advance_tick(Byte::default).unwrap().unwrap();
-    session.submit_checksum(Tick(1), 31).unwrap();
+    session.submit_checksum(Tick(1), 31);
     let batch = session.advance_tick(Byte::default).unwrap().unwrap();
     assert_eq!(batch.steps[0].snapshot_tick, Tick(1));
-    assert_eq!(session.confirmed_until(), Tick(2));
+    assert_eq!(session.confirmed_until(), Tick(1));
 
     // The worker is recomputing snapshot one. Meanwhile, the network has queued
     // interruption notices and probes. Neither may hide the first fatal error.
     session.handle_timeout(Duration::from_secs(3));
     assert!(!session.events.queue.is_empty());
     assert!(!session.outgoing.0.is_empty());
-    let cause = if bad_replay_first {
-        let mismatch = SessionFailure::ReplayMismatch(Tick(1));
-        assert_eq!(
-            session.submit_checksum(Tick(1), 32),
-            Err(ChecksumError::SessionFailed(mismatch))
-        );
-        mismatch
-    } else {
-        SessionFailure::HistoryUnavailable(cutoff)
-    };
+    if bad_replay_first {
+        session.submit_checksum(Tick(1), 32);
+    }
+    let cause = SessionFailure::HistoryUnavailable(cutoff);
 
     session.receive(
         Duration::from_secs(3),
@@ -991,12 +1003,14 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
         .bytes(),
     );
     assert_eq!(session.pop_event().unwrap_err(), cause);
+    let requests = session.requested.clone();
+    let checksums = session.checksums.clone();
     for step in batch.steps {
-        assert_eq!(
-            session.submit_checksum(step.snapshot_tick, 32),
-            Err(ChecksumError::SessionFailed(cause))
-        );
+        session.submit_checksum(step.snapshot_tick, 32);
     }
+    session.submit_checksum(Tick::ZERO, 0);
+    assert_eq!(session.requested, requests);
+    assert_eq!(session.checksums, checksums);
 
     session.handle_timeout(Duration::MAX);
     assert_eq!(session.pop_event().unwrap_err(), cause);

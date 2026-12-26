@@ -95,7 +95,7 @@ impl Timeline {
         for step in batch.steps {
             world.step(step.inputs);
             if step.needs_checksum {
-                session.submit_checksum(step.snapshot_tick, world.checksum())?;
+                session.submit_checksum(step.snapshot_tick, world.checksum());
             }
             self.0.insert(step.snapshot_tick, world.clone());
         }
@@ -158,6 +158,7 @@ async fn play() -> Result<()> {
                 Event::Interrupted { .. } => interrupted = true,
                 Event::Resumed(_) => interrupted = false,
                 Event::Disconnected(_) => return Err("Peer disconnected".into()),
+                // This game chooses to stop rather than display divergent worlds.
                 Event::Desync { tick, .. } => {
                     return Err(format!("Worlds disagree at tick {tick}").into());
                 }

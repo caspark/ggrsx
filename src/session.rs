@@ -1,7 +1,7 @@
 //! Each machine schedules its own simulation and exchanges inputs with all peers.
 
 use crate::{
-    AdvanceError, ChecksumError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
+    AdvanceError, ClientId, ClientInput, Datagram, Event, Input, InvalidInputDelay,
     MembershipChange, NetworkStats, NotActivePeer, Options, SessionCreationError, SessionFailure,
     SimulationBatch, SimulationStep, Tick, TickExhausted, TickInputs,
     peer::{PROBE, Peer, RESEND},
@@ -114,7 +114,7 @@ impl Events {
 ///
 /// For example, if `next_tick()` is 10 and `confirmed_until()` is 8, the
 /// session has asked the game to simulate through tick 9. It may still need
-/// to correct ticks 8 and 9, even while a worker is running them.
+/// to correct or deliberately replay ticks 8 and 9.
 ///
 /// Finish one batch and submit its requested checksums before asking for another.
 /// While the game runs that batch, keep handling incoming packets and timers.
@@ -241,17 +241,10 @@ impl<I: Input> Session<I> {
             .unwrap_or(self.next)
     }
 
-    /// After applying the latest batch, the game can commit effects for inputs
-    /// before this tick. A return value of 8 covers inputs 0 through 7 and the
-    /// resulting snapshot 8. Input 8 can still change.
+    /// After applying the latest batch, commit effects and discard snapshots
+    /// before this tick. If the game has run ten known inputs and deliberately
+    /// replays the last two, keep snapshot 8 and commit effects through input 7.
     pub fn confirmed_until(&self) -> Tick {
-        self.confirmed
-    }
-
-    /// After running the latest batch, the game can discard snapshots before
-    /// this tick. For example, if all ten inputs are confirmed but the game
-    /// replays the last two ticks on every advance, it still needs snapshot 8.
-    pub fn earliest_replay_tick(&self) -> Tick {
         self.confirmed
             .min(self.next.history_start(self.options.sync_test.distance()))
     }
@@ -352,23 +345,36 @@ impl<I: Input> Session<I> {
         }
     }
 
-    /// Submit the checksum for each requested snapshot once before advancing
-    /// again. If you supply the wrong tick, the session still expects the same
-    /// results. If replaying unchanged inputs produced a different checksum,
-    /// the session stops.
-    pub fn submit_checksum(&mut self, tick: Tick, value: u128) -> Result<(), ChecksumError> {
-        self.events.check().map_err(ChecksumError::SessionFailed)?;
-        let expected = self
-            .requested
-            .remove(&tick)
-            .ok_or(ChecksumError::UnexpectedChecksum(tick))?;
-        if expected.is_some_and(|old| old != value) {
-            let cause = self.events.fail(SessionFailure::ReplayMismatch(tick));
-            return Err(ChecksumError::SessionFailed(cause));
+    /// Submit each requested checksum once before advancing again. Replaying
+    /// unchanged inputs with a different result produces an [`Event::Desync`].
+    /// Late worker results are ignored after the session has ended.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a live session did not request this snapshot's checksum
+    /// or the application already submitted it for this batch.
+    pub fn submit_checksum(&mut self, tick: Tick, value: u128) {
+        if self.events.failure.is_some() {
+            return;
+        }
+
+        let expected = self.requested.remove(&tick).unwrap_or_else(|| {
+            panic!("the session is not waiting for a checksum for snapshot {tick}")
+        });
+        if let Some(original) = expected
+            && original != value
+        {
+            self.events.push_back(Event::Desync {
+                tick,
+                first: (self.local, original),
+                second: (self.local, value),
+            });
+            if self.events.failure.is_some() {
+                return;
+            }
         }
 
         self.checksums.insert(tick, value);
-        Ok(())
     }
 
     fn sample(&mut self, input: I) -> Result<(), SampleError> {
@@ -753,10 +759,9 @@ impl<I: Input> Session<I> {
                     && local != remote
                 {
                     self.events.push_back(Event::Desync {
-                        client,
                         tick,
-                        local,
-                        remote,
+                        first: (self.local, local),
+                        second: (client, remote),
                     });
                 }
             }

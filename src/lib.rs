@@ -32,13 +32,19 @@
 //!
 //! After applying a batch, the game can commit effects for inputs before
 //! [`Session::confirmed_until`]. Even a call that returned no batch can
-//! confirm an earlier prediction. Avoid playing the same sound twice if a
-//! confirmed tick runs again. Keep snapshots starting at the earliest one
-//! that [`Session::earliest_replay_tick`] says the game may need.
+//! confirm an earlier prediction. Keep snapshots from that boundary onward for
+//! corrections and deliberate replays.
+//!
+//! Once the simulation has used actual inputs through a snapshot, the session
+//! can compare that snapshot's checksum with another client's. Deliberate
+//! replay holds back `confirmed_until()` so the game keeps enough history,
+//! but does not delay checksum comparisons. A disagreement during replay or
+//! between clients produces an [`Event::Desync`]. The game can keep running.
 //!
 //! # Handling errors
 //!
-//! If a checksum is missing, submit it and try again. A [`SessionFailure`]
+//! Submit only the requested checksums, once per snapshot in the batch. An
+//! unexpected submission panics. If a checksum is missing, submit it and try again. A [`SessionFailure`]
 //! ends the game. For example, one client might report that a peer left before
 //! a tick another client has already confirmed. Repeating departure reports
 //! helps when packets get lost, but it cannot resolve conflicting histories.
@@ -54,8 +60,8 @@ mod session;
 mod wire;
 
 pub use error::{
-    AdvanceError, ChecksumError, InvalidInputDelay, NotActivePeer, SessionCreationError,
-    SessionFailure, TickExhausted,
+    AdvanceError, InvalidInputDelay, NotActivePeer, SessionCreationError, SessionFailure,
+    TickExhausted,
 };
 pub use peer::NetworkStats;
 pub use session::Session;
@@ -202,7 +208,7 @@ pub struct Options {
     pub max_prediction: u32,
     /// The game can replay recent ticks even when its predictions were right.
     pub sync_test: SyncTest,
-    /// Peers compare confirmed snapshots at multiples of this interval, or skip
+    /// Peers compare snapshots based on actual inputs at this interval, or skip
     /// comparisons for `None`.
     pub checksum_interval: Option<NonZeroU32>,
     /// The sender aims for this packet size or smaller, but a single large input
@@ -293,12 +299,12 @@ pub enum Event {
     /// The session no longer exchanges packets with this peer. The game
     /// may still have inputs to play from before the departure.
     Disconnected(ClientId),
-    /// The peer reported a different checksum for a confirmed snapshot.
-    /// Repeated reports can produce more than one notification.
+    /// Two checksums disagree. If both client IDs match, the first value
+    /// came from the original execution and the second from a local replay.
+    /// The application decides whether to stop the game.
     Desync {
-        client: ClientId,
         tick: Tick,
-        local: u128,
-        remote: u128,
+        first: (ClientId, u128),
+        second: (ClientId, u128),
     },
 }

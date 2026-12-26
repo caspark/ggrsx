@@ -4,8 +4,7 @@ use super::{
     simulate,
 };
 use ggrsx::{
-    AdvanceError, ChecksumError, ClientId, Event, MembershipChange, Options, Session,
-    SessionFailure, Tick,
+    AdvanceError, ClientId, Event, MembershipChange, Options, Session, SessionFailure, Tick,
 };
 use std::time::Duration;
 
@@ -61,10 +60,7 @@ fn contradict_confirmed_input(already_departed: bool) {
 
     let failure = SessionFailure::HistoryUnavailable(Tick::ZERO);
     assert_eq!(a.pop_event().unwrap_err(), failure);
-    assert_eq!(
-        a.submit_checksum(Tick(1), 0),
-        Err(ChecksumError::SessionFailed(failure))
-    );
+    a.submit_checksum(Tick(1), 0);
     assert_eq!(
         a.advance_tick(|| panic!("collected after a failure"))
             .unwrap_err(),

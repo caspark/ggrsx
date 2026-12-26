@@ -132,10 +132,6 @@ impl Observer {
         }
 
         assert_eq!(self.session.next_tick().0 as usize, self.issued.len());
-        assert_eq!(
-            self.session.earliest_replay_tick(),
-            self.session.confirmed_until()
-        );
 
         match self.session.pop_event() {
             Ok(None) => {}

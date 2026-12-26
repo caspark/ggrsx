@@ -102,6 +102,23 @@ fn exact_prediction_limit_before_and_after_confirmation() {
 }
 
 #[test]
+#[should_panic(expected = "checksum for snapshot 1")]
+fn a_checksum_cannot_be_submitted_twice_for_one_batch() {
+    let mut s = Session::new(
+        IDS[0],
+        [],
+        Options {
+            checksum_interval: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.advance_tick(Pad::default).unwrap();
+    s.submit_checksum(Tick(1), 7);
+    s.submit_checksum(Tick(1), 7);
+}
+
+#[test]
 fn distance_one_compares_replayed_result_and_requires_submission() {
     let mut s = Session::new(
         IDS[0],
@@ -123,27 +140,18 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
         Err(AdvanceError::MissingChecksum(Tick(1)))
     ));
     assert!(s.pop_event().unwrap().is_none());
-    s.submit_checksum(Tick(1), 7).unwrap();
-
-    assert_eq!(
-        s.submit_checksum(Tick(1), 7),
-        Err(ChecksumError::UnexpectedChecksum(Tick(1)))
-    );
+    s.submit_checksum(Tick(1), 7);
 
     let batch = s.advance_tick(Pad::default).unwrap().unwrap();
 
     assert_eq!(batch.start, Tick(0));
-    assert_eq!(
-        s.submit_checksum(Tick(1), 8),
-        Err(ChecksumError::SessionFailed(
-            SessionFailure::ReplayMismatch(Tick(1))
-        ))
-    );
-    assert_eq!(
-        s.advance_tick(|| panic!("the game collected another sample after a replay mismatch"))
-            .unwrap_err(),
-        AdvanceError::SessionFailed(SessionFailure::ReplayMismatch(Tick(1)))
-    );
+    s.submit_checksum(Tick(1), 8);
+    assert!(matches!(s.pop_event().unwrap(), Some(Event::Desync {
+        tick: Tick(1), first: (id, 7), second: (other, 8)
+    }) if id == IDS[0] && other == id));
+    s.submit_checksum(Tick(2), 9);
+    assert!(s.advance_tick(Pad::default).unwrap().is_some());
+    assert_eq!(s.confirmed_until(), Tick(2));
 }
 
 #[test]
@@ -159,8 +167,8 @@ fn lockstep_peers_detect_different_results() {
     b.advance_tick(Pad::default).unwrap().unwrap();
     deliver(&mut b, IDS[1], &mut a);
     a.advance_tick(|| unreachable!()).unwrap().unwrap();
-    a.submit_checksum(Tick(1), 42).unwrap();
-    b.submit_checksum(Tick(1), 99).unwrap();
+    a.submit_checksum(Tick(1), 42);
+    b.submit_checksum(Tick(1), 99);
     a.advance_tick(Pad::default).unwrap();
     deliver(&mut a, IDS[0], &mut b);
 
@@ -171,10 +179,9 @@ fn lockstep_peers_detect_different_results() {
         b.pop_event().unwrap(),
         Some(Event::Desync {
             tick: Tick(1),
-            local: 99,
-            remote: 42,
-            ..
-        })
+            first: (x, 99),
+            second: (y, 42),
+        }) if [y, x] == IDS
     ));
 }
 

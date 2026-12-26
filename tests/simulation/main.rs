@@ -175,8 +175,17 @@ impl<'a> Run<'a> {
         }
         // At this point even checksums confirmed on the final correction can
         // be sent. Require every scheduled comparison through the common goal.
-        while !self.drained(goal + 2) {
-            self.step(&mut network, goal + 2);
+        // Let the entire forced replay window pass before committing the goal.
+        let replay = self
+            .scenario
+            .players
+            .iter()
+            .map(|p| u32::from(p.replay))
+            .max()
+            .unwrap();
+        let finish = goal + replay.max(2);
+        while !self.drained(finish) {
+            self.step(&mut network, finish);
         }
         network.check_publication(self.active, goal, self.scenario.interval);
 

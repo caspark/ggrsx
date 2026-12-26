@@ -57,8 +57,8 @@ Only the new input advances the game clock.
 GGRS's `confirmed_frame()` names the last confirmed frame. In ggrsx,
 `confirmed_until()` names the first input *outside* that range. A value of
 10 means you can commit effects through input 9 once the batch has run.
-If you deliberately replay confirmed ticks, you may still need older
-snapshots. `earliest_replay_tick()` tells you which one to keep first.
+Deliberate replay holds that boundary back, so snapshot 10 is also the
+oldest snapshot you need to keep.
 
 ## Checking results and pacing play
 
@@ -67,7 +67,8 @@ GGRS has a separate `SyncTestSession` for replay checks. In ggrsx, the same
 to rerun recent ticks, with or without checking the results. When a step
 requests a checksum, submit it under the **resulting snapshot** before the
 next advance. If you miss one, you can submit it and retry. If replaying
-unchanged inputs produces a different checksum, the session stops.
+unchanged inputs produces a different checksum, you get the same `Desync`
+event as when peers disagree. You decide whether to stop playing.
 
 GGRS can issue a `WaitRecommendation`. In ggrsx the game chooses how much to
 slow down. `tick_advantage()` estimates how far ahead your simulation is in

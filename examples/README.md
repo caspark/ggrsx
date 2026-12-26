@@ -37,7 +37,8 @@ wrong, the new snapshots replace the old ones. The game uses integer
 coordinates so the results do not depend on either window's size or speed.
 
 Each step says whether the game should submit a checksum for its result.
-This example submits it immediately and stops on any error. A game that
+This example submits each requested result once and chooses to stop on a
+checksum disagreement. A game that
 computes checksums on a worker can recover from `AdvanceError::MissingChecksum`
 by submitting the missing result and trying again. A `SessionFailure` ends
 play even when the worker still has a result to return.
