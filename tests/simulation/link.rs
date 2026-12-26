@@ -1,4 +1,7 @@
-use super::{Coverage, scenario::choice};
+use super::{
+    Coverage,
+    scenario::{IDS, choice},
+};
 use ggrsx::Tick;
 use std::collections::BTreeMap;
 
@@ -9,8 +12,6 @@ pub enum Message {
     Inputs { start: u32, end: u32, ack: u32 },
     Receipt(u32),
     Timing,
-    Checksum(u32, u128),
-    Departure,
 }
 
 impl Message {
@@ -31,11 +32,6 @@ impl Message {
             }
             1 => Self::Receipt(postcard::from_bytes(body).unwrap()),
             2 | 3 => Self::Timing,
-            4 => {
-                let (tick, checksum) = postcard::from_bytes(body).unwrap();
-                Self::Checksum(tick, checksum)
-            }
-            5 => Self::Departure,
             _ => panic!("unknown packet type {kind}"),
         }
     }
@@ -77,6 +73,7 @@ struct Link {
 pub struct Network {
     links: [[Link; 3]; 3],
     pub arrivals: BTreeMap<u64, Vec<Packet>>,
+    pub departed_checksum: u32,
 }
 
 impl Network {
@@ -94,7 +91,7 @@ impl Network {
         }
         for (source, links) in self.links[..count].iter().enumerate() {
             for (dest, link) in links[..count].iter().enumerate() {
-                if source != dest {
+                if source != 0 && dest == 0 {
                     assert!(
                         link.published >= goal - goal % interval,
                         "missing checksum from {source} to {dest} through {goal}"
@@ -144,6 +141,52 @@ impl Network {
         }
     }
 
+    pub fn deliver_reliable(
+        &mut self,
+        source: usize,
+        dest: usize,
+        bytes: &[u8],
+        run: &mut super::Run<'_>,
+    ) {
+        let (kind, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
+        match kind {
+            0 => run.coverage.busy_prepare = run.clients[dest].busy(),
+            4 => {
+                // Each Data frame supplies one input. Count it on delivery,
+                // then check its value against the original script at replay.
+                let ((_, lost, tick), _) =
+                    postcard::take_from_bytes::<(u64, u64, u32)>(body).unwrap();
+                assert_eq!(lost, IDS[2].0);
+                assert!(tick < run.coverage.cutoff.unwrap());
+                run.clients[dest].note_receipt(2, tick + 1, &run.reference);
+                run.coverage.transferred += 1;
+            }
+            7 if source == 2 && dest == 0 && run.active == 3 => {
+                let (tick, _) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
+                self.departed_checksum = tick;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn report(&mut self, source: usize, dest: usize, bytes: &[u8], run: &mut super::Run<'_>) {
+        let (kind, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
+        if kind == 2 {
+            let (_, confirmed) = postcard::from_bytes::<(u64, u32)>(body).unwrap();
+            assert_eq!(run.clients[source].frozen, Some(confirmed));
+        }
+        if kind == 7 {
+            assert_eq!(dest, 0);
+            let (tick, value) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
+            let link = &mut self.links[source][dest];
+            assert!(Tick(tick) <= run.clients[source].settled);
+            assert_eq!(value, run.reference.states[tick as usize].checksum);
+            assert_eq!(tick, link.published + run.scenario.interval);
+            link.published = tick;
+            run.coverage.checksums += 1;
+        }
+    }
+
     pub fn send(
         &mut self,
         now: u64,
@@ -165,38 +208,13 @@ impl Network {
         }
 
         let link = &mut self.links[source][dest];
-        match message {
-            Message::Inputs { start, end, .. } => {
-                assert!(start <= link.sent_until, "sender skipped inputs");
-                assert!(start >= run.clients[source].acked[dest]);
-                assert!(end <= run.clients[source].assigned);
-                run.coverage.retries += u64::from(start < link.sent_until);
-                run.coverage.split_packets += u64::from(start > run.clients[source].acked[dest]);
-                link.sent_until = link.sent_until.max(end);
-            }
-            Message::Departure => {
-                assert!(scenario.departure);
-                run.coverage.departures += 1;
-                if run.coverage.departures == 1 {
-                    // The second survivor must learn of the departure from a retry.
-                    return;
-                }
-            }
-            Message::Checksum(tick, value) => {
-                assert!(Tick(tick) <= run.clients[source].settled);
-                assert!(
-                    tick > 0 && scenario.interval != 0 && tick.is_multiple_of(scenario.interval)
-                );
-                assert_eq!(value, run.reference.states[tick as usize].checksum);
-                assert_eq!(
-                    tick,
-                    link.published + scenario.interval,
-                    "skipped or duplicated checksum"
-                );
-                link.published = tick;
-                run.coverage.checksums += 1;
-            }
-            _ => {}
+        if let Message::Inputs { start, end, .. } = message {
+            assert!(start <= link.sent_until, "sender skipped inputs");
+            assert!(start >= run.clients[source].acked[dest]);
+            assert!(end <= run.clients[source].assigned);
+            run.coverage.retries += u64::from(start < link.sent_until);
+            run.coverage.split_packets += u64::from(start > run.clients[source].acked[dest]);
+            link.sent_until = link.sent_until.max(end);
         }
 
         link.sent += 1;

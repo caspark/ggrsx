@@ -7,6 +7,7 @@ mod departures;
 mod edges;
 mod link;
 mod model;
+mod planned;
 mod scenario;
 
 use client::Client;
@@ -14,7 +15,7 @@ use coverage::Coverage;
 use hegel::TestCase;
 use link::Network;
 use model::Reference;
-use scenario::{IDS, LEAVE_AFTER, Scenario, choice};
+use scenario::{IDS, Loss, Scenario, choice};
 
 /// The scheduler jumps to the next arrival, timer or game action. All times
 /// here are milliseconds on the simulator's clock, not a client's clock.
@@ -26,6 +27,8 @@ struct Run<'a> {
     time: u64,
     /// Only the first `active` clients are still playing after a departure.
     active: usize,
+    reliable: std::collections::BTreeMap<u64, Vec<(usize, usize, Vec<u8>)>>,
+    last_delivery: [[u64; 3]; 3],
 }
 
 impl<'a> Run<'a> {
@@ -34,10 +37,12 @@ impl<'a> Run<'a> {
         Self {
             scenario,
             clients: (0..active).map(|id| Client::new(id, scenario)).collect(),
-            reference: Reference::new(scenario, 512),
+            reference: Reference::new(scenario, 512, None),
             coverage: Coverage::default(),
             time: 0,
             active,
+            reliable: Default::default(),
+            last_delivery: [[0; 3]; 3],
         }
     }
 
@@ -53,7 +58,8 @@ impl<'a> Run<'a> {
             .min()
             .unwrap();
         let arrival = network.arrivals.keys().next().copied().unwrap_or(u64::MAX);
-        self.time = self.time.max(next_wake.min(arrival));
+        let reliable = self.reliable.keys().next().copied().unwrap_or(u64::MAX);
+        self.time = self.time.max(next_wake.min(arrival).min(reliable));
         assert!(
             self.time < self.scenario.heal_ms + 30_000,
             "recovery deadline passed"
@@ -68,6 +74,14 @@ impl<'a> Run<'a> {
             }
         }
 
+        for (source, dest, bytes) in self.reliable.remove(&self.time).unwrap_or_default() {
+            if dest < self.active {
+                network.deliver_reliable(source, dest, &bytes, self);
+                self.clients[dest]
+                    .session
+                    .receive_reliable(IDS[source], &bytes);
+            }
+        }
         let mut arrivals = network.arrivals.remove(&self.time).unwrap_or_default();
         if ties & 1 != 0 {
             arrivals.reverse();
@@ -99,6 +113,19 @@ impl<'a> Run<'a> {
                 &self.reference,
                 &mut self.coverage,
             );
+
+            // The two games may finish their last batches at different times.
+            // Neither receipts nor a production membership event set this tick.
+            if self.active == 2
+                && self.scenario.departure.is_some()
+                && self.coverage.cutoff.is_none()
+                && let (Some(a), Some(b)) = (self.clients[0].frozen, self.clients[1].frozen)
+            {
+                self.coverage.cutoff = Some(a.max(b));
+                self.coverage.unequal_freeze = a != b;
+                self.coverage.departed_checksum_ahead = network.departed_checksum > a.max(b);
+                self.reference = Reference::new(self.scenario, 512, self.coverage.cutoff);
+            }
             self.drain(id, network);
         }
     }
@@ -112,7 +139,7 @@ impl<'a> Run<'a> {
         );
 
         let mut emitted = 0;
-        while let Some(packet) = self.clients[id].session.pop_outgoing() {
+        while let Some(packet) = self.clients[id].session.pop_datagram() {
             emitted += 1;
             assert!(emitted <= 4096 + 2 * 128);
             let dest = IDS[..self.scenario.players.len()]
@@ -120,8 +147,18 @@ impl<'a> Run<'a> {
                 .position(|&other| other == packet.destination)
                 .unwrap();
             assert_ne!(id, dest);
-            if dest < self.active {
-                network.send(self.time, id, dest, packet.bytes, self);
+            // The guest may still be acknowledging an in-flight packet before
+            // it hears about the loss. Record its receipt even if C is gone.
+            network.send(self.time, id, dest, packet.bytes, self);
+        }
+        for (dest, &peer) in IDS[..self.active].iter().enumerate() {
+            while let Some(bytes) = self.clients[id].session.pop_reliable(peer) {
+                network.report(id, dest, &bytes, self);
+                let delay =
+                    1 + choice(self.scenario.seed ^ (id * 3 + dest) as u64, self.time) % 130;
+                let at = (self.time + delay).max(self.last_delivery[id][dest]);
+                self.last_delivery[id][dest] = at;
+                self.reliable.entry(at).or_default().push((id, dest, bytes));
             }
         }
         self.clients[id].check_known_inputs(self.scenario.players.len());
@@ -140,15 +177,23 @@ impl<'a> Run<'a> {
 
     fn play(&mut self) {
         let mut network = Network::default();
-        if self.scenario.departure {
-            // All three have accepted exactly the departing player's last
-            // assigned input. We can therefore require agreement without
-            // assuming any protocol for reconciling different cutoffs.
-            while !self.drained(LEAVE_AFTER) {
-                self.step(&mut network, LEAVE_AFTER);
+        if let Some(loss) = self.scenario.departure {
+            match loss {
+                Loss::Drained => {
+                    while !self.drained(40) {
+                        self.step(&mut network, 40);
+                    }
+                }
+                Loss::DuringFaults(at) => {
+                    while self.time < at {
+                        self.step(&mut network, 400);
+                    }
+                    assert!(self.time < self.scenario.heal_ms);
+                }
             }
             self.active = 2;
-            self.clients[0].session.disconnect(IDS[2]).unwrap();
+            self.coverage.busy_loss = self.clients[0].busy();
+            self.clients[0].session.connection_lost(IDS[2]);
         }
 
         while self.time < self.scenario.heal_ms {
@@ -190,7 +235,7 @@ impl<'a> Run<'a> {
         network.check_publication(self.active, goal, self.scenario.interval);
 
         for c in &self.clients[..self.active] {
-            assert_eq!(c.departed, self.scenario.departure);
+            assert_eq!(c.departed, self.scenario.departure.is_some());
             assert!(c.session.confirmed_until().0 >= goal);
         }
     }
@@ -226,11 +271,27 @@ fn three_clients_with_changing_delay(tc: TestCase) {
     simulate(&Scenario::draw(&tc, 3)).record(&tc);
 }
 
+#[hegel::test]
+fn recovery_during_network_faults(tc: TestCase) {
+    let mut scenario = Scenario::draw(&tc, 3);
+    let at = tc.draw_named(
+        "loss time",
+        hegel::generators::integers::<u64>()
+            .min_value(scenario.start_ms + 50)
+            .max_value(scenario.heal_ms - 150),
+    );
+    scenario.departure = Some(Loss::DuringFaults(at));
+    let coverage = simulate(&scenario);
+    assert_eq!(coverage.departures, 2);
+    assert!(coverage.cutoff.is_some());
+    coverage.record(&tc);
+}
+
 #[test]
 fn sustained_faults() {
     // Pin useful compound histories. These runs are independent of Hegel's
     // case selection, so a change to the simulator cannot quietly lose them.
-    for (seed, count) in [(3, 3), (5, 3), (7, 2)] {
+    for (seed, count) in [(9, 3), (5, 3), (7, 2)] {
         let result = simulate(&Scenario::seeded(seed, count));
         assert!(
             result.last_varied >= 48 && result.late_loss > 0,

@@ -101,6 +101,8 @@ pub struct Client {
     pub departed: bool,
     /// Actual inputs at the last advance, including those still checked by forced replay.
     pub settled: Tick,
+    /// Completed history at the first worker barrier, before any transfer.
+    pub frozen: Option<u32>,
     /// A receipt we emitted proves we had already accepted these inputs.
     received: [u32; 3],
     /// Only an actual change to outstanding work counts as an invalidation.
@@ -114,8 +116,13 @@ impl Client {
             .iter()
             .copied()
             .filter(|&other| other != IDS[id]);
-        let session =
-            Session::new(IDS[id], remotes, scenario.players[id].options(scenario)).unwrap();
+        let session = Session::new(
+            IDS[id],
+            IDS[0],
+            remotes,
+            scenario.players[id].options(scenario),
+        )
+        .unwrap();
         let offset = choice(scenario.seed, id as u64) % 10_000;
         Self {
             session,
@@ -130,6 +137,7 @@ impl Client {
             interrupted: [false; 3],
             departed: false,
             settled: Tick::ZERO,
+            frozen: None,
             received: [0; 3],
             invalidated: false,
             blocked: false,
@@ -165,7 +173,8 @@ impl Client {
 
     pub fn receive(&mut self, time: u64, source: usize, bytes: &[u8]) {
         let before = self.boundaries();
-        self.session.receive(self.now(time), IDS[source], bytes);
+        self.session
+            .receive_datagram(self.now(time), IDS[source], bytes);
         assert_eq!(self.boundaries(), before, "receipt moved the game clock");
     }
 
@@ -230,6 +239,20 @@ impl Client {
     ) {
         // Index the script by the input we want to simulate, not the number
         // of attempts. Retrying tick 7 must not consume tick 8's command.
+        if self.session.recovering() {
+            let previous = self.boundaries();
+            assert_eq!(previous.1.0, self.game.committed);
+            self.frozen.get_or_insert(self.settled.0);
+            assert!(
+                self.session
+                    .advance_tick(|| panic!("sampled during recovery"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(self.boundaries(), previous);
+            self.due = time + scenario.players[self.id].period_ms;
+            return;
+        }
         let tip = self.session.next_tick().0;
         let script = &reference.scripts[self.id];
         let sample = &script.samples[tip as usize];
@@ -384,7 +407,7 @@ impl Client {
             }
 
             let expected = &reference.inputs[n as usize];
-            if scenario.departure && !self.departed {
+            if scenario.departure.is_some() && !self.departed {
                 // Until this machine hears the departure report it still
                 // predicts the third player's controls.
                 assert!(step.inputs.membership_changes.is_empty());
@@ -525,8 +548,12 @@ impl Client {
                     coverage.resumed += 1;
                 }
                 Event::Disconnected(id) if leaving && id == IDS[2] && !self.departed => {
+                    assert!(coverage.cutoff.is_some(), "departure before both barriers");
+                    assert!(!self.busy());
+                    coverage.departures += 1;
                     self.departed = true
                 }
+                Event::LinkChanged { .. } => {}
                 unexpected => panic!("unexpected event: {unexpected:?}"),
             }
         }
@@ -546,7 +573,11 @@ impl Client {
             assert!(ack >= self.acked[peer] && ack <= network.acknowledged(self.id, peer));
             self.acked[peer] = ack;
             network.observe_progress(self.id, peer, ack, self.blocked && gap == 128, coverage);
-            assert!(self.session.inputs_known_until().0 <= network.received(peer, self.id));
+            // Recovery records travel through the authority, not the failed
+            // client's datagram link. They cannot advance confirmation yet.
+            if peer != 2 || !self.session.recovering() {
+                assert!(self.session.inputs_known_until().0 <= network.received(peer, self.id));
+            }
             assert!(self.settled.0 <= network.received(peer, self.id));
             coverage.backlog = coverage.backlog.max(gap);
         }

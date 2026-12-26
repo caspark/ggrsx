@@ -1,4 +1,4 @@
-use super::scenario::{IDS, LEAVE_AFTER, Scenario, choice};
+use super::scenario::{IDS, Scenario, choice};
 use ggrsx::{ClientInput, Input, MembershipChange, TickInputs};
 use serde::{Deserialize, Serialize};
 
@@ -120,13 +120,10 @@ pub struct Reference {
 }
 
 impl Reference {
-    pub fn new(scenario: &Scenario, count: u32) -> Self {
+    pub fn new(scenario: &Scenario, count: u32, departure: Option<u32>) -> Self {
         let scripts: Vec<_> = (0..scenario.players.len())
             .map(|i| Script::new(scenario, i, count))
             .collect();
-        let departure = scenario
-            .departure
-            .then(|| scripts[2].samples[LEAVE_AFTER as usize - 1].assigned_until);
         let mut states = vec![World::default()];
         let mut inputs = Vec::new();
         let mut expected = World::default();

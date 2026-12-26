@@ -6,9 +6,11 @@ use std::num::{NonZeroU16, NonZeroU32};
 // connection order rather than ID order should fail even with two players.
 pub const IDS: [ClientId; 3] = [ClientId(71), ClientId(2), ClientId(999)];
 
-/// In departure scenarios the third machine stops after 40 samples. The
-/// others can still receive inputs it assigned to later ticks using delay.
-pub const LEAVE_AFTER: u32 = 40;
+#[derive(Clone, Copy, Debug)]
+pub enum Loss {
+    Drained,
+    DuringFaults(u64),
+}
 
 /// Give each link its own stream of choices. Dropping a packet on A → B
 /// should not consume the next random choice for B → A. SplitMix64 lets us
@@ -54,7 +56,8 @@ pub struct Scenario {
     pub seed: u64,
     pub players: Vec<Player>,
     pub interval: u32,
-    pub departure: bool,
+    /// Lose the third machine during faults, or after a fixed number of samples.
+    pub departure: Option<Loss>,
     pub target: usize,
     pub limit: usize,
     pub start_ms: u64,
@@ -86,7 +89,7 @@ impl Scenario {
             seed,
             players,
             interval: 4,
-            departure: false,
+            departure: None,
             target: 64,
             limit: 1200,
             start_ms: 500,

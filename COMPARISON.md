@@ -84,15 +84,24 @@ all machines must switch together. If a relay adds its own header, subtract
 that size from the packet limit. ggrsx can split a group of inputs across
 packets, but a single input must fit in one packet.
 
-A GGRS game can ask to disconnect a player handle. In ggrsx, a disconnect
-ends the whole machine's input stream. Every remaining machine repeats the
-first tick it no longer expects from the departing peer. These reports can
-survive a lost packet, but they do not guarantee agreement. If one machine
-has already confirmed tick 20 and another says the peer left at tick 18,
-the first machine cannot safely undo those confirmed effects. Check
-`pop_event()` even while paused: a failure ends play without waiting for the
-next advance. The game still decides who can kick a machine and closes its
-network routes.
+A GGRS game can ask to disconnect a player handle. In ggrsx, a departure
+ends the whole machine's input stream. Choose one machine to coordinate
+membership and give each other machine a reliable, ordered connection to
+it. Gameplay still runs on datagrams without waiting for that connection.
+
+Call `leave()` on a guest or `kick(id)` on the authority. A decision on
+input 40 takes effect at tick 42. Apply `MembershipChange::Left` in the
+simulation, including on replay. Keep networking until `Event::Released`:
+other machines may still need the guest's final inputs. The authority must
+send its queued release before the guest can close the reliable connection.
+Calling `leave()` on the authority ends the game for everyone.
+
+If one machine has confirmed tick 20 but another missed tick 18 from a
+player who disappeared, the survivors pause. The authority collects their
+reports and forwards any missing inputs before committing the departure.
+Neither survivor has to undo confirmed effects. If the authority itself
+disappears, the game ends. Check `pop_event()` even while paused so you
+can detect this without waiting for the next simulation tick.
 
 ## Source and credits
 

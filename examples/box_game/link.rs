@@ -1,152 +1,285 @@
-//! This application knows the peer's loopback address. A new pair of launch
-//! tokens keeps delayed datagrams from a previous game out of this session.
-use ggrsx::ClientId;
-use serde::{Deserialize, Serialize};
+//! UDP carries gameplay. TCP establishes a fresh session
+//! token and carries the session's reliable messages after startup.
+use ggrsx::{ClientId, Input, Session};
 use std::{
-    io,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    collections::BTreeMap,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::Result;
 
-// Reserve one byte for the message type and up to ten bytes for each of
-// the two launch tokens that Postcard writes before the game packet.
-pub const MAX_GAME_BYTES: usize = 65_507 - 21;
+// Every datagram identifies this game, even after a port has been reused.
+pub const MAX_GAME_BYTES: usize = 65_507 - 8;
 
-#[derive(Serialize, Deserialize)]
-enum Envelope {
-    Hello(u64),
-    Ready { sender: u64, echo: u64 },
-    Game { sender: u64, receiver: u64 },
+/// Keep at most one partial message in each direction. TCP can split a length
+/// prefix across reads and accept just part of a write on a busy connection.
+struct Channel {
+    stream: TcpStream,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    written: usize,
 }
 
-// Some UDP stacks report an ICMP port-unreachable response on the next
-// socket operation. The other window may not have started yet, or it may
-// have closed. Retries and the session timeout handle both as packet loss.
-fn peer_unreachable(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
-    )
+impl Channel {
+    fn new(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        stream.set_nodelay(true)?;
+        Ok(Self {
+            stream,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            written: 0,
+        })
+    }
+
+    fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            let needed = if self.incoming.len() < 2 {
+                2
+            } else {
+                2 + u16::from_be_bytes([self.incoming[0], self.incoming[1]]) as usize
+            };
+            if self.incoming.len() == needed {
+                let frame = self.incoming[2..].to_vec();
+                self.incoming.clear();
+                return Ok(Some(frame));
+            }
+
+            let mut buf = [0; 4096];
+            let count = buf.len().min(needed - self.incoming.len());
+            match self.stream.read(&mut buf[..count]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.incoming.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn queue(&mut self, bytes: &[u8]) {
+        let len = u16::try_from(bytes.len()).expect("session messages fit a two-byte length");
+        self.outgoing.extend_from_slice(&len.to_be_bytes());
+        self.outgoing.extend_from_slice(bytes);
+    }
+
+    fn flush(&mut self) -> io::Result<bool> {
+        while self.written < self.outgoing.len() {
+            match self.stream.write(&self.outgoing[self.written..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.outgoing.clear();
+        self.written = 0;
+        Ok(true)
+    }
 }
 
-/// The two windows use their port numbers as client IDs. The IDs can repeat
-/// across games, so every packet also identifies the two launches.
+/// The ports double as client IDs. All windows know the full roster, but
+/// guests only open a TCP connection to the lowest port, the authority.
 pub struct Link {
     socket: UdpSocket,
-    address: SocketAddr,
-    token: u64,
-    /// We learn the other game's token only when it echoes ours. Until then
-    /// we ignore gameplay packets and keep asking if the other game is ready.
-    peer: Option<u64>,
-    retry: Instant,
+    token: [u8; 8],
     pub local: ClientId,
-    pub remote: ClientId,
+    pub authority: ClientId,
+    pub roster: Vec<ClientId>,
+    channels: BTreeMap<ClientId, Channel>,
 }
 
 impl Link {
     pub fn bind() -> Result<Self> {
-        let args: Vec<_> = std::env::args().skip(1).collect();
-        let [local, remote] = &args[..] else {
-            return Err("Usage: box_game LOCAL_PORT PEER_PORT".into());
-        };
-        let local: u16 = local.parse()?;
-        let remote: u16 = remote.parse()?;
-        if local == remote || local == 0 || remote == 0 {
-            return Err("Choose two different nonzero ports".into());
+        let mut roster = std::env::args()
+            .skip(1)
+            .map(|s| s.parse::<u16>().map(|port| ClientId(port.into())))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !(2..=3).contains(&roster.len()) {
+            return Err("Usage: box_game LOCAL_PORT PEER_PORT [OTHER_PEER_PORT]".into());
+        }
+        let local = roster[0];
+        roster.sort_unstable();
+        if roster[0].0 == 0 || roster.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("Choose distinct nonzero ports".into());
         }
 
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, local))?;
+        let socket = UdpSocket::bind(address(local))?;
         socket.set_nonblocking(true)?;
-
-        // A new launch time distinguishes this game from an earlier one on
-        // the same port. It cannot prove who sent a packet.
-        let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         Ok(Self {
             socket,
-            address: SocketAddr::from((Ipv4Addr::LOCALHOST, remote)),
-            token,
-            peer: None,
-            retry: Instant::now(),
-            local: ClientId(local.into()),
-            remote: ClientId(remote.into()),
+            token: [0; 8],
+            local,
+            authority: roster[0],
+            roster,
+            channels: BTreeMap::new(),
         })
     }
 
-    fn send(&self, header: Envelope, payload: &[u8]) -> Result<()> {
-        let mut bytes = postcard::to_allocvec(&header)?;
-        bytes.extend_from_slice(payload);
+    pub async fn connect(&mut self) -> Result<()> {
+        if self.local == self.authority {
+            let listener = TcpListener::bind(address(self.local))?;
+            listener.set_nonblocking(true)?;
+            while self.channels.len() + 1 < self.roster.len() {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        super::waiting().await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
-        // Startup messages and gameplay both tolerate packet loss. Never block
-        // rendering to wait for buffer space.
-        match self.socket.send_to(&bytes, self.address) {
+                let mut channel = Channel::new(stream)?;
+                let hello = read_setup(&mut channel).await?;
+                let (id, roster) = postcard::take_from_bytes::<ClientId>(&hello)?;
+                if roster != postcard::to_allocvec(&self.roster)?
+                    || id == self.local
+                    || !self.roster.contains(&id)
+                    || self.channels.contains_key(&id)
+                {
+                    return Err("The windows disagree on which ports are playing".into());
+                }
+                self.channels.insert(id, channel);
+            }
+
+            // Do not send the start signal until all UDP sockets are bound.
+            let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            self.token = token.to_le_bytes();
+            for channel in self.channels.values_mut() {
+                send_setup(channel, &self.token).await?;
+            }
+        } else {
+            let mut retry = Instant::now();
+            let stream = loop {
+                if Instant::now() >= retry {
+                    match TcpStream::connect_timeout(
+                        &address(self.authority),
+                        Duration::from_millis(5),
+                    ) {
+                        Ok(stream) => break stream,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            retry = Instant::now() + Duration::from_millis(200)
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                super::waiting().await;
+            };
+
+            let mut channel = Channel::new(stream)?;
+            let hello = postcard::to_allocvec(&(self.local, &self.roster))?;
+            send_setup(&mut channel, &hello).await?;
+            self.token = read_setup(&mut channel).await?.as_slice().try_into()?;
+            self.channels.insert(self.authority, channel);
+        }
+        Ok(())
+    }
+
+    pub fn send_game(&self, destination: ClientId, bytes: &[u8]) -> Result<()> {
+        let mut packet = self.token.to_vec();
+        packet.extend_from_slice(bytes);
+        match self.socket.send_to(&packet, address(destination)) {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || peer_unreachable(&e) => Ok(()),
+            Err(e) if unavailable(&e) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
 
-    pub fn send_game(&self, bytes: &[u8]) -> Result<()> {
-        let receiver = self.peer.ok_or("Peer is not ready")?;
-        self.send(
-            Envelope::Game {
-                sender: self.token,
-                receiver,
-            },
-            bytes,
-        )
-    }
-
-    pub fn poll(&mut self, mut deliver: impl FnMut(ClientId, &[u8])) -> Result<bool> {
-        if self.peer.is_none() && Instant::now() >= self.retry {
-            self.send(Envelope::Hello(self.token), &[])?;
-            self.retry = Instant::now() + Duration::from_millis(200);
-        }
-
+    pub fn poll<I: Input>(&mut self, now: Duration, session: &mut Session<I>) -> Result<()> {
         // Return to rendering even if unrelated packets keep arriving.
         let mut buffer = [0; 65_536];
         for _ in 0..256 {
             let (n, source) = match self.socket.recv_from(&mut buffer) {
                 Ok(packet) => packet,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if peer_unreachable(&e) => continue,
+                Err(e) if unavailable(&e) => break,
                 Err(e) => return Err(e.into()),
             };
-            if source != self.address {
-                continue;
-            }
-
-            let Ok((header, payload)) = postcard::take_from_bytes(&buffer[..n]) else {
-                continue;
-            };
-            match header {
-                // The other game may have missed our reply. Keep answering
-                // its requests even after we have started playing.
-                Envelope::Hello(token)
-                    if payload.is_empty() && self.peer.is_none_or(|p| p == token) =>
-                {
-                    self.send(
-                        Envelope::Ready {
-                            sender: self.token,
-                            echo: token,
-                        },
-                        &[],
-                    )?;
-                }
-                Envelope::Ready { sender, echo }
-                    if payload.is_empty() && echo == self.token && self.peer.is_none() =>
-                {
-                    self.peer = Some(sender);
-                }
-                Envelope::Game { sender, receiver }
-                    if self.peer == Some(sender) && receiver == self.token =>
-                {
-                    deliver(self.remote, payload);
-                }
-                _ => (),
+            if source.ip() == Ipv4Addr::LOCALHOST && n >= 8 && buffer[..8] == self.token {
+                session.receive_datagram(now, ClientId(source.port().into()), &buffer[8..n]);
             }
         }
-        Ok(self.peer.is_some())
+
+        self.channels.retain(|&id, channel| {
+            for _ in 0..32 {
+                match channel.read() {
+                    Ok(Some(bytes)) => session.receive_reliable(id, &bytes),
+                    Ok(None) => break,
+                    Err(_) => {
+                        session.connection_lost(id);
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        Ok(())
     }
+
+    pub fn flush<I: Input>(&mut self, session: &mut Session<I>) -> bool {
+        let mut drained = true;
+        self.channels.retain(|&id, channel| {
+            for _ in 0..32 {
+                match channel.flush() {
+                    Ok(true) => {
+                        let Some(bytes) = session.pop_reliable(id) else {
+                            return true;
+                        };
+                        channel.queue(&bytes);
+                    }
+                    Ok(false) => break,
+                    Err(_) => {
+                        session.connection_lost(id);
+                        return false;
+                    }
+                }
+            }
+            drained = false;
+            true
+        });
+        drained
+    }
+
+    pub fn close(&mut self, id: ClientId) {
+        self.channels.remove(&id);
+    }
+}
+
+async fn send_setup(channel: &mut Channel, bytes: &[u8]) -> io::Result<()> {
+    channel.queue(bytes);
+    while !channel.flush()? {
+        super::waiting().await;
+    }
+    Ok(())
+}
+
+async fn read_setup(channel: &mut Channel) -> io::Result<Vec<u8>> {
+    loop {
+        if let Some(bytes) = channel.read()? {
+            return Ok(bytes);
+        }
+        super::waiting().await;
+    }
+}
+
+fn address(id: ClientId) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, id.0 as u16))
+}
+
+// Some UDP stacks report an ICMP port-unreachable response on the next
+// socket operation. Keep TCP in charge of detecting an actual departure.
+fn unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::WouldBlock
+    )
 }

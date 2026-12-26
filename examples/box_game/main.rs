@@ -1,4 +1,4 @@
-//! Run two copies of this game on one machine. Each player controls one box.
+//! Run two or three copies of this game on one machine. Each player controls one box.
 //! See examples/README.md for the launch commands.
 mod link;
 
@@ -7,7 +7,7 @@ use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -46,11 +46,14 @@ fn controls() -> Controls {
 struct World(BTreeMap<ClientId, (i32, i32)>);
 
 impl World {
-    fn initial(a: ClientId, b: ClientId) -> Self {
-        Self(BTreeMap::from([
-            (a.min(b), (100, 100)),
-            (a.max(b), (300, 100)),
-        ]))
+    fn initial(roster: &[ClientId]) -> Self {
+        Self(
+            roster
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, (100 + 200 * i as i32, 100)))
+                .collect(),
+        )
     }
 
     fn step(&mut self, inputs: TickInputs<Controls>) {
@@ -121,43 +124,99 @@ fn draw(world: &World, local: ClientId, status: &str) {
     draw_text(status, 16., 28., 22., WHITE);
 }
 
+async fn waiting() {
+    clear_background(BLACK);
+    draw_text("Waiting for the other players...", 16., 32., 26., WHITE);
+    next_frame().await;
+}
+
 async fn play() -> Result<()> {
     let mut link = Link::bind()?;
-    eprintln!("Waiting for peer on port {}", link.remote.0);
-    while !link.poll(|_, _| {})? {
-        clear_background(BLACK);
-        draw_text("Waiting for the other player...", 16., 32., 26., WHITE);
-        next_frame().await;
-    }
+    eprintln!("Waiting on port {}", link.local.0);
+    link.connect().await?;
 
-    // Start the clocks only after both players are ready. Waiting for the
-    // other window to open should never count towards a disconnect.
+    // Start the clock only after all players are ready.
     let options = Options {
         checksum_interval: std::num::NonZeroU32::new(60),
         max_bytes: link::MAX_GAME_BYTES,
         ..Default::default()
     };
-    let mut session = Session::new(link.local, [link.remote], options)?;
+    let mut session = Session::new(
+        link.local,
+        link.authority,
+        link.roster.iter().copied().filter(|&id| id != link.local),
+        options,
+    )?;
     session.set_target_input_delay(3)?;
-    let mut timeline = Timeline(BTreeMap::from([(
-        Tick(0),
-        World::initial(link.local, link.remote),
-    )]));
+    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(&link.roster))]));
     let origin = Instant::now();
     let mut due = origin;
-    let mut interrupted = false;
+    let mut interrupted = BTreeSet::new();
     let mut next_report = Tick(120);
+    let mut leaving = false;
 
     loop {
         let now = origin.elapsed();
-        link.poll(|source, bytes| session.receive(now, source, bytes))?;
+        link.poll(now, &mut session)?;
         session.handle_timeout(now);
+        if is_key_pressed(KeyCode::L) {
+            session.leave();
+            leaving = true;
+        }
+        if link.local == link.authority && is_key_pressed(KeyCode::K) {
+            for &guest in link.roster.iter().rev() {
+                if session.kick(guest).is_ok() {
+                    eprintln!("Scheduled removal of {}", guest.0);
+                    break;
+                }
+            }
+        }
 
         while let Some(event) = session.pop_event()? {
             match event {
-                Event::Interrupted { .. } => interrupted = true,
-                Event::Resumed(_) => interrupted = false,
-                Event::Disconnected(_) => return Err("Peer disconnected".into()),
+                Event::Interrupted { client, .. } => {
+                    interrupted.insert((link.local, client));
+                }
+                Event::Resumed(client) => {
+                    interrupted.remove(&(link.local, client));
+                }
+                Event::LinkChanged {
+                    reporter,
+                    peer,
+                    degraded,
+                } => {
+                    if degraded {
+                        interrupted.insert((reporter, peer));
+                    } else {
+                        interrupted.remove(&(reporter, peer));
+                    }
+                }
+                Event::Released { client, reason } => {
+                    eprintln!("Client {} released: {reason:?}", client.0);
+                    if client == link.local {
+                        return Ok(());
+                    }
+                    // On the host the last frame may still be queued. The
+                    // released guest closes TCP after reading that frame.
+                    interrupted.retain(|&(a, b)| a != client && b != client);
+                }
+                Event::SessionEnded => {
+                    eprintln!("The host ended the game");
+                    while !link.flush(&mut session) {
+                        link.poll(origin.elapsed(), &mut session)?;
+                        next_frame().await;
+                    }
+                    return Ok(());
+                }
+                Event::Disconnected(id) => {
+                    eprintln!(
+                        "Client {} disconnected at local tick {}",
+                        id.0,
+                        session.next_tick()
+                    );
+                    link.close(id);
+                    interrupted.retain(|&(a, b)| a != id && b != id);
+                }
                 // This game chooses to stop rather than display divergent worlds.
                 Event::Desync { tick, .. } => {
                     return Err(format!("Worlds disagree at tick {tick}").into());
@@ -186,8 +245,9 @@ async fn play() -> Result<()> {
             };
         }
 
-        while let Some(packet) = session.pop_outgoing() {
-            link.send_game(&packet.bytes)?;
+        link.flush(&mut session);
+        while let Some(packet) = session.pop_datagram() {
+            link.send_game(packet.destination, &packet.bytes)?;
         }
 
         let confirmed = session.confirmed_until();
@@ -198,11 +258,15 @@ async fn play() -> Result<()> {
             next_report = next_report.checked_add(120)?;
         }
 
-        let status = if interrupted {
-            "Connection interrupted...".to_string()
+        let status = if session.recovering() {
+            "Recovering missing inputs...".to_string()
+        } else if leaving {
+            "Leaving after everyone has your inputs...".to_string()
+        } else if let Some((reporter, peer)) = interrupted.first() {
+            format!("{} is waiting for inputs from {}", reporter.0, peer.0)
         } else {
             format!(
-                "WASD: green box   Tick {}   Confirmed {}",
+                "WASD: move   L: leave   Tick {}   Confirmed {}",
                 session.next_tick(),
                 confirmed
             )

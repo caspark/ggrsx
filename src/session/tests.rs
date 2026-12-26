@@ -25,7 +25,7 @@ const A: ClientId = ClientId(101);
 const B: ClientId = ClientId(42);
 
 fn new() -> Session<Byte> {
-    Session::new(A, [B], Options::default()).unwrap()
+    Session::new(A, A, [B], Options::default()).unwrap()
 }
 
 // Each byte describes which bits changed from the previous tick. For example,
@@ -48,23 +48,23 @@ fn inputs(start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
 fn malformed_suffix_does_not_consume_ack_or_baseline() {
     let mut s = new();
     s.advance_tick(Byte::default).unwrap();
-    s.receive(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes());
+    s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes());
 
     // B cannot have received tick zero because we have not sent it yet.
     assert_eq!(s.peers[&B].acked, Tick(0));
-    s.pop_outgoing().unwrap();
+    s.pop_datagram().unwrap();
 
     let valid = inputs(0, 1, &[4, 1]);
     for suffix in [&[1, 0xff][..], &[3, 4, 67, 66], &[1, 3], &[0], &[3, 1]] {
         let mut invalid = valid.clone();
         invalid.extend_from_slice(suffix);
-        s.receive(Duration::ZERO, B, &invalid);
+        s.receive_datagram(Duration::ZERO, B, &invalid);
 
         assert_eq!(s.peers[&B].acked, Tick(0));
         assert_eq!(s.streams[&B].until, Tick(0));
-        assert!(s.pop_outgoing().is_none());
+        assert!(s.pop_datagram().is_none());
     }
-    s.receive(Duration::ZERO, B, &valid);
+    s.receive_datagram(Duration::ZERO, B, &valid);
 
     assert_eq!(s.peers[&B].acked, Tick(1));
     assert_eq!(s.streams[&B].actual[&Tick(1)], Byte(5));
@@ -77,16 +77,16 @@ fn held_suffix_is_atomic_and_retryable() {
 
     let mut held = good.clone();
     held.extend_from_slice(&[1, 0xff]);
-    s.receive(Duration::ZERO, B, &held);
+    s.receive_datagram(Duration::ZERO, B, &held);
 
-    assert!(s.pop_outgoing().is_none());
-    s.receive(Duration::ZERO, B, &inputs(0, 0, &[4]));
+    assert!(s.pop_datagram().is_none());
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4]));
 
     assert_eq!(s.streams[&B].until, Tick(1));
-    s.receive(Duration::ZERO, B, &good);
+    s.receive_datagram(Duration::ZERO, B, &good);
 
     assert_eq!(s.streams[&B].actual[&Tick(2)], Byte(7));
-    s.receive(Duration::ZERO, B, &inputs(0, 0, &[10, 2, 3, 1]));
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[10, 2, 3, 1]));
 
     assert_eq!(s.streams[&B].actual[&Tick(3)], Byte(6));
 }
@@ -96,13 +96,13 @@ fn skipped_sample_resends_once_even_when_timer_fires() {
     let mut s = new();
     s.set_target_input_delay(1).unwrap();
     s.advance_tick(Byte::default).unwrap();
-    let first = s.pop_outgoing().unwrap().bytes;
+    let first = s.pop_datagram().unwrap().bytes;
     s.set_target_input_delay(0).unwrap();
     s.handle_timeout(Duration::ZERO);
     s.advance_tick(Byte::default).unwrap();
 
     assert_eq!(s.effective_input_delay(), 0);
-    let packets = std::iter::from_fn(|| s.pop_outgoing())
+    let packets = std::iter::from_fn(|| s.pop_datagram())
         .filter(|p| p.bytes == first)
         .count();
 
@@ -115,26 +115,26 @@ fn resend_the_entire_unacknowledged_window_then_resume() {
     s.set_target_input_delay(30).unwrap();
     let mut last = vec![];
 
-    let mut receiver = Session::<Byte>::new(B, [A], Options::default()).unwrap();
+    let mut receiver = Session::<Byte>::new(B, A, [A], Options::default()).unwrap();
     receiver.set_target_input_delay(WINDOW - 1).unwrap();
     receiver.advance_tick(Byte::default).unwrap();
-    s.receive(Duration::ZERO, B, &receiver.pop_outgoing().unwrap().bytes);
+    s.receive_datagram(Duration::ZERO, B, &receiver.pop_datagram().unwrap().bytes);
 
     for n in 0..WINDOW - 30 {
         s.advance_tick(|| Byte(n as u8)).unwrap().unwrap();
 
-        while let Some(packet) = s.pop_outgoing() {
+        while let Some(packet) = s.pop_datagram() {
             last = packet.bytes;
         }
     }
 
     assert_eq!(s.output.records.len(), WINDOW as usize);
     assert!(s.advance_tick(|| unreachable!()).unwrap().is_none());
-    receiver.receive(Duration::ZERO, A, &last);
+    receiver.receive_datagram(Duration::ZERO, A, &last);
 
     assert_eq!(receiver.streams[&A].until, Tick(WINDOW));
     assert_eq!(receiver.streams[&A].actual[&Tick(127)], Byte(97));
-    s.receive(Duration::ZERO, B, &receiver.pop_outgoing().unwrap().bytes);
+    s.receive_datagram(Duration::ZERO, B, &receiver.pop_datagram().unwrap().bytes);
     s.advance_tick(Byte::default).unwrap().unwrap();
 
     assert_eq!(s.output.records.len(), 1);
@@ -177,7 +177,7 @@ fn incoming_flood_cannot_grow_reply_queue() {
     }
     .bytes();
     for _ in 0..10_000 {
-        s.receive(Duration::ZERO, B, &ping);
+        s.receive_datagram(Duration::ZERO, B, &ping);
     }
 
     assert!(s.outgoing.0.len() <= 4096);
@@ -187,12 +187,12 @@ fn incoming_flood_cannot_grow_reply_queue() {
 fn arbitrary_datagrams_and_retry(tc: TestCase) {
     let mut s = new();
     let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(512));
-    s.receive(Duration::ZERO, B, &bytes);
+    s.receive_datagram(Duration::ZERO, B, &bytes);
     let until = s.streams[&B].until;
 
     assert!(until.0 <= WINDOW);
     if until == Tick(0) {
-        s.receive(Duration::ZERO, B, &inputs(0, 0, &[7]));
+        s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[7]));
 
         assert_eq!(s.streams[&B].actual[&Tick(0)], Byte(7));
     }
@@ -209,11 +209,11 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
         ..Default::default()
     };
 
-    let mut s = Session::new(A, [B], options).unwrap();
+    let mut s = Session::new(A, A, [B], options).unwrap();
     for _ in 0..3 {
         let batch = s.advance_tick(Byte::default).unwrap().unwrap();
         if s.next_tick() == Tick(3) {
-            s.receive(Duration::ZERO, B, &inputs(0, 0, &[0, 5, 0]));
+            s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[0, 5, 0]));
 
             assert_eq!(s.confirmed_until(), Tick(0));
         }
@@ -247,84 +247,15 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     ));
 }
 
-#[test]
-fn different_tips_share_the_same_buffered_departure_even_after_loss() {
-    const C: ClientId = ClientId(6);
-
-    let mut a = Session::<Byte>::new(A, [B, C], Options::default()).unwrap();
-
-    let mut b = Session::<Byte>::new(B, [A, C], Options::default()).unwrap();
-
-    let delayed = inputs(0, 0, &[0, 0, 0, 0, 2]);
-    a.receive(Duration::ZERO, C, &delayed);
-    b.receive(Duration::ZERO, C, &delayed);
-    for _ in 0..3 {
-        a.advance_tick(Byte::default).unwrap();
-    }
-    b.advance_tick(Byte::default).unwrap();
-    a.disconnect(C).unwrap();
-    // Drop the first departure report so the other peer must rely on a retry.
-    while a.pop_outgoing().is_some() {}
-    a.handle_timeout(Duration::from_secs(1));
-    while let Some(d) = a.pop_outgoing() {
-        b.receive(Duration::from_secs(1), A, &d.bytes);
-    }
-    for s in [&mut a, &mut b] {
-        assert_eq!(s.streams[&C].left, Some(Tick(5)));
-        while s.next_tick() < Tick(6) {
-            s.advance_tick(Byte::default).unwrap().unwrap();
-        }
-        let final_input = s.history[&Tick(4)]
-            .clients
-            .iter()
-            .find(|v| v.client == C)
-            .unwrap();
-
-        assert_eq!(final_input.input, Byte(2));
-        assert_eq!(
-            s.history[&Tick(5)].membership_changes,
-            [MembershipChange::Left(C)]
-        );
-    }
-}
-
-#[test]
-fn departure_cannot_revoke_confirmation() {
-    let c = ClientId(6);
-
-    let mut s = Session::<Byte>::new(A, [B, c], Options::default()).unwrap();
-    for id in [B, c] {
-        s.receive(Duration::ZERO, id, &inputs(0, 0, &[1]));
-    }
-    s.advance_tick(Byte::default).unwrap().unwrap();
-
-    assert_eq!(s.confirmed_until(), Tick(1));
-    s.receive(
-        Duration::ZERO,
-        B,
-        &Header::Departure {
-            client: c,
-            until: Tick(0),
-        }
-        .bytes(),
-    );
-    assert!(matches!(
-        s.advance_tick(|| unreachable!()),
-        Err(AdvanceError::SessionFailed(
-            SessionFailure::HistoryUnavailable(Tick(0))
-        ))
-    ));
-}
-
 #[hegel::test]
 fn near_valid_duplicates_cannot_ack_or_refresh(tc: TestCase) {
     let value = tc.draw(gs::integers::<u8>());
 
     let mut s = new();
     s.advance_tick(Byte::default).unwrap();
-    s.pop_outgoing().unwrap();
-    s.receive(Duration::ZERO, B, &inputs(0, 0, &[value]));
-    s.pop_outgoing().unwrap();
+    s.pop_datagram().unwrap();
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[value]));
+    s.pop_datagram().unwrap();
 
     // Truncate a record after its length or partway through its data.
     // Vary how many of the earlier inputs the receiver has already accepted.
@@ -336,13 +267,13 @@ fn near_valid_duplicates_cannot_ack_or_refresh(tc: TestCase) {
         packet.push(2 * len);
         packet.extend(std::iter::repeat_n(9, len as usize - 1));
     }
-    s.receive(Duration::from_secs(1), B, &packet);
+    s.receive_datagram(Duration::from_secs(1), B, &packet);
 
     assert_eq!(s.peers[&B].last_seen, Some(Duration::ZERO));
     assert_eq!(s.peers[&B].acked, Tick(0));
-    assert!(s.pop_outgoing().is_none());
+    assert!(s.pop_datagram().is_none());
 
-    s.receive(Duration::from_secs(2), B, &inputs(0, 1, &[value, 1]));
+    s.receive_datagram(Duration::from_secs(2), B, &inputs(0, 1, &[value, 1]));
 
     assert_eq!(s.streams[&B].actual[&Tick(1)], Byte(value ^ 1));
     assert_eq!(s.peers[&B].acked, Tick(1));
@@ -382,7 +313,7 @@ fn valid_limits_and_roster(tc: TestCase) {
         max_bytes: tc.draw(gs::integers::<u32>().max_value(65536)) as usize,
         disconnect_timeout: Duration::from_millis(tc.draw(gs::integers::<u64>())),
     };
-    let session = Session::<Byte>::new(A, [], options);
+    let session = Session::<Byte>::new(A, A, [], options);
 
     let valid = options.max_prediction < 128
         && (64..=options.max_bytes).contains(&options.target_bytes)
@@ -403,6 +334,7 @@ fn valid_limits_and_roster(tc: TestCase) {
             SessionCreationError::DisconnectTimeoutTooShort(timeout) => {
                 assert!(timeout <= Duration::from_millis(500))
             }
+            SessionCreationError::UnknownAuthority(_) => panic!("missing local authority"),
             SessionCreationError::DuplicateClient(id) => {
                 panic!("unexpected duplicate {id:?} in an offline session")
             }
@@ -425,7 +357,7 @@ fn valid_limits_and_roster(tc: TestCase) {
     session.advance_tick(Byte::default).unwrap().unwrap();
 
     assert_eq!(session.next_timeout(), None);
-    assert!(session.pop_outgoing().is_none());
+    assert!(session.pop_datagram().is_none());
 }
 
 #[hegel::test]
@@ -439,7 +371,7 @@ fn sorted_unique_machine_ids(tc: TestCase) {
     expected.sort();
     expected.dedup();
 
-    let result = Session::new(A, reversed, Options::default());
+    let result = Session::new(A, A, reversed, Options::default());
     if expected.len() != ids.len() + 3 {
         assert!(matches!(
             result,
@@ -471,6 +403,7 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
 
     let mut s = Session::new(
         A,
+        A,
         [B],
         Options {
             max_prediction: gap,
@@ -478,7 +411,7 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
         },
     )
     .unwrap();
-    s.receive(Duration::ZERO, B, &inputs(0, 0, &[seed]));
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[seed]));
     s.advance_tick(Byte::default).unwrap().unwrap();
 
     for _ in 0..gap {
@@ -496,7 +429,7 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
 fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     let c = ClientId(6);
 
-    let mut s = Session::new(A, [B, c, ClientId(7)], Options::default()).unwrap();
+    let mut s = Session::new(A, A, [B, c, ClientId(7)], Options::default()).unwrap();
     for _ in 0..8 {
         s.advance_tick(Byte::default).unwrap().unwrap();
     }
@@ -508,7 +441,7 @@ fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     for (id, index) in [(B, first), (c, second)] {
         let mut delta = vec![0; index as usize];
         delta.push(1);
-        s.receive(Duration::ZERO, id, &inputs(0, 0, &delta));
+        s.receive_datagram(Duration::ZERO, id, &inputs(0, 0, &delta));
     }
 
     let batch = s.advance_tick(|| unreachable!()).unwrap().unwrap();
@@ -527,6 +460,7 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
     let period = tc.draw(gs::integers::<u32>().min_value(1).max_value(9));
 
     let mut s = Session::new(
+        A,
         A,
         [],
         Options {
@@ -563,10 +497,11 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 }
 
 #[hegel::test]
-fn deadline_removes_only_expired_peers(tc: TestCase) {
+fn deadline_reports_silence_without_removing_the_peer(tc: TestCase) {
     let timeout = Duration::from_millis(tc.draw(gs::integers::<u64>().min_value(501)));
 
     let mut s = Session::<Byte>::new(
+        A,
         A,
         [B],
         Options {
@@ -576,10 +511,10 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
     )
     .unwrap();
     s.handle_timeout(Duration::ZERO);
-    while s.pop_outgoing().is_some() {}
+    while s.pop_datagram().is_some() {}
     s.handle_timeout(Duration::from_nanos(1));
 
-    assert!(s.pop_outgoing().is_none());
+    assert!(s.pop_datagram().is_none());
 
     s.handle_timeout(timeout - Duration::from_nanos(1));
 
@@ -590,56 +525,22 @@ fn deadline_removes_only_expired_peers(tc: TestCase) {
 
     assert!(matches!(
         s.pop_event().unwrap(),
-        Some(Event::Disconnected(B))
+        Some(Event::LinkChanged {
+            reporter: A,
+            peer: B,
+            degraded: true
+        })
     ));
-    assert!(s.network_stats(B).is_none());
-    assert_eq!(s.next_timeout(), None);
-    assert!(s.pop_outgoing().is_none());
+    assert!(s.network_stats(B).is_some());
+    assert!(s.next_timeout().unwrap() > timeout);
     assert!(!s.started_offline());
-}
-
-#[hegel::test]
-fn repeated_departure_uses_the_shortest_safe_prefix(tc: TestCase) {
-    let c = ClientId(9);
-
-    let mut s = Session::new(A, [B, c], Options::default()).unwrap();
-    let n = tc.draw(gs::integers::<u32>().max_value(7));
-    let m = tc.draw(gs::integers::<u32>().max_value(7));
-    s.receive(Duration::ZERO, c, &inputs(0, 0, &[1; 8]));
-    for _ in 0..4 {
-        s.advance_tick(Byte::default).unwrap().unwrap();
-    }
-
-    for until in [n, m, n] {
-        let report = Header::Departure {
-            client: c,
-            until: Tick(until),
-        }
-        .bytes();
-        s.receive(Duration::ZERO, B, &report);
-    }
-
-    assert!(matches!(s.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == c));
-    assert!(s.pop_event().unwrap().is_none());
-    for _ in 4..8 {
-        s.advance_tick(Byte::default).unwrap().unwrap();
-    }
-
-    let cutoff = n.min(m);
-    for (&tick, frame) in &s.history {
-        assert_eq!(frame.clients.iter().any(|v| v.client == c), tick.0 < cutoff);
-        assert_eq!(
-            frame.membership_changes.len(),
-            usize::from(tick.0 == cutoff)
-        );
-    }
 }
 
 #[hegel::test]
 fn all_negative_leads_and_smoothing(tc: TestCase) {
     let c = ClientId(3);
 
-    let mut s = Session::<Byte>::new(A, [B, c], Options::default()).unwrap();
+    let mut s = Session::<Byte>::new(A, A, [B, c], Options::default()).unwrap();
     let x = tc.draw(gs::integers::<u32>().min_value(1).max_value(127));
     let y = tc.draw(gs::integers::<u32>().min_value(1).max_value(127));
     let rtt = tc.draw(gs::integers::<u64>().max_value(200));
@@ -653,16 +554,31 @@ fn all_negative_leads_and_smoothing(tc: TestCase) {
     };
     s.handle_timeout(Duration::ZERO);
     for (id, lead) in [(B, x), (c, y)] {
-        s.receive(Duration::from_millis(rtt), id, &probe(lead, Duration::ZERO));
+        s.receive_datagram(Duration::from_millis(rtt), id, &probe(lead, Duration::ZERO));
     }
 
     assert_eq!(s.tick_advantage(), -f64::from(x.min(y)));
 
-    s.disconnect(c).unwrap();
+    s.connection_lost(c);
+    s.advance_tick(|| unreachable!()).unwrap();
+    for msg in [
+        Message::Receipt {
+            round: 1,
+            source: c,
+            until: Tick(0),
+        },
+        Message::Frozen {
+            round: 1,
+            confirmed: Tick(0),
+        },
+    ] {
+        s.receive_reliable(B, &postcard::to_allocvec(&msg).unwrap());
+    }
+    assert!(!s.recovering());
 
     assert_eq!(s.tick_advantage(), -f64::from(x));
     s.handle_timeout(PROBE);
-    s.receive(PROBE + Duration::from_millis(20), B, &probe(y, PROBE));
+    s.receive_datagram(PROBE + Duration::from_millis(20), B, &probe(y, PROBE));
 
     let stats = s.network_stats(B).unwrap();
 
@@ -680,13 +596,13 @@ fn all_negative_leads_and_smoothing(tc: TestCase) {
 fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
     let c = ClientId(3);
 
-    let mut s = Session::new(A, [B, c], Options::default()).unwrap();
+    let mut s = Session::new(A, A, [B, c], Options::default()).unwrap();
     let delay = tc.draw(gs::integers::<u32>().max_value(127));
     s.set_target_input_delay(delay).unwrap();
     s.advance_tick(Byte::default).unwrap();
-    while s.pop_outgoing().is_some() {}
+    while s.pop_datagram().is_some() {}
     let prefix = tc.draw(gs::integers::<u32>().max_value(129));
-    s.receive(Duration::ZERO, B, &Header::Ack(Tick(prefix)).bytes());
+    s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(prefix)).bytes());
 
     let sent = delay + 1;
     let expected = sent.checked_sub(prefix).unwrap_or(sent);
@@ -705,7 +621,10 @@ fn timeouts_must_allow_idle_probes() {
             ..Default::default()
         };
 
-        assert_eq!(Session::<Byte>::new(A, [B], options).is_ok(), millis > 500);
+        assert_eq!(
+            Session::<Byte>::new(A, A, [B], options).is_ok(),
+            millis > 500
+        );
     }
 }
 
@@ -720,6 +639,7 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     let mut a = new();
     let mut b = Session::<Byte>::new(
         B,
+        A,
         [A],
         Options {
             max_prediction: 0,
@@ -729,11 +649,11 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
     .unwrap();
     a.set_target_input_delay(initial).unwrap();
     a.advance_tick(|| held.clone()).unwrap();
-    while let Some(packet) = a.pop_outgoing() {
-        b.receive(Duration::ZERO, A, &packet.bytes);
+    while let Some(packet) = a.pop_datagram() {
+        b.receive_datagram(Duration::ZERO, A, &packet.bytes);
     }
-    while let Some(packet) = b.pop_outgoing() {
-        a.receive(Duration::ZERO, B, &packet.bytes);
+    while let Some(packet) = b.pop_datagram() {
+        a.receive_datagram(Duration::ZERO, B, &packet.bytes);
     }
 
     // The receiver can look ahead only 128 ticks. It must run tick zero
@@ -748,8 +668,8 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
 
     a.set_target_input_delay(target).unwrap();
     a.advance_tick(Byte::default).unwrap().unwrap();
-    while let Some(packet) = a.pop_outgoing() {
-        b.receive(Duration::ZERO, A, &packet.bytes);
+    while let Some(packet) = a.pop_datagram() {
+        b.receive_datagram(Duration::ZERO, A, &packet.bytes);
     }
 
     for tick in 1..=target + 1 {
@@ -761,56 +681,15 @@ fn authoritative_padding_survives_the_wire(tc: TestCase) {
         assert_eq!(a.local_input(Tick(tick)), Some(&expected));
 
         // Send receipts back to the other machine so it can keep sampling.
-        while let Some(packet) = b.pop_outgoing() {
-            a.receive(Duration::ZERO, B, &packet.bytes);
+        while let Some(packet) = b.pop_datagram() {
+            a.receive_datagram(Duration::ZERO, B, &packet.bytes);
         }
-        while let Some(packet) = a.pop_outgoing() {
-            b.receive(Duration::ZERO, A, &packet.bytes);
+        while let Some(packet) = a.pop_datagram() {
+            b.receive_datagram(Duration::ZERO, A, &packet.bytes);
         }
         let batch = b.advance_tick(Byte::default).unwrap().unwrap();
         assert_eq!(batch.steps[0].inputs.clients[1].input, expected);
         assert_eq!(b.confirmed_until(), Tick(tick + 1));
-    }
-}
-
-#[hegel::test]
-fn local_disconnect_keeps_the_entire_accepted_prefix(tc: TestCase) {
-    let received = tc.draw(gs::integers::<u32>().max_value(127));
-    let confirmed = tc.draw(gs::integers::<u32>().max_value(received));
-    let mut session = new();
-    if received > 0 {
-        session.receive(
-            Duration::ZERO,
-            B,
-            &inputs(0, 0, &vec![1; received as usize]),
-        );
-    }
-    for _ in 0..confirmed {
-        session.advance_tick(Byte::default).unwrap().unwrap();
-    }
-    assert_eq!(session.confirmed_until(), Tick(confirmed));
-
-    for client in [A, ClientId(999)] {
-        assert_eq!(session.disconnect(client), Err(NotActivePeer { client }));
-    }
-    assert_eq!(session.disconnect(B), Ok(()));
-    assert_eq!(session.disconnect(B), Err(NotActivePeer { client: B }));
-    assert!(matches!(
-        session.pop_event().unwrap(),
-        Some(Event::Disconnected(B))
-    ));
-    assert!(session.pop_event().unwrap().is_none());
-
-    for tick in confirmed..=received {
-        let batch = session.advance_tick(Byte::default).unwrap().unwrap();
-        assert_eq!(
-            batch.steps[0].inputs.clients.len(),
-            if tick == received { 1 } else { 2 }
-        );
-        assert_eq!(
-            batch.steps[0].inputs.membership_changes.is_empty(),
-            tick != received
-        );
     }
 }
 
@@ -872,7 +751,7 @@ impl Input for Unencodable {
 
 #[test]
 fn serialization_failure_is_terminal_and_publishes_nothing() {
-    let mut session = Session::new(A, [B], Options::default()).unwrap();
+    let mut session = Session::new(A, A, [B], Options::default()).unwrap();
     let failure = session.advance_tick(|| Unencodable).unwrap_err();
     assert_eq!(
         failure,
@@ -884,7 +763,7 @@ fn serialization_failure_is_terminal_and_publishes_nothing() {
             .unwrap_err(),
         failure
     );
-    assert!(session.pop_outgoing().is_none());
+    assert!(session.pop_datagram().is_none());
     assert!(session.local_input(Tick(0)).is_none());
 }
 
@@ -931,6 +810,7 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
     let since = tc.draw(gs::integers::<u32>().max_value(150));
     let mut session = Session::new(
         A,
+        A,
         [],
         Options {
             max_prediction: 0,
@@ -959,10 +839,10 @@ fn buffered_input_iteration_starts_at_the_requested_tick(tc: TestCase) {
 
 #[hegel::test]
 fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
-    let cutoff = Tick(tc.draw(gs::integers::<u32>().max_value(1)));
     let bad_replay_first = tc.draw(gs::booleans());
     let c = ClientId(13);
     let mut session = Session::new(
+        A,
         A,
         [B, c],
         Options {
@@ -975,7 +855,7 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     )
     .unwrap();
     for id in [B, c] {
-        session.receive(Duration::ZERO, id, &inputs(0, 0, &[1, 1]));
+        session.receive_datagram(Duration::ZERO, id, &inputs(0, 0, &[1, 1]));
     }
     session.advance_tick(Byte::default).unwrap().unwrap();
     session.submit_checksum(Tick(1), 31);
@@ -991,17 +871,10 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     if bad_replay_first {
         session.submit_checksum(Tick(1), 32);
     }
-    let cause = SessionFailure::HistoryUnavailable(cutoff);
+    let cause = SessionFailure::InvalidControl(B);
 
-    session.receive(
-        Duration::from_secs(3),
-        B,
-        &Header::Departure {
-            client: c,
-            until: cutoff,
-        }
-        .bytes(),
-    );
+    session.receive_reliable(B, &[]);
+    session.receive_reliable(c, &[]);
     assert_eq!(session.pop_event().unwrap_err(), cause);
     let requests = session.requested.clone();
     let checksums = session.checksums.clone();
@@ -1014,12 +887,412 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
 
     session.handle_timeout(Duration::MAX);
     assert_eq!(session.pop_event().unwrap_err(), cause);
-    assert!(session.pop_outgoing().is_none());
+    assert!(session.pop_datagram().is_none());
     assert!(session.next_timeout().is_none());
     assert_eq!(
         session
             .advance_tick(|| panic!("a failed session asked for another sample"))
             .unwrap_err(),
         AdvanceError::SessionFailed(cause)
+    );
+}
+
+#[hegel::test]
+fn unknown_authority_cannot_start_a_session(tc: TestCase) {
+    let id = ClientId(tc.draw(gs::integers::<u64>()));
+    let result = Session::<Byte>::new(A, id, [B], Options::default());
+    if id == A || id == B {
+        assert!(result.is_ok());
+    } else {
+        assert_eq!(
+            result.err(),
+            Some(SessionCreationError::UnknownAuthority(id))
+        );
+    }
+}
+
+#[hegel::test]
+fn repeated_fetch_stops_without_queuing_another_copy(tc: TestCase) {
+    let c = ClientId(5);
+    let mut guest = Session::<Byte>::new(B, A, [A, c], Options::default()).unwrap();
+    let count = tc.draw(gs::integers::<u32>().min_value(1).max_value(WINDOW));
+    guest.receive_datagram(Duration::ZERO, c, &inputs(0, 0, &vec![1; count as usize]));
+    let prepare = postcard::to_allocvec(&Message::Prepare {
+        round: 1,
+        lost: c,
+        scheduled: None,
+    })
+    .unwrap();
+    guest.receive_reliable(A, &prepare);
+    guest.advance_tick(|| unreachable!()).unwrap();
+    while guest.pop_reliable(A).is_some() {}
+
+    let fetch = postcard::to_allocvec(&Message::Fetch {
+        round: 1,
+        source: c,
+        start: Tick::ZERO,
+        end: Tick(count),
+    })
+    .unwrap();
+    guest.receive_reliable(A, &fetch);
+    assert!(guest.pop_event().unwrap().is_none());
+    guest.receive_reliable(A, &fetch);
+    assert_eq!(
+        guest.pop_event().unwrap_err(),
+        SessionFailure::InvalidControl(A)
+    );
+    assert!(guest.pop_reliable(A).is_none());
+}
+
+#[hegel::test]
+fn malformed_control_cannot_commit_partial_data(tc: TestCase) {
+    let c = ClientId(5);
+    let mut guest = Session::<Byte>::new(B, A, [A, c], Options::default()).unwrap();
+    guest.receive_reliable(
+        A,
+        &postcard::to_allocvec(&Message::Prepare {
+            round: 1,
+            lost: c,
+            scheduled: None,
+        })
+        .unwrap(),
+    );
+    guest.advance_tick(|| unreachable!()).unwrap();
+    let mut data = postcard::to_allocvec(&Message::Data {
+        round: 1,
+        source: c,
+        tick: Tick(0),
+    })
+    .unwrap();
+    let bytes = inputs(0, 0, &[4]);
+    let (_, record) = postcard::take_from_bytes::<Header>(&bytes).unwrap();
+    data.extend_from_slice(record);
+    data.extend(tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(128)));
+    guest.receive_reliable(A, &data);
+    assert_eq!(
+        guest.pop_event().unwrap_err(),
+        SessionFailure::InvalidControl(A)
+    );
+    assert_eq!(guest.streams[&c].until, Tick::ZERO);
+    assert_eq!(guest.streams[&c].left, None);
+}
+
+#[test]
+fn recovery_keeps_exactly_the_last_window_of_deltas() {
+    let mut session = new();
+    for n in 0..4 * WINDOW {
+        session.receive_datagram(Duration::ZERO, B, &inputs(n, n, &[1]));
+        session.advance_tick(Byte::default).unwrap().unwrap();
+        while session.pop_datagram().is_some() {}
+        let retained = &session.peers[&B].rx.recent;
+        assert_eq!(retained.len(), (n + 1).min(WINDOW) as usize);
+        assert_eq!(
+            retained.first_key_value().unwrap().0,
+            &Tick((n + 1).saturating_sub(WINDOW))
+        );
+    }
+    assert_eq!(session.confirmed_until(), Tick(4 * WINDOW));
+}
+
+#[test]
+fn invalid_reports_identify_the_sender_regardless_of_worker_order() {
+    let lost = ClientId(5);
+    for ready in [false, true] {
+        for (local, until, confirmed) in [(0, WINDOW + 1, 0), (1, 0, 1)] {
+            let mut host = Session::new(A, A, [B, lost], Options::default()).unwrap();
+            if local == 1 {
+                host.receive_datagram(Duration::ZERO, lost, &inputs(0, 0, &[1]));
+            }
+            host.advance_tick(Byte::default).unwrap();
+            host.connection_lost(lost);
+            if ready {
+                host.advance_tick(|| unreachable!()).unwrap();
+            }
+
+            let receipt = Message::Receipt {
+                round: 1,
+                source: lost,
+                until: Tick(until),
+            };
+            host.receive_reliable(B, &postcard::to_allocvec(&receipt).unwrap());
+            let frozen = Message::Frozen {
+                round: 1,
+                confirmed: Tick(confirmed),
+            };
+            host.receive_reliable(B, &postcard::to_allocvec(&frozen).unwrap());
+            assert_eq!(
+                host.pop_event().unwrap_err(),
+                SessionFailure::InvalidControl(B)
+            );
+        }
+    }
+}
+
+#[test]
+fn incompatible_guest_reports_do_not_implicate_the_last_worker_or_reporter() {
+    let lost = ClientId(5);
+    let other = ClientId(6);
+    for ready in [false, true] {
+        for order in [[B, other], [other, B]] {
+            let mut host = Session::new(A, A, [B, other, lost], Options::default()).unwrap();
+            host.receive_datagram(Duration::ZERO, lost, &inputs(0, 0, &[1]));
+            host.advance_tick(Byte::default).unwrap();
+            host.connection_lost(lost);
+            if ready {
+                host.advance_tick(|| unreachable!()).unwrap();
+            }
+
+            // The host has one input, so either guest could be right in isolation.
+            for id in order {
+                let until = if id == B {
+                    Tick::ZERO
+                } else {
+                    Tick(WINDOW + 1)
+                };
+                let receipt = Message::Receipt {
+                    round: 1,
+                    source: lost,
+                    until,
+                };
+                host.receive_reliable(id, &postcard::to_allocvec(&receipt).unwrap());
+                let frozen = Message::Frozen {
+                    round: 1,
+                    confirmed: Tick::ZERO,
+                };
+                host.receive_reliable(id, &postcard::to_allocvec(&frozen).unwrap());
+            }
+            if !ready {
+                assert!(host.pop_event().unwrap().is_none());
+                assert!(host.advance_tick(|| unreachable!()).is_err());
+            }
+            assert_eq!(
+                host.pop_event().unwrap_err(),
+                SessionFailure::InconsistentRecovery
+            );
+        }
+    }
+}
+
+#[test]
+fn a_second_loss_can_invalidate_an_earlier_departed_guests_checksums() {
+    let c = ClientId(5);
+    let d = ClientId(6);
+    let mut host = Session::new(
+        A,
+        A,
+        [B, c, d],
+        Options {
+            checksum_interval: NonZeroU32::new(1),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for id in [B, c, d] {
+        host.receive_datagram(
+            Duration::ZERO,
+            id,
+            &inputs(0, 0, if id == c { &[1] } else { &[1, 1, 1] }),
+        );
+    }
+    for n in 1..=4 {
+        host.advance_tick(Byte::default).unwrap().unwrap();
+        host.submit_checksum(Tick(n), 10);
+        host.observe_checksum(d, Tick(n), 10);
+    }
+    assert_eq!(host.confirmed_until(), Tick(1));
+    let report = |host: &mut Session<Byte>, id, round, source, until, confirmed| {
+        for msg in [
+            Message::Receipt {
+                round,
+                source,
+                until: Tick(until),
+            },
+            Message::Frozen {
+                round,
+                confirmed: Tick(confirmed),
+            },
+        ] {
+            host.receive_reliable(id, &postcard::to_allocvec(&msg).unwrap());
+        }
+    };
+
+    // C confirmed through snapshot 3. Its new snapshot 4 must not be
+    // compared with D's old one. Snapshot 3 is still comparable.
+    host.connection_lost(d);
+    host.advance_tick(|| unreachable!()).unwrap();
+    report(&mut host, B, 1, d, 3, 1);
+    report(&mut host, c, 1, d, 3, 3);
+    assert!(matches!(host.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == d));
+    host.observe_checksum(c, Tick(3), 11);
+    assert!(
+        matches!(host.pop_event().unwrap(), Some(Event::Desync { tick: Tick(3), first: (id, 10), second: (other, 11) }) if id == d && other == c)
+    );
+    host.observe_checksum(c, Tick(4), 12);
+    assert!(host.pop_event().unwrap().is_none());
+
+    // Losing C now moves the next decision back to 1. Neither C nor D's
+    // later results apply. Still compare the two survivors with each other.
+    host.connection_lost(c);
+    host.advance_tick(|| unreachable!()).unwrap();
+    report(&mut host, B, 2, c, 1, 1);
+    assert!(matches!(host.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == c));
+    for n in 2..=4 {
+        host.observe_checksum(B, Tick(n), 20);
+    }
+    assert!(host.pop_event().unwrap().is_none());
+    host.observe_checksum(A, Tick(2), 21);
+    assert!(matches!(
+        host.pop_event().unwrap(),
+        Some(Event::Desync {
+            tick: Tick(2),
+            first: (B, 20),
+            second: (A, 21)
+        })
+    ));
+    assert!(host.pop_event().unwrap().is_none());
+}
+
+#[test]
+fn checksum_backlogs_count_reports_not_ticks_and_membership_goes_first() {
+    let options = Options {
+        checksum_interval: NonZeroU32::new(1000),
+        ..Options::default()
+    };
+    let c = ClientId(9);
+    let mut host = Session::<Byte>::new(A, A, [B, c], options).unwrap();
+    let mut guest = Session::<Byte>::new(B, A, [A, c], options).unwrap();
+    for n in 1..=WINDOW + 2 {
+        let tick = Tick(n * 1000);
+        guest.observe_checksum(B, tick, n.into());
+        host.observe_checksum(c, tick, n.into());
+    }
+    guest.leave();
+    let request = guest.pop_reliable(A).unwrap();
+    assert!(matches!(
+        postcard::from_bytes::<Message>(&request).unwrap(),
+        Message::Leave
+    ));
+    for n in 3..=WINDOW + 2 {
+        let bytes = guest.pop_reliable(A).unwrap();
+        let Message::Checksum { tick, value } = postcard::from_bytes(&bytes).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!((tick, value), (Tick(n * 1000), u128::from(n)));
+    }
+    assert!(guest.pop_reliable(A).is_none());
+
+    // Compare two guests before the authority supplies its own result. The
+    // second report was evicted, but the third is still available.
+    host.peers.get_mut(&B).unwrap().sent_until = Tick(3000);
+    for n in [2, 3] {
+        let msg = Message::Checksum {
+            tick: Tick(n * 1000),
+            value: 0,
+        };
+        host.receive_reliable(B, &postcard::to_allocvec(&msg).unwrap());
+    }
+    assert!(
+        matches!(host.pop_event().unwrap(), Some(Event::Desync { tick: Tick(3000), first: (id, 3), second: (B, 0) }) if id == c)
+    );
+    assert!(host.pop_event().unwrap().is_none());
+
+    // A report cannot cover authority inputs that never went to this guest.
+    let future = Message::Checksum {
+        tick: Tick(4000),
+        value: 0,
+    };
+    host.receive_reliable(B, &postcard::to_allocvec(&future).unwrap());
+    assert_eq!(
+        host.pop_event().unwrap_err(),
+        SessionFailure::InvalidControl(B)
+    );
+}
+
+#[test]
+fn a_stalled_retry_cannot_change_an_assigned_authority_record() {
+    let c = ClientId(9);
+    let mut host = Session::new(
+        A,
+        A,
+        [B, c],
+        Options {
+            max_prediction: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.set_target_input_delay(4).unwrap();
+    assert!(host.advance_tick(|| Byte(7)).unwrap().is_none());
+    let mut bytes = Vec::new();
+    while let Some(packet) = host.pop_datagram() {
+        if packet.destination == B {
+            bytes.push(packet.bytes);
+        }
+    }
+    host.kick(c).unwrap();
+    assert!(host.advance_tick(|| unreachable!()).unwrap().is_none());
+    assert_eq!(host.streams[&c].left, None);
+    host.handle_timeout(Duration::ZERO);
+    let mut retries = Vec::new();
+    while let Some(packet) = host.pop_datagram() {
+        if packet.destination == B
+            && matches!(
+                postcard::take_from_bytes::<Header>(&packet.bytes)
+                    .unwrap()
+                    .0,
+                Header::Inputs { .. }
+            )
+        {
+            retries.push(packet.bytes);
+        }
+    }
+    assert_eq!(bytes, retries);
+    for id in [B, c] {
+        host.receive_datagram(Duration::ZERO, id, &inputs(0, 0, &[1]));
+    }
+    host.advance_tick(|| unreachable!()).unwrap().unwrap();
+    // A skippable sample can reduce delay without assigning a new input.
+    host.set_target_input_delay(3).unwrap();
+    host.advance_tick(|| Byte(7)).unwrap();
+    assert_eq!(host.streams[&c].left, None);
+    for id in [B, c] {
+        host.receive_datagram(Duration::ZERO, id, &inputs(1, 0, &[1]));
+    }
+    host.advance_tick(|| unreachable!()).unwrap().unwrap();
+    host.advance_tick(|| Byte(8)).unwrap();
+    assert_eq!(host.streams[&c].left, Some(Tick(7)));
+}
+
+#[test]
+fn a_decision_is_atomic_and_only_the_authority_can_issue_it() {
+    let c = ClientId(9);
+    let mut guest = Session::<Byte>::new(B, A, [A, c], Options::default()).unwrap();
+    let mut decision = Header::Decision {
+        start: Tick::ZERO,
+        ack: Tick::ZERO,
+        client: c,
+        reason: Departure::Left,
+    }
+    .bytes();
+    let data = inputs(0, 0, &[1]);
+    decision.extend_from_slice(postcard::take_from_bytes::<Header>(&data).unwrap().1);
+    guest.receive_datagram(Duration::ZERO, c, &decision);
+    decision.push(1);
+    guest.receive_datagram(Duration::ZERO, A, &decision);
+    assert!(guest.pop_datagram().is_none());
+    assert_eq!(guest.streams[&c].left, None);
+    assert_eq!(guest.streams[&A].until, Tick::ZERO);
+    decision.pop();
+    guest.receive_datagram(Duration::ZERO, A, &decision);
+    assert_eq!(guest.streams[&c].left, Some(Tick(2)));
+    let prepare = Message::Prepare {
+        round: 1,
+        lost: c,
+        scheduled: None,
+    };
+    guest.receive_reliable(A, &postcard::to_allocvec(&prepare).unwrap());
+    assert_eq!(
+        guest.pop_event().unwrap_err(),
+        SessionFailure::InvalidControl(A)
     );
 }

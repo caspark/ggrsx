@@ -90,34 +90,34 @@ fn the_largest_single_input_survives_loss_and_retry() {
     };
     let a = ClientId(1);
     let b = ClientId(2);
-    let mut sender = Session::new(a, [b], options).unwrap();
-    let mut receiver = Session::new(b, [a], options).unwrap();
+    let mut sender = Session::new(a, a, [b], options).unwrap();
+    let mut receiver = Session::new(b, a, [a], options).unwrap();
 
     // For this pattern the vector length contains a single 0xff. It splits
     // the literals into two runs, so their tags need four bytes in total.
     // The vector and record lengths take three bytes each, and the sender
-    // reserves seven bytes for a retry header.
-    let sample = Payload(vec![0x55; 65_535 - 17]);
+    // reserves 26 bytes for the reliable recovery message.
+    let sample = Payload(vec![0x55; 65_535 - 36]);
     sender.advance_tick(|| sample.clone()).unwrap();
-    let lost = sender.pop_outgoing().unwrap();
+    let lost = sender.pop_datagram().unwrap();
 
-    // A receipt for tick zero takes one byte rather than the reserved five.
-    assert_eq!(lost.bytes.len(), options.max_bytes - 4);
-    assert!(sender.pop_outgoing().is_none());
+    // An ordinary input header takes only three bytes here.
+    assert_eq!(lost.bytes.len(), options.max_bytes - 26 + 3);
+    assert!(sender.pop_datagram().is_none());
 
     sender.handle_timeout(Duration::ZERO);
-    while let Some(packet) = sender.pop_outgoing() {
-        receiver.receive(Duration::ZERO, a, &packet.bytes);
+    while let Some(packet) = sender.pop_datagram() {
+        receiver.receive_datagram(Duration::ZERO, a, &packet.bytes);
     }
 
     let batch = receiver.advance_tick(Payload::default).unwrap().unwrap();
     assert_eq!(batch.steps[0].inputs.clients[0].input, sample);
-    while let Some(packet) = receiver.pop_outgoing() {
-        sender.receive(Duration::from_millis(1), b, &packet.bytes);
+    while let Some(packet) = receiver.pop_datagram() {
+        sender.receive_datagram(Duration::from_millis(1), b, &packet.bytes);
     }
     assert_eq!(sender.network_stats(b).unwrap().unacked_inputs, 0);
 
-    let mut too_large = Session::new(a, [b], options).unwrap();
+    let mut too_large = Session::new(a, a, [b], options).unwrap();
     let mut over = sample;
     over.0.push(0x55);
     assert_eq!(
@@ -125,12 +125,12 @@ fn the_largest_single_input_survives_loss_and_retry() {
         AdvanceError::SessionFailed(SessionFailure::InputTooLarge)
     );
     assert_eq!(too_large.local_input(Tick::ZERO), None);
-    assert!(too_large.pop_outgoing().is_none());
+    assert!(too_large.pop_datagram().is_none());
 }
 
 #[test]
 fn early_checksum_waits_for_the_corrected_snapshot() {
-    use super::{link::Message, model::Controls};
+    use super::model::Controls;
     use ggrsx::Event;
     use std::num::NonZeroU32;
 
@@ -142,14 +142,14 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         };
         let a = ClientId(1);
         let b = ClientId(2);
-        let mut local = Session::new(a, [b], options).unwrap();
-        let mut peer = Session::new(b, [a], options).unwrap();
+        let mut local = Session::new(a, a, [b], options).unwrap();
+        let mut peer = Session::new(b, a, [a], options).unwrap();
 
         // A guessed B's first input and computed checksum 11. B has both
         // real inputs and computed 22. Let B's checksum overtake its input.
         local.advance_tick(Controls::default).unwrap().unwrap();
         local.submit_checksum(Tick(1), 11);
-        peer.receive(Duration::ZERO, a, &local.pop_outgoing().unwrap().bytes);
+        peer.receive_datagram(Duration::ZERO, a, &local.pop_datagram().unwrap().bytes);
         peer.advance_tick(|| Controls {
             number: 1,
             ..Controls::default()
@@ -159,24 +159,16 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         peer.submit_checksum(Tick(1), 22);
         peer.advance_tick(Controls::default).unwrap().unwrap();
 
-        let mut inputs = Vec::new();
-        let mut reports = 0;
-        while let Some(packet) = peer.pop_outgoing() {
-            if let Message::Checksum(1, 22) = Message::read(&packet.bytes) {
-                local.receive(Duration::ZERO, b, &packet.bytes);
-                reports += 1;
-            } else {
-                inputs.push(packet.bytes);
-            }
-        }
-
-        assert_eq!(reports, 1);
+        let inputs =
+            std::iter::from_fn(|| peer.pop_datagram().map(|p| p.bytes)).collect::<Vec<_>>();
+        local.receive_reliable(b, &peer.pop_reliable(a).unwrap());
+        assert!(peer.pop_reliable(a).is_none());
         assert!(local.advance_tick(Controls::default).unwrap().is_none());
         assert_eq!(local.confirmed_until(), Tick::ZERO);
         assert!(local.pop_event().unwrap().is_none());
 
         for bytes in inputs {
-            local.receive(Duration::from_millis(1), b, &bytes);
+            local.receive_datagram(Duration::from_millis(1), b, &bytes);
         }
 
         let correction = local.advance_tick(Controls::default).unwrap().unwrap();
@@ -190,15 +182,99 @@ fn early_checksum_waits_for_the_corrected_snapshot() {
         local.advance_tick(Controls::default).unwrap();
         if corrected != 22 {
             let Some(Event::Desync {
-                first: (us, ours),
                 tick,
-                second: (client, remote),
+                first,
+                second,
             }) = local.pop_event().unwrap()
             else {
                 panic!("expected a mismatch after the corrected checksum was submitted");
             };
-            assert_eq!((us, client, tick, ours, remote), (a, b, Tick(1), 33, 22));
+            assert_eq!((tick, first, second), (Tick(1), (b, 22), (a, 33)));
         }
         assert!(local.pop_event().unwrap().is_none());
     }
+}
+
+#[test]
+fn an_unwritable_control_connection_does_not_slow_confirmation() {
+    // Run the same 120 ms round trip twice. Keep the application from taking
+    // reliable messages for longer than the session can retain every checksum.
+    let live = play_with_backpressure(false);
+    let stalled = play_with_backpressure(true);
+    assert_eq!(live, stalled);
+    assert!(live.last().unwrap().0 > Tick(400));
+}
+
+fn play_with_backpressure(stalled: bool) -> Vec<(Tick, Tick)> {
+    use super::model::Controls;
+    use std::{collections::VecDeque, num::NonZeroU32};
+    let ids = [ClientId(8), ClientId(4)];
+    let mut sessions = [0, 1].map(|i| {
+        Session::new(
+            ids[i],
+            ids[0],
+            [ids[1 - i]],
+            Options {
+                checksum_interval: Some(NonZeroU32::MIN),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    });
+    let mut packets = VecDeque::new();
+    let mut progress = Vec::new();
+    let mut resumed = false;
+    for frame in 0..550u32 {
+        let now = Duration::from_millis(u64::from(frame) * 15);
+        while packets.front().is_some_and(|(due, _, _, _)| *due <= frame) {
+            let (_, i, reliable, bytes): (u32, usize, bool, Vec<u8>) = packets.pop_front().unwrap();
+            if reliable {
+                sessions[1 - i].receive_reliable(ids[i], &bytes);
+            } else {
+                sessions[1 - i].receive_datagram(now, ids[i], &bytes);
+            }
+        }
+        for (i, session) in sessions.iter_mut().enumerate() {
+            session.handle_timeout(now);
+            if frame == 120 || frame == 360 {
+                session
+                    .set_target_input_delay(if frame == 120 { 12 } else { 0 })
+                    .unwrap();
+            }
+            if let Some(batch) = session.advance_tick(Controls::default).unwrap() {
+                for step in batch.steps {
+                    // One intentional error after healing must still reach the
+                    // authority. Earlier matching checksums must not trigger it.
+                    let mismatch = step.snapshot_tick == Tick(500) && i == 1;
+                    session.submit_checksum(step.snapshot_tick, u128::from(mismatch));
+                }
+            }
+            while let Some(packet) = session.pop_datagram() {
+                packets.push_back((frame + 4, i, false, packet.bytes));
+            }
+            if !stalled || frame >= 420 {
+                while let Some(bytes) = session.pop_reliable(ids[1 - i]) {
+                    packets.push_back((frame + 4, i, true, bytes));
+                }
+            }
+            while let Some(event) = session.pop_event().unwrap() {
+                let ggrsx::Event::Desync {
+                    tick,
+                    first,
+                    second,
+                } = event
+                else {
+                    panic!("unexpected notice {event:?}");
+                };
+                assert!(!resumed);
+                assert_eq!(tick, Tick(500));
+                assert_eq!(first.1 + second.1, 1);
+                assert_ne!(first.0, second.0);
+                resumed = true;
+            }
+        }
+        progress.push((sessions[0].confirmed_until(), sessions[1].confirmed_until()));
+    }
+    assert!(resumed);
+    progress
 }

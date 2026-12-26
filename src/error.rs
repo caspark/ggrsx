@@ -14,6 +14,7 @@ pub enum SessionCreationError {
     DisconnectTimeoutTooShort(std::time::Duration),
     /// The ID occurs twice, possibly once as the local client.
     DuplicateClient(ClientId),
+    UnknownAuthority(ClientId),
 }
 
 impl fmt::Display for SessionCreationError {
@@ -32,6 +33,7 @@ impl fmt::Display for SessionCreationError {
             Self::DisconnectTimeoutTooShort(timeout) => {
                 write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms")
             }
+            Self::UnknownAuthority(id) => write!(f, "authority {} is not in the roster", id.0),
             Self::DuplicateClient(id) => write!(f, "client {} occurs twice in the roster", id.0),
         }
     }
@@ -51,19 +53,36 @@ impl fmt::Display for InvalidInputDelay {
 
 impl Error for InvalidInputDelay {}
 
-/// A local, unknown or already disconnected client cannot be disconnected.
+/// Only the authority can schedule the removal of a connected guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotActivePeer {
-    pub client: ClientId,
+pub enum KickError {
+    NotAuthority,
+    NotActiveGuest(ClientId),
+    SessionFailed(SessionFailure),
 }
 
-impl fmt::Display for NotActivePeer {
+impl fmt::Display for KickError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "client {} is not an active remote peer", self.client.0)
+        match self {
+            Self::NotAuthority => f.write_str("only the authority can remove a guest"),
+            Self::NotActiveGuest(id) => write!(
+                f,
+                "client {} is not an active guest or is already leaving",
+                id.0
+            ),
+            Self::SessionFailed(failure) => failure.fmt(f),
+        }
     }
 }
 
-impl Error for NotActivePeer {}
+impl Error for KickError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotAuthority | Self::NotActiveGuest(_) => None,
+            Self::SessionFailed(failure) => Some(failure),
+        }
+    }
+}
 
 /// The resulting tick cannot be represented. Ticks never wrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +131,12 @@ impl Error for AdvanceError {
 pub enum SessionFailure {
     /// The application did not drain events before the queue filled.
     EventOverflow,
+    /// The reliable connection to the membership authority closed.
+    AuthorityLost,
+    /// This client sent an invalid message on the reliable connection.
+    InvalidControl(ClientId),
+    /// The survivors' reports cannot all be true. No single sender is known to be at fault.
+    InconsistentRecovery,
     /// The session cannot safely revise this input because it is already
     /// confirmed or no longer retained.
     HistoryUnavailable(Tick),
@@ -126,6 +151,9 @@ pub enum SessionFailure {
 impl fmt::Display for SessionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuthorityLost => f.write_str("lost the reliable connection to the membership authority"),
+            Self::InvalidControl(id) => write!(f, "client {} sent an invalid control message", id.0),
+            Self::InconsistentRecovery => f.write_str("the survivors disagree about which inputs are available for recovery"),
             Self::EventOverflow => f.write_str("the event queue filled up; drain events after processing each group of packets"),
             Self::HistoryUnavailable(tick) => write!(f, "the session cannot change input {tick} because it is already confirmed or no longer available"),
             Self::TickExhausted => TickExhausted.fmt(f),

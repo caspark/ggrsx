@@ -2,11 +2,15 @@
 //! inputs. To recover an input, the receiver needs the bytes from the previous
 //! tick. For tick zero both sides start with an empty byte string.
 
-use crate::{ClientId, Input, Tick};
+use crate::{ClientId, Departure, Input, Tick};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub const WINDOW: u32 = 128;
+
+// A reliable recovery message carries the original compressed record and
+// identifies its operation, source and tick. Leave room even for maximal IDs.
+pub const MAX_RECORD: usize = 65535 - (1 + 10 + 10 + 5);
 pub const MAX_DECODED: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -27,14 +31,15 @@ pub enum Header {
         tick: Tick,
         remote: Tick,
     },
-    Checksum {
-        tick: Tick,
-        value: u128,
-    },
-    Departure {
+    /// A decision and the single input it belongs to always travel together.
+    Decision {
+        start: Tick,
+        ack: Tick,
         client: ClientId,
-        until: Tick,
+        reason: Departure,
     },
+    /// The authority has released the scheduled departures through this tick.
+    Retired(Tick),
 }
 
 impl Header {
@@ -115,6 +120,7 @@ pub(super) enum EncodingError {
 pub struct Record {
     bytes: Vec<u8>,
     decoded_len: usize,
+    decision: Option<(ClientId, Departure)>,
 }
 
 impl Record {
@@ -133,7 +139,9 @@ impl Record {
             ack: Tick(u32::MAX),
         }
         .bytes();
-        if header.len() + bytes.len() + encoded.len() > max {
+        if header.len() + bytes.len() + encoded.len() > max
+            || bytes.len() + encoded.len() > MAX_RECORD
+        {
             return Err(InputTooLarge);
         }
 
@@ -142,6 +150,7 @@ impl Record {
         Ok(Self {
             bytes,
             decoded_len: input.len(),
+            decision: None,
         })
     }
 }
@@ -163,15 +172,24 @@ impl Output {
     pub fn append(
         &mut self,
         values: &[(Tick, impl Serialize)],
+        decisions: &std::collections::VecDeque<(ClientId, Departure)>,
         max: usize,
     ) -> Result<(), EncodingError> {
         let mut last = None;
         let mut additions = Vec::with_capacity(values.len());
-        for (tick, value) in values {
+        for (index, (tick, value)) in values.iter().enumerate() {
             let bytes = postcard::to_allocvec(value)
                 .map_err(|_| EncodingError::InputSerializationFailed)?;
-            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max)
-                .map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
+            let decision = decisions.get(index).copied();
+            let extra = decision.map_or(0, |pair| postcard::to_allocvec(&pair).unwrap().len());
+            let mut record = Record::new(
+                *tick,
+                last.as_deref().unwrap_or(&self.base),
+                &bytes,
+                max - extra,
+            )
+            .map_err(|InputTooLarge| EncodingError::InputTooLarge)?;
+            record.decision = decision;
             last = Some(bytes);
             additions.push((*tick, record));
         }
@@ -194,11 +212,24 @@ impl Output {
         let mut expanded = 0;
         for (&start, record) in self.records.range(from..) {
             if !packet.is_empty()
-                && (packet.len() + record.bytes.len() > target
+                && (record.decision.is_some()
+                    || packet.len() + record.bytes.len() > target
                     || expanded + record.decoded_len > MAX_DECODED)
             {
                 send(start, std::mem::take(&mut packet));
                 expanded = 0;
+            }
+            if let Some((client, reason)) = record.decision {
+                let mut bytes = Header::Decision {
+                    start,
+                    ack,
+                    client,
+                    reason,
+                }
+                .bytes();
+                bytes.extend_from_slice(&record.bytes);
+                send(Tick(start.0 + 1), bytes);
+                continue;
             }
             if packet.is_empty() {
                 packet = Header::Inputs { start, ack }.bytes();
@@ -237,6 +268,8 @@ pub struct Receiver {
     /// We index waiting packets by their first tick so we can resume decoding as
     /// soon as a gap closes.
     pending: BTreeMap<Tick, Held>,
+    /// A lagging survivor can decode these deltas from its own last accepted input.
+    pub recent: BTreeMap<Tick, Arc<[u8]>>,
 }
 
 impl Receiver {
@@ -288,6 +321,12 @@ impl Receiver {
         Some(accepted)
     }
 
+    /// A freeze discards unacknowledged packets. Only consecutive inputs may
+    /// contribute to the recovery report or provide a decoding reference.
+    pub fn freeze(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn ready(&self) -> bool {
         self.pending
             .first_key_value()
@@ -328,12 +367,17 @@ impl Receiver {
         accepted: &mut Vec<(Tick, I)>,
     ) -> Option<()> {
         let mut decoded = Vec::new();
+        let mut records = Vec::new();
 
         let mut last = None;
         while !data.is_empty() {
             let (encoded, rest) = record(data)?;
-            data = rest;
+            let size = data.len() - rest.len();
+            if size > MAX_RECORD {
+                return None;
+            }
             if tick >= self.until {
+                records.push((tick, Arc::from(&data[..size])));
                 let bytes = decode(last.as_deref().unwrap_or(&self.base), encoded, *remaining)?;
                 *remaining -= bytes.len();
                 let (value, []) = postcard::take_from_bytes::<I>(&bytes).ok()? else {
@@ -342,12 +386,15 @@ impl Receiver {
                 decoded.push((tick, value));
                 last = Some(bytes);
             }
+            data = rest;
             tick = tick.checked_add(1).ok()?;
         }
 
         if let Some(bytes) = last {
             self.base = bytes;
             self.until = tick;
+            self.recent.extend(records);
+            self.recent.retain(|&t, _| t >= tick.history_start(WINDOW));
             accepted.extend(decoded);
         }
         Some(())
@@ -424,6 +471,13 @@ mod tests {
         .bytes();
         let required = header.len() + framed;
 
+        if framed > MAX_RECORD {
+            assert!(matches!(
+                Record::new(start, &[], &bytes, required),
+                Err(InputTooLarge)
+            ));
+            return;
+        }
         assert_eq!(
             Record::new(start, &[], &bytes, required)
                 .unwrap()

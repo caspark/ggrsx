@@ -33,7 +33,7 @@ fn action() -> Sample {
 
 #[test]
 fn padded_commands_and_edges() {
-    let mut session = Session::new(ClientId(9), [], Default::default()).unwrap();
+    let mut session = Session::new(ClientId(9), ClientId(9), [], Default::default()).unwrap();
     session.set_target_input_delay(2).unwrap();
     session.advance_tick(action).unwrap();
     session.set_target_input_delay(4).unwrap();
@@ -65,6 +65,7 @@ fn padded_commands_and_edges() {
 fn stalled_retries_do_not_sample_or_retarget() {
     let mut s = Session::new(
         ClientId(9),
+        ClientId(1),
         [ClientId(1)],
         Options {
             max_prediction: 0,
@@ -80,6 +81,7 @@ fn stalled_retries_do_not_sample_or_retarget() {
     assert_eq!(s.effective_input_delay(), 0);
     let mut peer = Session::new(
         ClientId(1),
+        ClientId(1),
         [ClientId(9)],
         Options {
             max_prediction: 0,
@@ -88,10 +90,10 @@ fn stalled_retries_do_not_sample_or_retarget() {
     )
     .unwrap();
     peer.advance_tick(Sample::default).unwrap();
-    s.receive(
+    s.receive_datagram(
         std::time::Duration::ZERO,
         ClientId(1),
-        &peer.pop_outgoing().unwrap().bytes,
+        &peer.pop_datagram().unwrap().bytes,
     );
     let values = s.advance_tick(|| unreachable!()).unwrap().unwrap();
 
@@ -107,14 +109,14 @@ fn hard_limit_includes_headers_but_a_single_record_may_exceed_the_target() {
         ..Default::default()
     };
 
-    let mut s = Session::new(ClientId(1), [ClientId(9)], options).unwrap();
+    let mut s = Session::new(ClientId(1), ClientId(1), [ClientId(9)], options).unwrap();
     let input = |size| Sample {
         held: true,
         command: Some("a".repeat(size)),
     };
     s.advance_tick(|| input(160)).unwrap().unwrap();
 
-    let packet = s.pop_outgoing().unwrap();
+    let packet = s.pop_datagram().unwrap();
 
     assert!((65..=256).contains(&packet.bytes.len()));
     assert!(matches!(
@@ -131,9 +133,10 @@ fn restore_out_of_order_records_in_a_single_pass() {
         ..Default::default()
     };
 
-    let mut sender = Session::new(ClientId(1), [ClientId(9)], options).unwrap();
+    let mut sender = Session::new(ClientId(1), ClientId(1), [ClientId(9)], options).unwrap();
 
-    let mut receiver = Session::<Sample>::new(ClientId(9), [ClientId(1)], options).unwrap();
+    let mut receiver =
+        Session::<Sample>::new(ClientId(9), ClientId(1), [ClientId(1)], options).unwrap();
     for i in 0..5 {
         sender
             .advance_tick(|| Sample {
@@ -143,11 +146,11 @@ fn restore_out_of_order_records_in_a_single_pass() {
             .unwrap()
             .unwrap();
     }
-    let packets: Vec<_> = std::iter::from_fn(|| sender.pop_outgoing()).collect();
+    let packets: Vec<_> = std::iter::from_fn(|| sender.pop_datagram()).collect();
 
     assert_eq!(packets.len(), 5);
     for packet in packets.iter().rev() {
-        receiver.receive(std::time::Duration::ZERO, ClientId(1), &packet.bytes);
+        receiver.receive_datagram(std::time::Duration::ZERO, ClientId(1), &packet.bytes);
     }
 
     assert_eq!(receiver.inputs_known_until(), Tick(0));
@@ -168,6 +171,7 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
 
     let mut s = Session::new(
         ClientId(1),
+        ClientId(1),
         [ClientId(2)],
         Options {
             max_bytes: 64,
@@ -179,7 +183,7 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
     s.set_target_input_delay(delay).unwrap();
     s.handle_timeout(std::time::Duration::ZERO);
     // Discard the first timing probe so only input packets remain.
-    s.pop_outgoing().unwrap();
+    s.pop_datagram().unwrap();
     let oversized = Sample {
         held: true,
         command: Some("x".repeat(256)),
@@ -191,16 +195,17 @@ fn failed_delay_fill_never_sends_partial_input(tc: hegel::TestCase) {
     ));
 
     assert_eq!(s.local_input(Tick(0)), None);
-    assert!(s.pop_outgoing().is_none());
+    assert!(s.pop_datagram().is_none());
 }
 
 #[test]
 fn resume_large_reordered_inputs_at_the_next_deadline() {
     use std::time::Duration;
 
-    let mut a = Session::new(ClientId(1), [ClientId(2)], Options::default()).unwrap();
+    let mut a = Session::new(ClientId(1), ClientId(1), [ClientId(2)], Options::default()).unwrap();
 
-    let mut b = Session::<Sample>::new(ClientId(2), [ClientId(1)], Options::default()).unwrap();
+    let mut b = Session::<Sample>::new(ClientId(2), ClientId(1), [ClientId(1)], Options::default())
+        .unwrap();
     let command = Sample {
         held: true,
         command: Some("\0".repeat(5 * 1024 * 1024)),
@@ -211,11 +216,11 @@ fn resume_large_reordered_inputs_at_the_next_deadline() {
     // sending. The next timer check must finish decoding the second input.
     a.advance_tick(|| command.clone()).unwrap();
     a.advance_tick(|| command.clone()).unwrap();
-    let first = a.pop_outgoing().unwrap();
-    let second = a.pop_outgoing().unwrap();
+    let first = a.pop_datagram().unwrap();
+    let second = a.pop_datagram().unwrap();
     b.handle_timeout(Duration::ZERO);
-    b.receive(Duration::ZERO, ClientId(1), &second.bytes);
-    b.receive(Duration::ZERO, ClientId(1), &first.bytes);
+    b.receive_datagram(Duration::ZERO, ClientId(1), &second.bytes);
+    b.receive_datagram(Duration::ZERO, ClientId(1), &first.bytes);
 
     assert_eq!(b.next_timeout(), Some(Duration::ZERO));
     b.handle_timeout(Duration::ZERO);

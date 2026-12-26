@@ -2,10 +2,7 @@ use crate::{
     Tick,
     wire::{self, WINDOW},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    time::Duration,
-};
+use std::{collections::VecDeque, time::Duration};
 
 pub(super) const RESEND: Duration = Duration::from_millis(100);
 pub(super) const PROBE: Duration = Duration::from_millis(250);
@@ -55,12 +52,11 @@ pub(super) struct Peer {
     /// We have warned the game about this peer’s silence and are waiting for a
     /// packet or a timeout.
     pub interrupted: bool,
+    /// We have reported prolonged silence, but still probe and retry the link.
+    pub degraded: bool,
     /// Probe replies update our timing estimates. We count outstanding inputs
     /// separately when the game asks.
     pub stats: NetworkStats,
-    /// The peer’s checksums wait here until we confirm the corresponding snapshots
-    /// and can compare results.
-    pub checksums: BTreeMap<Tick, u128>,
 }
 
 impl Peer {

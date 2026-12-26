@@ -1,4 +1,4 @@
-# Play a two-player game on one machine
+# Play with two or three windows on one machine
 
 Run these commands in separate terminals, in either order:
 
@@ -7,26 +7,41 @@ cargo run --example box_game -- 7000 7001
 cargo run --example box_game -- 7001 7000
 ```
 
-The first port belongs to the window you are starting. The second belongs to
-the other window. Each game waits for the other before it starts its clock.
+To see two players continue after the third leaves, start these three
+windows instead. Put the local port first, followed by the other ports:
+
+```sh
+cargo run --example box_game -- 7000 7001 7002
+cargo run --example box_game -- 7001 7000 7002
+cargo run --example box_game -- 7002 7000 7001
+```
+
+Each game waits for the others before starting its clock.
 
 Use WASD to move the green box. Switch windows and you will see the same box
 in blue. The terminals periodically print checksums for confirmed snapshots.
-Both games should print the same value for the same snapshot.
+All windows should print the same value for the same snapshot.
 
-Close one window to see the other report an interruption and then a
-disconnect. Press Escape on the error screen. Restart both games to play
-again.
+The lowest port hosts the game. Press **L** in a guest window to leave.
+The guest continues sending its last inputs until the host says it can close.
+Press **K** on the host to remove the guest with the highest remaining port.
+Press **L** on the host to end the game for everyone.
 
-## How the two games connect
+For an unexpected loss, close one guest window directly to see the other
+players continue. Close the host instead to see the guests report that
+they have lost the authority. Press Escape on the error screen to close the window.
 
-[`link.rs`](box_game/link.rs) handles UDP. Each game chooses a number to
-identify this launch and sends it repeatedly until the other game echoes it.
-One window can start playing while the other is still waiting for a reply,
-so both keep answering requests during play. Every gameplay packet names
-both launches. A delayed packet from an earlier game cannot move a box in
-the new game. This example trusts the other local process. The numbers do
-not authenticate the sender.
+## How the windows connect
+
+[`link.rs`](box_game/link.rs) uses the same port numbers for UDP and TCP.
+TCP carries membership messages and checksums. Each end sends a two-byte
+length followed by exactly one message. A slow reader can delay a message,
+but the game keeps rendering and exchanging gameplay inputs over UDP.
+
+Each guest connects to the host over TCP. Once everyone is ready, the host
+sends a fresh token. Each datagram carries that token, so a delayed packet
+from an earlier game cannot move a box in the new one. This example trusts
+the other local processes. The token does not authenticate the sender.
 
 ## How the game handles rollback
 

@@ -25,7 +25,7 @@ impl Input for Pad {
 const IDS: [ClientId; 2] = [ClientId(71), ClientId(2)];
 
 fn pair(options: Options) -> [Session<Pad>; 2] {
-    std::array::from_fn(|i| Session::new(IDS[i], [IDS[1 - i]], options).unwrap())
+    std::array::from_fn(|i| Session::new(IDS[i], IDS[0], [IDS[1 - i]], options).unwrap())
 }
 
 #[test]
@@ -36,21 +36,21 @@ fn timer_deadlines_and_recovery() {
     a.handle_timeout(start);
 
     assert!(a.next_timeout().unwrap() > start);
-    let ping = a.pop_outgoing().unwrap();
+    let ping = a.pop_datagram().unwrap();
     a.handle_timeout(start);
 
-    assert!(a.pop_outgoing().is_none());
-    b.receive(start, IDS[0], &ping.bytes);
+    assert!(a.pop_datagram().is_none());
+    b.receive_datagram(start, IDS[0], &ping.bytes);
     a.handle_timeout(start + Duration::from_secs(3));
 
     assert!(matches!(
         a.pop_event().unwrap(),
         Some(Event::Interrupted { .. })
     ));
-    a.receive(
+    a.receive_datagram(
         start + Duration::from_secs(3),
         IDS[1],
-        &b.pop_outgoing().unwrap().bytes,
+        &b.pop_datagram().unwrap().bytes,
     );
     assert!(matches!(a.pop_event().unwrap(), Some(Event::Resumed(_))));
     assert_eq!(
@@ -61,14 +61,18 @@ fn timer_deadlines_and_recovery() {
 
     assert!(matches!(
         a.pop_event().unwrap(),
-        Some(Event::Disconnected(_))
+        Some(Event::Interrupted { .. })
     ));
-    assert_eq!(a.next_timeout(), None);
+    assert!(matches!(
+        a.pop_event().unwrap(),
+        Some(Event::LinkChanged { peer, degraded: true, .. }) if peer == IDS[1]
+    ));
+    assert!(a.next_timeout().unwrap() > start + Duration::from_secs(8));
 }
 
 fn deliver(from: &mut Session<Pad>, id: ClientId, to: &mut Session<Pad>) {
-    while let Some(packet) = from.pop_outgoing() {
-        to.receive(Duration::ZERO, id, &packet.bytes);
+    while let Some(packet) = from.pop_datagram() {
+        to.receive_datagram(Duration::ZERO, id, &packet.bytes);
     }
 }
 
@@ -106,6 +110,7 @@ fn exact_prediction_limit_before_and_after_confirmation() {
 fn a_checksum_cannot_be_submitted_twice_for_one_batch() {
     let mut s = Session::new(
         IDS[0],
+        IDS[0],
         [],
         Options {
             checksum_interval: std::num::NonZeroU32::new(1),
@@ -121,6 +126,7 @@ fn a_checksum_cannot_be_submitted_twice_for_one_batch() {
 #[test]
 fn distance_one_compares_replayed_result_and_requires_submission() {
     let mut s = Session::new(
+        IDS[0],
         IDS[0],
         [],
         Options {
@@ -175,14 +181,11 @@ fn lockstep_peers_detect_different_results() {
     assert!(b.pop_event().unwrap().is_none());
     b.advance_tick(Pad::default).unwrap();
 
-    assert!(matches!(
-        b.pop_event().unwrap(),
-        Some(Event::Desync {
-            tick: Tick(1),
-            first: (x, 99),
-            second: (y, 42),
-        }) if [y, x] == IDS
-    ));
+    let bytes = b.pop_reliable(IDS[0]).unwrap();
+    a.receive_reliable(IDS[1], &bytes);
+    assert!(
+        matches!(a.pop_event().unwrap(), Some(Event::Desync {tick: Tick(1),first:(x,42),second:(y,99)}) if [x,y]==IDS)
+    );
 }
 
 #[test]
@@ -199,7 +202,8 @@ fn replay_uses_departure_tick_instead_of_current_membership() {
     for _ in 0..3 {
         a.advance_tick(Pad::default).unwrap();
     }
-    a.disconnect(IDS[1]).unwrap();
+    a.connection_lost(IDS[1]);
+    assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
     let batch = a.advance_tick(Pad::default).unwrap().unwrap();
 
     assert_eq!(batch.start, Tick(0));
@@ -229,14 +233,14 @@ fn pacing_is_independent_of_submission_delay() {
             s.advance_tick(Pad::default).unwrap().unwrap();
             s.handle_timeout(now);
         }
-        while let Some(d) = a.pop_outgoing() {
-            b.receive(now, IDS[0], &d.bytes);
+        while let Some(d) = a.pop_datagram() {
+            b.receive_datagram(now, IDS[0], &d.bytes);
         }
-        while let Some(d) = b.pop_outgoing() {
-            a.receive(now, IDS[1], &d.bytes);
+        while let Some(d) = b.pop_datagram() {
+            a.receive_datagram(now, IDS[1], &d.bytes);
         }
-        while let Some(d) = a.pop_outgoing() {
-            b.receive(now, IDS[0], &d.bytes);
+        while let Some(d) = a.pop_datagram() {
+            b.receive_datagram(now, IDS[0], &d.bytes);
         }
 
         assert_eq!(a.tick_advantage(), 0.);

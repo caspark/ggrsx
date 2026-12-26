@@ -31,6 +31,12 @@ pub struct Coverage {
     pub split_packets: u64,
     pub held_then_acked: bool,
     pub stalled_then_acked: bool,
+    pub busy_loss: bool,
+    pub busy_prepare: bool,
+    pub transferred: u32,
+    pub departed_checksum_ahead: bool,
+    pub unequal_freeze: bool,
+    pub cutoff: Option<u32>,
     pub departures: u64,
     pub departure_corrections: u64,
 }
@@ -40,6 +46,23 @@ impl Coverage {
     /// in one partition are not evidence of a thousand different histories.
     pub fn record(&self, tc: &TestCase) {
         for (label, reached) in [
+            ("guest received prepare during a batch", self.busy_prepare),
+            (
+                "transferred a missing input during recovery",
+                self.transferred > 0,
+            ),
+            (
+                "received a checksum past the final cutoff",
+                self.departed_checksum_ahead,
+            ),
+            (
+                "lost a guest while the authority was simulating",
+                self.busy_loss,
+            ),
+            (
+                "survivors froze at different confirmations",
+                self.unequal_freeze,
+            ),
             ("lost a packet at or beyond tick 32", self.late_loss > 0),
             ("delivered out of order", self.reordered > 0),
             (
