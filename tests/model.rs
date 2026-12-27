@@ -1,13 +1,20 @@
 //! Replay the paths from verification/Search.lean through the public API.
 //! Without a trace file, check recovery from unequal input delivery.
 
-use ggrsx::{ClientId, Event, Input, MembershipChange, Options, Session, SessionFailure, Tick};
+use ggrsx::{
+    ClientId, Event, Input, MembershipChange, Options, Session, SessionFailure, SyncTest, Tick,
+};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, time::Duration};
-
-const A: ClientId = ClientId(0);
-const B: ClientId = ClientId(1);
-const C: ClientId = ClientId(2);
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    env,
+    fmt::Write,
+    fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{BufRead, BufReader},
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Button(u8);
@@ -26,1206 +33,496 @@ impl Input for Button {
     }
 }
 
-struct Observer {
-    id: ClientId,
+struct Game {
     session: Session<Button>,
     sampled: u32,
     pending: Option<Tick>,
-    completed: u32,
+    checksums: Vec<Tick>,
+    completed: usize,
     issued: Vec<String>,
     committed: Vec<String>,
-    departed: bool,
-    stopped: bool,
-    inputs: Option<Vec<u8>>,
-    third: usize,
 }
 
-impl Observer {
-    fn new(id: ClientId, peer: ClientId, max_prediction: u32) -> Self {
-        let options = Options {
-            max_prediction,
-            ..Options::default()
-        };
+impl Game {
+    fn new(session: Session<Button>) -> Self {
         Self {
-            id,
-            session: Session::new(id, A, [peer, C], options).unwrap(),
+            session,
             sampled: 0,
             pending: None,
+            checksums: vec![],
             completed: 0,
             issued: vec![],
             committed: vec![],
-            departed: false,
-            stopped: false,
-            inputs: None,
-            third: 0,
         }
     }
 
-    fn ask(&mut self, peer: ClientId) {
+    fn ask(&mut self, value: u8) {
         assert!(self.pending.is_none());
+        let previous = self.session.confirmed_until();
         let work = self
             .session
             .advance_tick(|| {
                 self.sampled += 1;
-                Button(1)
+                Button(value)
             })
             .unwrap();
 
         if let Some(batch) = work {
+            let start = batch.start.0 as usize;
             assert!(!batch.steps.is_empty());
+            assert!(batch.start >= previous && start >= self.committed.len());
             assert!(
-                batch.start.0 <= self.completed
-                    && self.completed - batch.start.0 <= self.session.options().max_prediction
+                start <= self.completed && self.completed - start <= self.session.rollback_window()
             );
-            assert!(batch.start.0 as usize >= self.committed.len());
             self.pending = Some(batch.start);
-            self.issued.truncate(batch.start.0 as usize);
+            self.issued.truncate(start);
+
             for step in batch.steps {
-                let entries = step.inputs.clients;
-                assert_eq!(entries[0].client, A);
-                assert_eq!(entries[1].client, B);
-                assert_eq!(entries[self.id.0 as usize].input.0, 1);
-                let press = entries[peer.0 as usize].input.0;
-                let third = match &entries[2..] {
-                    [] => "-".to_owned(),
-                    [c] if c.client == C => c.input.0.to_string(),
-                    _ => panic!("unexpected roster"),
-                };
-                let left = match &step.inputs.membership_changes[..] {
-                    [] => 0,
-                    [MembershipChange::Left(C)] => 1,
-                    _ => panic!("unexpected departure"),
-                };
-                self.issued.push(format!("{press}{third}{left},"));
+                let mut frame = String::new();
+                for entry in step.inputs.clients {
+                    write!(frame, "{}={},", entry.client.0, entry.input.0).unwrap();
+                }
+                for MembershipChange::Left(id) in step.inputs.membership_changes {
+                    write!(frame, "L{},", id.0).unwrap();
+                }
+                if step.needs_checksum {
+                    self.checksums.push(step.snapshot_tick);
+                    frame.push('#');
+                }
+                frame.push(';');
+                self.issued.push(frame);
                 assert_eq!(step.snapshot_tick.0 as usize, self.issued.len());
             }
         }
     }
 
-    fn apply(&mut self, code: u8, peer: &mut Self, third: &[Vec<u8>]) {
-        match code {
-            b'a' => self.ask(peer.id),
-            b'f' => {
-                self.pending.take().expect("no worker to finish");
-                self.completed = self.issued.len() as u32;
-                let end = self.session.confirmed_until().0 as usize;
-                self.committed
-                    .extend_from_slice(&self.issued[self.committed.len()..end]);
-            }
-            b'p' => self.session.receive_datagram(
-                Duration::ZERO,
-                peer.id,
-                peer.inputs.as_ref().unwrap(),
-            ),
-            b'c' => {
-                self.session
-                    .receive_datagram(Duration::ZERO, C, &third[self.third]);
-                self.third += 1;
-            }
-            b'd' => self.session.connection_lost(C),
-            b'x' => self.session.connection_lost(A),
-            b'r' => {
-                let bytes = peer
-                    .session
-                    .pop_reliable(self.id)
-                    .expect("missing reliable message");
-                self.session.receive_reliable(peer.id, &bytes);
-            }
-            _ => panic!("unknown model action"),
+    fn finish(&mut self, checksum: u128) {
+        self.pending.take().expect("no worker to finish");
+        for tick in self.checksums.drain(..) {
+            self.session.submit_checksum(tick, checksum);
         }
-
-        assert_eq!(self.session.next_tick().0 as usize, self.issued.len());
-
-        match self.session.pop_event() {
-            Ok(None) => {}
-            Ok(Some(Event::Disconnected(C))) => {
-                assert!(!self.departed);
-                self.departed = true;
-                assert!(self.session.pop_event().unwrap().is_none());
-            }
-            Err(SessionFailure::AuthorityLost) => {
-                self.stopped = true;
-                assert_eq!(
-                    self.session.pop_event().unwrap_err(),
-                    SessionFailure::AuthorityLost
-                );
-                assert!(self.session.pop_datagram().is_none());
-                assert!(self.session.pop_reliable(A).is_none());
-                assert!(self.session.next_timeout().is_none());
-            }
-            event => panic!("unexpected event: {event:?}"),
-        }
-
-        // Without timers or checksums, only a fresh sample sends input.
-        // The tiny button records fit into a single datagram.
-        while let Some(packet) = self.session.pop_datagram() {
-            if packet.destination == peer.id && code == b'a' {
-                self.inputs = Some(packet.bytes);
-            }
-        }
+        self.completed = self.issued.len();
+        let end = self.session.confirmed_until().0 as usize;
+        self.committed
+            .extend_from_slice(&self.issued[self.committed.len()..end]);
     }
 
-    fn observation(&self) -> String {
-        let tick = |t: Option<Tick>| t.map_or_else(|| "-".into(), |tick| tick.to_string());
+    fn view(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.sampled,
             self.session.inputs_known_until(),
             self.session.confirmed_until(),
-            tick(self.pending),
+            self.pending.map_or_else(|| "-".into(), |t| t.to_string()),
             self.completed,
-            u8::from(self.departed),
+            u8::from(self.session.recovering()),
             self.issued.concat(),
-            self.committed.concat(),
-            u8::from(self.session.recovering())
+            self.committed.concat()
         )
     }
+
+    fn events(&mut self, authority: ClientId) -> String {
+        let mut events = String::from("events:");
+        loop {
+            match self.session.pop_event() {
+                Ok(None) => return events,
+                Ok(Some(Event::Disconnected(id))) => write!(events, "lost{},", id.0).unwrap(),
+                Ok(Some(Event::Released { client, reason })) => {
+                    write!(events, "{reason:?}{},", client.0).unwrap()
+                }
+                Ok(Some(Event::Desync {
+                    tick,
+                    first: (a, x),
+                    second: (b, y),
+                })) => write!(events, "{tick}:{}={x}:{}={y},", a.0, b.0).unwrap(),
+                Ok(Some(Event::SessionEnded)) => events.push_str("end,"),
+                Err(SessionFailure::AuthorityLost) => {
+                    assert_eq!(
+                        self.session.pop_event().unwrap_err(),
+                        SessionFailure::AuthorityLost
+                    );
+                    assert!(self.session.pop_datagram().is_none());
+                    assert!(self.session.pop_reliable(authority).is_none());
+                    assert!(self.session.next_timeout().is_none());
+                    events.push_str("failed,");
+                    return events;
+                }
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+    }
+}
+
+// The sessions exchange their own bytes. Read the small Postcard header
+// separately to compare the selected FIFO message, not just its eventual
+// effect. Data records themselves are checked through the issued inputs.
+fn describe(bytes: &[u8]) -> String {
+    let (kind, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
+    match kind {
+        0 => {
+            let (round, lost, stop) =
+                postcard::from_bytes::<(u64, u64, Option<u32>)>(body).unwrap();
+            format!("prepare:{round}:{lost}:{}", optional(stop))
+        }
+        1 => {
+            let (round, source, end) = postcard::from_bytes::<(u64, u64, u32)>(body).unwrap();
+            format!("receipt:{round}:{source}:{end}")
+        }
+        2 => {
+            let (round, confirmed) = postcard::from_bytes::<(u64, u32)>(body).unwrap();
+            format!("frozen:{round}:{confirmed}")
+        }
+        3 => {
+            let (round, source, start, end) =
+                postcard::from_bytes::<(u64, u64, u32, u32)>(body).unwrap();
+            format!("fetch:{round}:{source}:{start}:{end}")
+        }
+        4 => {
+            let ((round, source, tick), record) =
+                postcard::take_from_bytes::<(u64, u64, u32)>(body).unwrap();
+            assert!(!record.is_empty());
+            format!("data:{round}:{source}:{tick}")
+        }
+        5 => {
+            let (round, cutoff, local) =
+                postcard::from_bytes::<(u64, u32, Option<u32>)>(body).unwrap();
+            format!("commit:{round}:{cutoff}:{}", optional(local))
+        }
+        7 => {
+            let (tick, value) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
+            format!("checksum:{tick}:{value}")
+        }
+        8 if body.is_empty() => "leave".into(),
+        9 => format!("vote:{}", postcard::from_bytes::<u64>(body).unwrap()),
+        10 => format!("release:{}", postcard::from_bytes::<u64>(body).unwrap()),
+        _ => panic!("unexpected control kind {kind}"),
+    }
+}
+
+fn optional(tick: Option<u32>) -> String {
+    tick.map_or_else(|| "-".into(), |n| n.to_string())
+}
+
+type Links = BTreeMap<(ClientId, ClientId), VecDeque<Vec<u8>>>;
+
+struct Network {
+    authority: ClientId,
+    games: BTreeMap<ClientId, Game>,
+    now: Duration,
+    datagrams: Links,
+    reliable: Links,
+}
+
+impl Network {
+    fn new(setup: &str) -> Self {
+        let mut fields = setup.split(':');
+        let authority = client(fields.next().unwrap());
+        let options = Options {
+            target_bytes: fields.next().unwrap().parse().unwrap(),
+            checksum_interval: NonZeroU32::new(fields.next().unwrap().parse().unwrap()),
+            ..Options::default()
+        };
+        let roster: Vec<_> = fields
+            .map(|entry| {
+                let (id, options) = entry.split_once('/').unwrap();
+                let (depth, replay) = options.split_once('/').unwrap();
+                (
+                    client(id),
+                    depth.parse().unwrap(),
+                    NonZeroU16::new(replay.parse().unwrap()),
+                )
+            })
+            .collect();
+
+        let mut games = BTreeMap::new();
+        for &(id, max_prediction, replay) in &roster {
+            let peers = roster
+                .iter()
+                .map(|&(peer, _, _)| peer)
+                .filter(|&peer| peer != id);
+            let sync_test = replay.map_or(SyncTest::Disabled, |distance| SyncTest::Replay {
+                distance,
+                verify: false,
+            });
+            let session = Session::new(
+                id,
+                authority,
+                peers,
+                Options {
+                    max_prediction,
+                    sync_test,
+                    ..options
+                },
+            )
+            .unwrap();
+            assert!(games.insert(id, Game::new(session)).is_none());
+        }
+        assert!(games.contains_key(&authority));
+        Self {
+            authority,
+            games,
+            now: Duration::ZERO,
+            datagrams: Links::new(),
+            reliable: Links::new(),
+        }
+    }
+
+    // Drain in transport order. Omitted routes drop this burst. A retained
+    // packet stays in the network even if its sender later disconnects.
+    fn send<'a>(&mut self, from: ClientId, routes: impl Iterator<Item = &'a str>) {
+        let mut routes = routes
+            .map(|route| {
+                let (mode, id) = route.split_at(1);
+                assert!(matches!(mode, "+" | "=" | ">" | "~" | "?" | "*" | "!"));
+                let to = client(id);
+                assert!(to != from && self.games.contains_key(&to));
+                (to, mode, 0, 0)
+            })
+            .collect::<Vec<_>>();
+
+        while let Some(packet) = self.games.get_mut(&from).unwrap().session.pop_datagram() {
+            let to = packet.destination;
+            let Some((_, mode, count, inputs)) = routes.iter_mut().find(|r| r.0 == to) else {
+                continue;
+            };
+            *count += 1;
+            let (kind, _) = postcard::take_from_bytes::<u32>(&packet.bytes).unwrap();
+            if matches!(kind, 0 | 4) {
+                *inputs += 1;
+            }
+            if *mode == "!" {
+                assert_eq!(kind, 1, "expected receipt");
+            }
+            match *mode {
+                "+" | "=" | "*" => {
+                    let held = self.datagrams.entry((from, to)).or_default();
+                    if *mode == "=" {
+                        held.clear();
+                    }
+                    held.push_back(packet.bytes);
+                }
+                "~" if *count == 1 => (),
+                _ => self.games.get_mut(&to).unwrap().session.receive_datagram(
+                    self.now,
+                    from,
+                    &packet.bytes,
+                ),
+            }
+        }
+        for (to, mode, count, inputs) in routes {
+            match mode {
+                "?" | "*" => assert_eq!(inputs, 0, "unexpected inputs on a flush"),
+                "!" => assert_eq!(count, 1, "missing or repeated receipt"),
+                "~" => assert!(inputs > 1 && count == inputs, "no out-of-order suffix"),
+                _ => assert!(inputs > 0, "missing input burst {from:?} to {to:?}"),
+            }
+        }
+    }
+
+    fn apply(&mut self, action: &str) -> Option<String> {
+        let mut args = action.split(':');
+        let op = args.next().unwrap();
+        let id = client(args.next().unwrap());
+        let game = self.games.get_mut(&id).unwrap();
+        let mut observation = None;
+        match op {
+            "ask" => game.ask(args.next().unwrap().parse().unwrap()),
+            "finish" => game.finish(args.next().unwrap().parse().unwrap()),
+            "delay" => game
+                .session
+                .set_target_input_delay(args.next().unwrap().parse().unwrap())
+                .unwrap(),
+            "kick" => game.session.kick(client(args.next().unwrap())).unwrap(),
+            "leave" => game.session.leave(),
+            "lost" => game.session.connection_lost(client(args.next().unwrap())),
+            "timer" => {
+                let now = Duration::from_millis(args.next().unwrap().parse().unwrap());
+                assert!(now >= self.now);
+                self.now = now;
+                game.session.handle_timeout(now);
+            }
+            "send" => self.send(id, args.by_ref()),
+            "packet" | "drain" => {
+                let to = client(args.next().unwrap());
+                let packets = self.datagrams.get_mut(&(id, to)).expect("missing datagram");
+                assert!(!packets.is_empty());
+                let count = if op == "drain" { packets.len() } else { 1 };
+                for bytes in packets.drain(..count) {
+                    self.games
+                        .get_mut(&to)
+                        .unwrap()
+                        .session
+                        .receive_datagram(self.now, id, &bytes);
+                }
+            }
+            "pop" | "take" => {
+                let to = client(args.next().unwrap());
+                let bytes = game
+                    .session
+                    .pop_reliable(to)
+                    .expect("missing reliable message");
+                if op == "take" {
+                    observation = Some(describe(&bytes));
+                }
+                self.reliable.entry((id, to)).or_default().push_back(bytes);
+            }
+            "receive" => {
+                let to = client(args.next().unwrap());
+                let bytes = self
+                    .reliable
+                    .get_mut(&(id, to))
+                    .unwrap()
+                    .pop_front()
+                    .expect("empty reliable link");
+                self.games
+                    .get_mut(&to)
+                    .unwrap()
+                    .session
+                    .receive_reliable(id, &bytes);
+            }
+            "empty" => assert!(
+                game.session
+                    .pop_reliable(client(args.next().unwrap()))
+                    .is_none(),
+                "unexpected reliable message"
+            ),
+            "quiet" => assert!(game.session.pop_datagram().is_none(), "unexpected datagram"),
+            "unacked" => {
+                observation = Some(
+                    game.session
+                        .network_stats(client(args.next().unwrap()))
+                        .unwrap()
+                        .unacked_inputs
+                        .to_string(),
+                )
+            }
+            "view" => observation = Some(game.view()),
+            "events" => observation = Some(game.events(self.authority)),
+            _ => panic!("unknown action {action}"),
+        }
+        assert!(args.next().is_none(), "extra argument in {action}");
+        observation
+    }
+}
+
+fn client(field: &str) -> ClientId {
+    ClientId(field.parse().unwrap())
+}
+
+fn replay(path: &str, script: &str, expected: &str) {
+    let mut commands = script.split_whitespace();
+    let mut network = Network::new(commands.next().unwrap());
+    let mut observations = vec![];
+    for (i, command) in commands.enumerate() {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| network.apply(command)))
+                .unwrap_or_else(|_| panic!("action {} ({command}) failed on path {path}", i + 1));
+        for game in network.games.values() {
+            assert_eq!(game.session.next_tick().0 as usize, game.issued.len());
+        }
+        if let Some(actual) = result {
+            observations.push((i + 1, command, actual));
+        }
+    }
+
+    assert!(!observations.is_empty());
+    let mut expected = expected.split_whitespace();
+    for (i, command, actual) in observations {
+        assert_eq!(
+            Some(actual.as_str()),
+            expected.next(),
+            "unexpected observations on path {path} at action {i} ({command})"
+        );
+    }
+    assert!(
+        expected.next().is_none(),
+        "missing observations on path {path}"
+    );
+}
+
+// A named row can be replaced by a different, internally consistent test.
+// Pin the reviewed multiset of actions AND observations, excluding labels,
+// whitespace and file order. FNV-1a is a stable change detector, not a MAC.
+fn fingerprint(bytes: impl Iterator<Item = u8>) -> u128 {
+    bytes.fold(0x6c62272e07bb014262b821756295c58d, |hash, byte| {
+        (hash ^ u128::from(byte)).wrapping_mul(0x1000000000000000000013b)
+    })
+}
+
+fn obligation(script: &str, expected: &str) -> u128 {
+    let tokens = script
+        .split_whitespace()
+        .chain(["|"])
+        .chain(expected.split_whitespace());
+    fingerprint(tokens.flat_map(|token| token.bytes().chain([0])))
 }
 
 #[test]
 fn compare_session_histories() {
-    // C sends distinct presses up front. Deliver them separately to A and B.
-    let mut c = Session::new(C, A, [A, B], Options::default()).unwrap();
-    let mut third = [vec![], vec![]];
-    for tick in 0..6 {
-        c.advance_tick(|| Button(2 * tick + 1)).unwrap().unwrap();
-        while let Some(packet) = c.pop_datagram() {
-            third[packet.destination.0 as usize].push(packet.bytes);
-        }
-    }
-
     let Some(path) = env::var_os("GGRSX_TRACES") else {
-        // B confirms C's first press before it hears about C leaving.
-        // A must recover that press before it can remove C at tick one.
-        let (a, b) = replay("afCPAFpdRaArrRrRafPAF", &third);
-        assert_eq!(a.committed, ["110,"]);
-        assert_eq!(b.committed, ["110,", "1-1,"]);
+        // B confirms the press before the loss. A must recover it.
+        replay(
+            "unequal delivery",
+            "0:1200:0:0/1/0:1/1/0:2/8/0
+             ask:2:1 finish:2:0 send:2:+0:+1
+             ask:2:3 finish:2:0 send:2:+0:+1
+             ask:2:5 finish:2:0 send:2:+0:+1
+             ask:2:7 finish:2:0 send:2:+0:+1
+             ask:2:9 finish:2:0 send:2:+0:+1
+             ask:2:11 finish:2:0 send:2:+0:+1
+             ask:0:1 send:0:=1 finish:0:0 packet:2:1 packet:0:1 send:1
+             ask:1:1 send:1:=0 finish:1:0 packet:1:0 send:0
+             lost:0:2 pop:0:1 receive:0:1 ask:0:1 ask:1:1
+             pop:1:0 receive:1:0 pop:1:0 receive:1:0 pop:0:1 receive:0:1
+             pop:1:0 receive:1:0 pop:0:1 receive:0:1 events:0 events:1
+             ask:0:1 send:0:=1 finish:0:0 packet:0:1 ask:1:1 finish:1:0 view:0 view:1",
+            "events:lost2, events:lost2,
+             2:1:1:-:2:0:0=1,1=1,2=1,;0=1,1=0,L2,;:0=1,1=1,2=1,;
+             2:2:2:-:2:0:0=1,1=1,2=1,;0=1,1=1,L2,;:0=1,1=1,2=1,;0=1,1=1,L2,;",
+        );
         return;
     };
 
-    let traces = fs::read_to_string(path).unwrap();
-    let mut paths = std::collections::HashSet::new();
-    for line in traces.lines() {
-        let (path, expected) = line.split_once(' ').unwrap();
-        assert!(paths.insert(path), "duplicate path {path}");
-        if let Some(n) = path.strip_prefix("@plans-") {
-            assert_eq!(planned(Some(n.parse().unwrap())), expected, "{path}");
-            continue;
+    let mut paths = HashSet::new();
+    let mut scripts = HashSet::new();
+    let mut obligations = Vec::new();
+    for line in BufReader::new(File::open(path).unwrap()).lines() {
+        let line = line.unwrap();
+        let (path, trace) = line.trim().split_once(char::is_whitespace).unwrap();
+        assert!(paths.insert(path.to_owned()), "duplicate path {path}");
+        let (script, expected) = trace.split_once('|').unwrap();
+        replay(path, script, expected);
+        obligations.push(obligation(script, expected));
+
+        // Some prefix witnesses also occur in the graph. Count distinct
+        // schedules without retaining hundreds of megabytes of text.
+        let mut hash = DefaultHasher::new();
+        for token in script.split_whitespace() {
+            token.hash(&mut hash);
         }
-        if path == "@target-last" {
-            assert_eq!(target_last(), expected, "{path}");
-            continue;
-        }
-        if path == "@vote-during-recovery" {
-            assert_eq!(vote_during_recovery(), expected, "{path}");
-            continue;
-        }
-        if path == "@overlap" {
-            assert_eq!(planned(None), expected);
-            continue;
-        }
-        if path == "@checksums" {
-            assert_eq!(checksum_backlog(), expected);
-            continue;
-        }
-        if path == "@two" || path == "@two-reversed" {
-            assert_eq!(
-                two_streams(path == "@two"),
-                expected,
-                "simultaneous repairs: {path}"
-            );
-            continue;
-        }
-        if path == "@late-report" || path == "@late-data" {
-            assert_eq!(
-                late_reply(path == "@late-data"),
-                expected,
-                "stale reply: {path}"
-            );
-            continue;
-        }
-        if path == "@window" || path == "@window-reversed" {
-            assert_eq!(
-                full_window(path == "@window"),
-                expected,
-                "delay fill: {path}"
-            );
-            continue;
-        }
-        if matches!(
-            path,
-            "@before" | "@after" | "@competing-before" | "@competing-after"
-        ) {
-            assert_eq!(
-                interruption(path.ends_with("after"), path.starts_with("@competing")),
-                expected,
-                "interrupted transfer: {path}"
-            );
-            continue;
-        }
-        let (a, b) = replay(path, &third);
-        assert_eq!(
-            format!(
-                "{} {}:{}",
-                a.observation(),
-                b.observation(),
-                u8::from(b.stopped)
-            ),
-            expected,
-            "unexpected observations on path {path}"
-        );
+        scripts.insert(hash.finish());
     }
-    assert_eq!(paths.len(), 335_125, "incomplete graph");
-    println!("Compared {} distinct paths", paths.len());
-}
-
-fn replay(path: &str, third: &[Vec<Vec<u8>>; 2]) -> (Observer, Observer) {
-    let (depth, steps) = match path.as_bytes()[0] {
-        b'0' => (1, &path[1..]),
-        b'1' | b'2' => (8, &path[1..]),
-        _ => (1, path),
-    };
-    let mut a = Observer::new(A, B, depth);
-    let mut b = Observer::new(B, A, depth);
-
-    for code in steps.bytes() {
-        if code.is_ascii_uppercase() {
-            b.apply(code.to_ascii_lowercase(), &mut a, &third[1]);
-        } else {
-            a.apply(code, &mut b, &third[0]);
-        }
-    }
-    (a, b)
-}
-
-const D: ClientId = ClientId(2);
-const H: ClientId = ClientId(3);
-
-fn four_clients() -> [Session<Button>; 4] {
-    let ids = [A, B, D, H];
-    ids.map(|id| {
-        Session::new(
-            id,
-            A,
-            ids.into_iter().filter(|&i| i != id),
-            Options::default(),
-        )
-        .unwrap()
-    })
-}
-
-// Each game gets the peer's input. Only one has both lost streams.
-fn two_streams(authority_behind: bool) -> String {
-    let (behind, donor) = if authority_behind { (A, B) } else { (B, A) };
-    let mut sessions = four_clients();
-    for sender in [behind, D, H, donor] {
-        let session = &mut sessions[sender.0 as usize];
-        session
-            .advance_tick(|| Button(sender.0 as u8 + 1))
-            .unwrap()
-            .unwrap();
-
-        while let Some(packet) = sessions[sender.0 as usize].pop_datagram() {
-            if packet.destination == donor || sender == donor && packet.destination == behind {
-                sessions[packet.destination.0 as usize].receive_datagram(
-                    Duration::ZERO,
-                    sender,
-                    &packet.bytes,
-                );
-            }
-        }
-    }
-    assert_eq!(sessions[behind.0 as usize].confirmed_until(), Tick(0));
-    assert_eq!(sessions[donor.0 as usize].confirmed_until(), Tick(1));
-    let [mut a, mut b, _, _] = sessions;
-
-    a.connection_lost(D);
-    a.connection_lost(H);
-    deliver(&mut a, A, &mut b, B);
-    deliver(&mut a, A, &mut b, B);
-    freeze(&mut a);
-    freeze(&mut b);
-    for _ in 0..3 {
-        deliver(&mut b, B, &mut a, A);
-    }
-
-    // Only an upload requires explicit fetch requests.
-    if authority_behind {
-        for _ in 0..2 {
-            deliver(&mut a, A, &mut b, B);
-        }
-    }
-
-    let (source, recipient) = if authority_behind {
-        (&mut b, &mut a)
-    } else {
-        (&mut a, &mut b)
-    };
-    deliver(source, donor, recipient, behind);
-    let first = recipient.inputs_known_until();
-    assert!(recipient.recovering());
-
-    deliver(source, donor, recipient, behind);
-    let second = recipient.inputs_known_until();
-    assert_eq!(recipient.confirmed_until(), Tick(0));
-    assert!(!a.recovering() && b.recovering());
-    deliver(&mut a, A, &mut b, B);
-
-    let mut cutoff = None;
-    for (id, game) in [(A, &mut a), (B, &mut b)] {
-        let batch = game
-            .advance_tick(|| Button(id.0 as u8 + 1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(batch.start, Tick(if id == behind { 0 } else { 1 }));
-        if id == behind {
-            let restored = &batch.steps[0].inputs;
-            assert!(restored.membership_changes.is_empty());
-            assert_eq!(
-                restored
-                    .clients
-                    .iter()
-                    .map(|v| (v.client, v.input.0))
-                    .collect::<Vec<_>>(),
-                [(A, 1), (B, 2), (D, 3), (H, 4)]
-            );
-        }
-
-        let last = batch.steps.last().unwrap();
-        assert_eq!(
-            *cutoff.get_or_insert(last.snapshot_tick.0 - 1),
-            last.snapshot_tick.0 - 1
-        );
-        let removed = &last.inputs;
-        assert_eq!(
-            removed.membership_changes,
-            [MembershipChange::Left(D), MembershipChange::Left(H)]
-        );
-        assert_eq!(
-            removed.clients.iter().map(|v| v.client).collect::<Vec<_>>(),
-            [A, B]
-        );
-        assert_eq!(game.confirmed_until(), Tick(1));
-        assert_eq!(game.next_tick(), Tick(2));
-    }
-    format!("{first}:{second}:{}", cutoff.unwrap())
-}
-
-// A new preparation can overtake B's upload because each direction has
-// its own FIFO. Old replies must neither apply to the new round nor end play.
-fn late_reply(data: bool) -> String {
-    let mut sessions = four_clients();
-    for sender in [A, D, H, B] {
-        sessions[sender.0 as usize]
-            .advance_tick(|| Button(1))
-            .unwrap()
-            .unwrap();
-        while let Some(packet) = sessions[sender.0 as usize].pop_datagram() {
-            if sender != D || (data && packet.destination == B) {
-                sessions[packet.destination.0 as usize].receive_datagram(
-                    Duration::ZERO,
-                    sender,
-                    &packet.bytes,
-                );
-            }
-        }
-    }
-    let [mut a, mut b, _, mut h] = sessions;
-    a.connection_lost(D);
-    deliver(&mut a, A, &mut b, B);
-    freeze(&mut b);
-    freeze(&mut a);
-    if data {
-        deliver(&mut a, A, &mut h, H);
-        freeze(&mut h);
-        for _ in 0..2 {
-            deliver(&mut b, B, &mut a, A);
-        }
-        for _ in 0..2 {
-            deliver(&mut h, H, &mut a, A);
-        }
-        deliver(&mut a, A, &mut b, B);
-    }
-
-    let old: Vec<_> = std::iter::from_fn(|| b.pop_reliable(A)).collect();
-    assert_eq!(old.len(), if data { 1 } else { 2 });
-    a.connection_lost(H);
-    deliver(&mut a, A, &mut b, B);
-    freeze(&mut a);
-    freeze(&mut b);
-    for message in old {
-        a.receive_reliable(B, &message);
-        assert!(a.pop_event().unwrap().is_none());
-        assert!(a.recovering());
-    }
-    let known = a.inputs_known_until();
-
-    while let Some(bytes) = b.pop_reliable(A) {
-        a.receive_reliable(B, &bytes);
-    }
-    if data {
-        deliver(&mut a, A, &mut b, B);
-        deliver(&mut b, B, &mut a, A);
-    }
-    deliver(&mut a, A, &mut b, B);
-    let mut cutoff = None;
-    for game in [&mut a, &mut b] {
-        assert!(!game.recovering());
-        let batch = game.advance_tick(|| Button(1)).unwrap().unwrap();
-        let step = batch
-            .steps
-            .iter()
-            .find(|step| !step.inputs.membership_changes.is_empty())
-            .unwrap();
-        assert_eq!(
-            step.inputs.membership_changes,
-            [MembershipChange::Left(D), MembershipChange::Left(H)]
-        );
-        let tick = step.snapshot_tick.0 - 1;
-        assert_eq!(*cutoff.get_or_insert(tick), tick);
-    }
-    format!("{known}:{}", cutoff.unwrap())
-}
-
-// A fourth machine, H, is the only holder of D's two presses. It loses
-// its connection either during upload or while B is receiving the repair.
-fn interruption(after_commit: bool, competing: bool) -> String {
-    let mut sessions = four_clients();
-    for tick in 0..2 {
-        for sender in [A, B, D, H] {
-            let value = if sender == D { 2 * tick + 1 } else { 1 };
-            sessions[sender.0 as usize]
-                .advance_tick(|| Button(value))
-                .unwrap()
-                .unwrap();
-            while let Some(packet) = sessions[sender.0 as usize].pop_datagram() {
-                if sender != D
-                    || packet.destination == H
-                    || (competing && tick == 0 && packet.destination == B)
-                {
-                    sessions[packet.destination.0 as usize].receive_datagram(
-                        Duration::ZERO,
-                        sender,
-                        &packet.bytes,
-                    );
-                }
-            }
-        }
-    }
-    let [mut a, mut b, _, mut h] = sessions;
+    assert_eq!(paths.len(), 335_137, "incomplete graph");
+    assert_eq!(scripts.len(), 335_118, "missing executable schedules");
+    obligations.sort_unstable();
+    let manifest = fingerprint(obligations.into_iter().flat_map(u128::to_le_bytes));
     assert_eq!(
-        [
-            a.confirmed_until(),
-            b.confirmed_until(),
-            h.confirmed_until()
-        ],
-        [Tick(0), Tick(u32::from(competing)), Tick(2)]
+        manifest, 0xd68177c6cc2d27e9bd9e3e517a655f99_u128,
+        "review the changed trace obligations: {manifest:032x}"
     );
-    a.connection_lost(D);
-    deliver(&mut a, A, &mut b, B);
-    deliver(&mut a, A, &mut h, H);
-    freeze(&mut a);
-    freeze(&mut b);
-    freeze(&mut h);
-    for _ in 0..2 {
-        deliver(&mut b, B, &mut a, A);
-    }
-    for _ in 0..2 {
-        deliver(&mut h, H, &mut a, A);
-    }
-    deliver(&mut a, A, &mut h, H);
-    let snapshot = |a: &Session<Button>, b: &Session<Button>| {
-        format!("{}{}", a.inputs_known_until(), b.inputs_known_until())
-    };
-    deliver(&mut h, H, &mut a, A);
-    let mut observed = vec![snapshot(&a, &b)];
-    // B reports first, and may have D's first press. H is still the
-    // only donor that can supply the entire range. Its final upload
-    // commits D's departure synchronously unless H has already gone.
-    let tail = h.pop_reliable(A).unwrap();
-    if after_commit {
-        a.receive_reliable(H, &tail);
-        observed.push(snapshot(&a, &b));
-        assert!(!a.recovering() && b.recovering());
-        if !competing {
-            deliver(&mut a, A, &mut b, B);
-            observed.push(snapshot(&a, &b));
-        }
-    }
-    a.connection_lost(H);
-    if !after_commit {
-        a.receive_reliable(H, &tail);
-    }
-    observed.push(snapshot(&a, &b));
-    if after_commit {
-        for _ in 0..2 {
-            deliver(&mut a, A, &mut b, B);
-            observed.push(snapshot(&a, &b));
-        }
-        assert!(!b.recovering());
-    }
-    deliver(&mut a, A, &mut b, B);
-    freeze(&mut a);
-    freeze(&mut b);
-    while let Some(bytes) = b.pop_reliable(A) {
-        a.receive_reliable(B, &bytes);
-    }
-    deliver(&mut a, A, &mut b, B);
-    observed.push(snapshot(&a, &b));
-
-    let mut cutoffs = [None, None];
-    for (game, start) in [(&mut a, 0), (&mut b, u32::from(competing))] {
-        assert!(!game.recovering());
-        let batch = game.advance_tick(|| Button(1)).unwrap().unwrap();
-        assert_eq!(batch.start, Tick(start));
-        assert_eq!(batch.steps.len(), 3 - start as usize);
-        assert_eq!(game.confirmed_until(), Tick(2));
-        let mut local = [None, None];
-        for step in &batch.steps {
-            let tick = step.snapshot_tick.0 as usize - 1;
-            for &MembershipChange::Left(id) in &step.inputs.membership_changes {
-                let index = if id == D {
-                    0
-                } else {
-                    assert_eq!(id, H);
-                    1
-                };
-                assert!(local[index].replace(tick).is_none());
-            }
-            assert_eq!(
-                step.inputs
-                    .clients
-                    .iter()
-                    .find(|v| v.client == H)
-                    .map(|v| v.input.0),
-                (tick < usize::from(competing)).then_some(1)
-            );
-            let d = step.inputs.clients.iter().find(|v| v.client == D);
-            if local[0].is_some() {
-                assert!(d.is_none());
-            } else {
-                assert_eq!(d.unwrap().input.0 as usize, 2 * tick + 1);
-            }
-        }
-        if cutoffs[0].is_some() {
-            assert_eq!(local, cutoffs);
-        }
-        cutoffs = local;
-    }
-    observed.push(format!("{}{}", cutoffs[0].unwrap(), cutoffs[1].unwrap()));
-    observed.join(",")
-}
-
-fn deliver(
-    from: &mut Session<Button>,
-    sender: ClientId,
-    to: &mut Session<Button>,
-    receiver: ClientId,
-) {
-    let bytes = from
-        .pop_reliable(receiver)
-        .expect("missing recovery message");
-    to.receive_reliable(sender, &bytes);
-}
-
-fn freeze(game: &mut Session<Button>) {
-    assert!(game.recovering());
-    assert!(
-        game.advance_tick(|| panic!("sampled during recovery"))
-            .unwrap()
-            .is_none()
+    println!(
+        "Compared {} distinct paths ({} distinct scripts)",
+        paths.len(),
+        scripts.len()
     );
-}
-
-fn full_window(authority_behind: bool) -> String {
-    let (behind, donor) = if authority_behind { (A, B) } else { (B, A) };
-    let ids = [A, B, C];
-    let options = Options {
-        max_prediction: 127,
-        ..Options::default()
-    };
-    let mut games =
-        ids.map(|id| Session::new(id, A, ids.into_iter().filter(|&i| i != id), options).unwrap());
-
-    // Return only one acknowledgment. Either missing acknowledgment
-    // must prevent sampling the delay fill and sending new packets.
-    games[2].advance_tick(|| Button(1)).unwrap().unwrap();
-    while let Some(packet) = games[2].pop_datagram() {
-        games[packet.destination.0 as usize].receive_datagram(Duration::ZERO, C, &packet.bytes);
-    }
-
-    let ack = games[donor.0 as usize].pop_datagram().unwrap();
-    games[2].receive_datagram(Duration::ZERO, donor, &ack.bytes);
-    games[2].set_target_input_delay(127).unwrap();
-    assert!(
-        games[2]
-            .advance_tick(|| panic!("sampled before the slow receipt"))
-            .unwrap()
-            .is_none()
-    );
-    assert!(games[2].pop_datagram().is_none());
-    let before = [A, B].map(|id| games[2].network_stats(id).unwrap().unacked_inputs);
-
-    let late = games[behind.0 as usize].pop_datagram().unwrap();
-    games[2].receive_datagram(Duration::ZERO, behind, &late.bytes);
-
-    // Keep the first press as the decoding basis. Send the 127 padded
-    // records and the new press only to the donor.
-    for tick in 0..=128 {
-        for sender in [C, behind, donor] {
-            if sender == C && tick != 1 {
-                continue;
-            }
-            games[sender.0 as usize]
-                .advance_tick(|| Button(if sender == C { 9 } else { 1 }))
-                .unwrap();
-            while let Some(packet) = games[sender.0 as usize].pop_datagram() {
-                if sender != C || packet.destination != behind {
-                    games[packet.destination.0 as usize].receive_datagram(
-                        Duration::ZERO,
-                        sender,
-                        &packet.bytes,
-                    );
-                }
-            }
-        }
-
-        // Deliver C's receipts for the first input in both directions.
-        if tick == 0 {
-            while let Some(packet) = games[2].pop_datagram() {
-                games[packet.destination.0 as usize].receive_datagram(
-                    Duration::ZERO,
-                    C,
-                    &packet.bytes,
-                );
-            }
-        }
-    }
-
-    // C may still have corrections to issue, but cannot collect input 129.
-    games[2]
-        .advance_tick(|| panic!("sampled beyond W"))
-        .unwrap();
-    assert_eq!(games[2].next_tick(), Tick(2));
-    let observed = format!(
-        "{}:{}:{}:{}:{}",
-        before[0],
-        before[1],
-        games[behind.0 as usize].inputs_known_until(),
-        games[donor.0 as usize].confirmed_until(),
-        games[2].network_stats(behind).unwrap().unacked_inputs
-    );
-    let [mut a, mut b, _] = games;
-
-    a.connection_lost(C);
-    deliver(&mut a, A, &mut b, B);
-    freeze(&mut a);
-    freeze(&mut b);
-    for _ in 0..2 {
-        deliver(&mut b, B, &mut a, A);
-    }
-    if authority_behind {
-        deliver(&mut a, A, &mut b, B);
-    }
-
-    let (source, recipient) = if authority_behind {
-        (&mut b, &mut a)
-    } else {
-        (&mut a, &mut b)
-    };
-    for n in 2..=129 {
-        deliver(source, donor, recipient, behind);
-        assert_eq!(recipient.inputs_known_until(), Tick(n));
-        assert_eq!(recipient.confirmed_until(), Tick(1));
-    }
-    deliver(&mut a, A, &mut b, B);
-    assert!(!a.recovering() && !b.recovering());
-
-    let recipient = if authority_behind { &mut a } else { &mut b };
-    let batch = recipient
-        .advance_tick(|| panic!("resampled stalled input"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(batch.start, Tick(1));
-    assert_eq!(batch.steps.len(), 128);
-    for step in batch.steps {
-        let input = &step.inputs.clients[2];
-        assert_eq!(input.client, C);
-        assert_eq!(
-            input.input.0,
-            if step.snapshot_tick == Tick(129) {
-                9
-            } else {
-                7
-            }
-        );
-    }
-    assert_eq!(recipient.confirmed_until(), Tick(129));
-    observed
-}
-
-// D is kicked on authority input 0. It supplies exactly two inputs, even
-// when it stays connected and simulates through the fourth tick.
-fn pending_kick(delay_instruction: bool) -> ([Session<Button>; 4], Vec<Vec<u8>>, u32) {
-    let mut games = four_clients();
-    games[0].kick(D).unwrap();
-    let mut delayed = vec![];
-    let mut supplied = 0;
-    let ticks = if delay_instruction { 2 } else { 4 };
-    for tick in 0..ticks {
-        for id in [D, H, B, A] {
-            let index = id.0 as usize;
-            games[index]
-                .advance_tick(|| {
-                    if id == D {
-                        assert!(tick < 2);
-                        supplied += 1;
-                    }
-                    Button(tick + 1)
-                })
-                .unwrap()
-                .unwrap();
-            while let Some(packet) = games[index].pop_datagram() {
-                if delay_instruction && id == A && packet.destination == D {
-                    delayed.push(packet.bytes);
-                } else {
-                    games[packet.destination.0 as usize].receive_datagram(
-                        Duration::ZERO,
-                        id,
-                        &packet.bytes,
-                    );
-                }
-            }
-        }
-    }
-    (games, delayed, supplied)
-}
-
-fn kick_notices(game: &mut Session<Button>) -> String {
-    let mut notices = String::new();
-    while let Some(event) = game.pop_event().unwrap() {
-        notices.push(match event {
-            Event::Disconnected(H) => 'H',
-            Event::Released {
-                client: D,
-                reason: ggrsx::Departure::Kicked,
-            } => 'D',
-            other => panic!("unexpected event during kick: {other:?}"),
-        });
-    }
-    notices
-}
-
-fn target_last() -> String {
-    let ([mut a, mut b, mut d, mut h], delayed, supplied) = pending_kick(true);
-    assert_eq!(supplied, 2);
-    deliver(&mut b, B, &mut a, A);
-    deliver(&mut h, H, &mut a, A);
-    assert!(d.pop_reliable(A).is_none());
-    let waiting = kick_notices(&mut a);
-    assert!(
-        a.pop_reliable(D).is_none(),
-        "release before D received the kick"
-    );
-
-    for bytes in delayed {
-        d.receive_datagram(Duration::ZERO, A, &bytes);
-    }
-    let informed = kick_notices(&mut a);
-    assert!(a.pop_reliable(D).is_none(), "release before D voted");
-    deliver(&mut d, D, &mut a, A);
-    let voted = kick_notices(&mut a);
-    assert_eq!(voted, "D");
-    for (guest, id) in [(&mut d, D), (&mut b, B), (&mut h, H)] {
-        deliver(&mut a, A, guest, id);
-        assert_eq!(kick_notices(guest), "D");
-    }
-    format!("{}:{}:{}", waiting.len(), informed.len(), voted.len())
-}
-
-fn vote_during_recovery() -> String {
-    let ([mut a, mut b, mut d, mut h], _, supplied) = pending_kick(false);
-    deliver(&mut d, D, &mut a, A);
-    deliver(&mut h, H, &mut a, A);
-    let late = b.pop_reliable(A).unwrap();
-    assert!(kick_notices(&mut a).is_empty());
-    a.connection_lost(H);
-    deliver(&mut a, A, &mut b, B);
-    deliver(&mut a, A, &mut d, D);
-    a.receive_reliable(B, &late);
-    let early = kick_notices(&mut a);
-    assert!(a.pop_reliable(D).is_none(), "release during recovery");
-    for game in [&mut a, &mut b, &mut d] {
-        freeze(game);
-    }
-
-    let frozen = format!(
-        "{}:{}:{}:{}",
-        a.confirmed_until(),
-        b.confirmed_until(),
-        d.confirmed_until(),
-        supplied
-    );
-
-    // Each survivor reports one receipt, then its frozen confirmation.
-    // The last report commits synchronously, before either installation.
-    deliver(&mut b, B, &mut a, A);
-    deliver(&mut b, B, &mut a, A);
-    deliver(&mut d, D, &mut a, A);
-    assert!(a.recovering() && kick_notices(&mut a).is_empty());
-    assert!(a.pop_reliable(B).is_none() && a.pop_reliable(D).is_none());
-    deliver(&mut d, D, &mut a, A);
-    assert!(!a.recovering() && b.recovering() && d.recovering());
-    let authority = kick_notices(&mut a);
-
-    let mut guests = vec![];
-    for (guest, id) in [(&mut b, B), (&mut d, D)] {
-        assert!(guest.recovering());
-        deliver(&mut a, A, guest, id);
-        let mut notices = kick_notices(guest);
-        assert!(!guest.recovering());
-        assert_eq!(notices, "H", "commit must precede release for {id:?}");
-        deliver(&mut a, A, guest, id);
-        notices.push_str(&kick_notices(guest));
-        guests.push(notices);
-    }
-
-    assert!(
-        d.advance_tick(|| panic!("sampled after release"))
-            .unwrap()
-            .is_none()
-    );
-
-    let mut cutoff = None;
-    for game in [&mut a, &mut b] {
-        let batch = game.advance_tick(|| Button(5)).unwrap().unwrap();
-        let final_step = batch.steps.last().unwrap();
-        assert_eq!(
-            final_step.inputs.membership_changes,
-            [MembershipChange::Left(H)]
-        );
-        assert_eq!(
-            final_step
-                .inputs
-                .clients
-                .iter()
-                .map(|v| v.client)
-                .collect::<Vec<_>>(),
-            [A, B]
-        );
-        let tick = final_step.snapshot_tick.0 - 1;
-        assert_eq!(*cutoff.get_or_insert(tick), tick);
-    }
-    format!(
-        "{frozen}:{}:{authority}:{}:{}",
-        early.len(),
-        guests.join(":"),
-        cutoff.unwrap()
-    )
-}
-
-// A assigns D’s leave request to input zero and H’s kick to input one.
-// Track the affected frames on A and B, including speculative versions.
-fn planned(loss: Option<u32>) -> String {
-    let mut sessions = four_clients();
-    sessions[2].leave();
-    let request = sessions[2].pop_reliable(A).unwrap();
-    sessions[0].receive_reliable(D, &request);
-    sessions[0].kick(H).unwrap();
-
-    let mut histories: [Vec<String>; 2] = [vec![], vec![]];
-    let mut delayed: Vec<Vec<u8>> = vec![];
-    let freeze_at = loss.map(|n| n.max(2));
-    for tick in 0..5 {
-        if freeze_at == Some(tick) {
-            recover_plans(&mut sessions, loss.unwrap(), &mut delayed);
-        }
-        for sender in if loss.is_some() {
-            [D, H, B, A]
-        } else {
-            [D, H, A, B]
-        } {
-            if (loss.is_some_and(|n| tick >= n) || loss.is_none() && tick > 3)
-                && (sender == D || sender == H)
-            {
-                continue;
-            }
-            let previous = sessions[sender.0 as usize].confirmed_until();
-            let batch = sessions[sender.0 as usize]
-                .advance_tick(|| {
-                    assert!(
-                        !(sender == D && tick >= 2 || sender == H && tick >= 3),
-                        "sampled after planned removal"
-                    );
-                    Button(sender.0 as u8 + 1 + 4 * tick as u8)
-                })
-                .unwrap()
-                .unwrap();
-            if sender == A || sender == B {
-                assert!(batch.start >= previous);
-                if freeze_at == Some(tick) {
-                    assert_eq!(
-                        batch.start,
-                        if sender == B {
-                            Tick(0)
-                        } else {
-                            Tick(loss.unwrap())
-                        }
-                    );
-                }
-                if loss.is_none() && tick == 4 && sender == B {
-                    assert_eq!(batch.start, Tick(1));
-                }
-                let frames = &mut histories[sender.0 as usize];
-                frames.truncate(batch.start.0 as usize);
-                for step in batch.steps {
-                    assert_eq!(step.snapshot_tick.0 as usize, frames.len() + 1);
-                    let mut text = String::new();
-                    let mut expected = vec![];
-                    for id in [D, H] {
-                        let input = step.inputs.clients.iter().find(|v| v.client == id);
-                        if step
-                            .inputs
-                            .membership_changes
-                            .contains(&MembershipChange::Left(id))
-                        {
-                            assert!(input.is_none());
-                            expected.push(MembershipChange::Left(id));
-                            text.push('L');
-                        } else if let Some(v) = input {
-                            text.push(if v.input.0 == id.0 as u8 + 1 + 4 * frames.len() as u8 {
-                                '+'
-                            } else {
-                                '?'
-                            });
-                        } else {
-                            text.push('-');
-                        }
-                    }
-                    assert_eq!(step.inputs.membership_changes, expected);
-                    frames.push(text);
-                }
-            }
-            while let Some(packet) = sessions[sender.0 as usize].pop_datagram() {
-                // A confirms the longest prefix. B may have missed both
-                // decisions and must recover the lost streams without them.
-                if loss.is_some() && packet.destination == B && (sender == D || sender == H) {
-                    continue;
-                }
-                let late_plan = sender == A
-                    && freeze_at.is_some_and(|end| tick < end)
-                    && !(loss == Some(3) && tick == 0);
-                let late_press = loss.is_none() && sender == D && tick >= 1;
-                if packet.destination == B && (late_plan || late_press) {
-                    delayed.push(packet.bytes);
-                } else if !(loss.is_none() && sender == A && packet.destination == D && tick > 0) {
-                    sessions[packet.destination.0 as usize].receive_datagram(
-                        Duration::ZERO,
-                        sender,
-                        &packet.bytes,
-                    );
-                }
-            }
-        }
-        if loss.is_none() && tick == 3 {
-            release_plans(&mut sessions, &mut delayed);
-        }
-    }
-    for game in &sessions[..2] {
-        assert!(game.confirmed_until() >= Tick(4));
-    }
-    if loss.is_none() {
-        delayed_release(sessions);
-    } else {
-        for game in &mut sessions[..2] {
-            for id in [D, H] {
-                assert!(
-                    matches!(game.pop_event().unwrap(), Some(Event::Disconnected(client)) if client == id)
-                );
-            }
-            assert!(game.pop_event().unwrap().is_none());
-        }
-    }
-    assert_eq!(histories[0][..4], histories[1][..4]);
-    histories[0][..4].concat()
-}
-
-fn recover_plans(sessions: &mut [Session<Button>; 4], frozen: u32, delayed: &mut Vec<Vec<u8>>) {
-    let [a, b, _, _] = sessions;
-    assert_eq!(a.confirmed_until().max(b.confirmed_until()), Tick(frozen));
-    for id in [D, H] {
-        a.connection_lost(id);
-        deliver(a, A, b, B);
-    }
-    freeze(a);
-    freeze(b);
-    while let Some(bytes) = b.pop_reliable(A) {
-        a.receive_reliable(B, &bytes);
-    }
-    while let Some(bytes) = a.pop_reliable(B) {
-        b.receive_reliable(A, &bytes);
-    }
-    assert!(!a.recovering() && !b.recovering());
-    for bytes in delayed.drain(..) {
-        b.receive_datagram(Duration::ZERO, A, &bytes);
-    }
-}
-
-fn release_plans(sessions: &mut [Session<Button>; 4], delayed: &mut Vec<Vec<u8>>) {
-    // D does not know H's plan. B is missing D's last press. Even
-    // after everyone else votes, neither route can close yet.
-    for id in [D, H, B] {
-        while let Some(bytes) = sessions[id.0 as usize].pop_reliable(A) {
-            sessions[0].receive_reliable(id, &bytes);
-        }
-    }
-    assert!(sessions[0].pop_event().unwrap().is_none());
-    assert!(sessions[0].pop_reliable(D).is_none());
-    for bytes in delayed.drain(..) {
-        sessions[1].receive_datagram(Duration::ZERO, D, &bytes);
-    }
-    while let Some(bytes) = sessions[1].pop_reliable(A) {
-        sessions[0].receive_reliable(B, &bytes);
-    }
-    for id in [D, H] {
-        while let Some(bytes) = sessions[0].pop_reliable(id) {
-            sessions[id.0 as usize].receive_reliable(A, &bytes);
-        }
-    }
-    for id in [A, D, H] {
-        check_release(&mut sessions[id.0 as usize], id);
-    }
-}
-
-fn check_release(game: &mut Session<Button>, id: ClientId) {
-    assert!(matches!(
-        game.pop_event().unwrap(),
-        Some(Event::Released {
-            client: D,
-            reason: ggrsx::Departure::Left
-        })
-    ));
-    if id != D {
-        assert!(matches!(
-            game.pop_event().unwrap(),
-            Some(Event::Released {
-                client: H,
-                reason: ggrsx::Departure::Kicked
-            })
-        ));
-    }
-    assert!(game.pop_event().unwrap().is_none());
-}
-
-// Both leavers have shut down. Withhold B's reliable notices for longer
-// than a send window. B must not wait forever for ACKs from D or H.
-fn delayed_release(mut sessions: [Session<Button>; 4]) {
-    for id in [D, H] {
-        sessions[0].connection_lost(id);
-        let game = &mut sessions[id.0 as usize];
-        game.connection_lost(A);
-        assert!(
-            game.advance_tick(|| panic!("sampled after release"))
-                .unwrap()
-                .is_none()
-        );
-    }
-    for tick in 5..140 {
-        let now = Duration::from_millis(16 * tick);
-        for id in [A, B] {
-            let index = id.0 as usize;
-            sessions[index].handle_timeout(now);
-            sessions[index]
-                .advance_tick(|| Button(id.0 as u8 + 1))
-                .unwrap()
-                .unwrap();
-            while let Some(packet) = sessions[index].pop_datagram() {
-                if matches!(packet.destination, A | B) {
-                    sessions[packet.destination.0 as usize].receive_datagram(
-                        now,
-                        id,
-                        &packet.bytes,
-                    );
-                }
-            }
-        }
-    }
-    let [mut a, mut b, _, _] = sessions;
-    assert_eq!(a.confirmed_until(), Tick(139));
-    assert_eq!(b.confirmed_until(), Tick(140));
-    assert!(b.pop_event().unwrap().is_none());
-    deliver(&mut a, A, &mut b, B);
-    deliver(&mut a, A, &mut b, B);
-    check_release(&mut b, B);
 }
 
 #[test]
 fn authority_ends_play_before_releasing_the_guest() {
-    let mut a = Session::<Button>::new(A, A, [B], Options::default()).unwrap();
-    let mut b = Session::<Button>::new(B, A, [A], Options::default()).unwrap();
-    a.kick(B).unwrap();
-    a.advance_tick(|| Button(1)).unwrap();
-    b.receive_datagram(Duration::ZERO, A, &a.pop_datagram().unwrap().bytes);
-    a.leave();
-    deliver(&mut a, A, &mut b, B);
-    for game in [&mut a, &mut b] {
-        assert!(matches!(
-            game.pop_event().unwrap(),
-            Some(Event::SessionEnded)
-        ));
-        assert!(
-            game.advance_tick(|| panic!("sampled after end"))
-                .unwrap()
-                .is_none()
-        );
-    }
-}
-
-fn checksum_backlog() -> String {
-    let options = Options {
-        checksum_interval: std::num::NonZeroU32::new(1),
-        ..Options::default()
-    };
-    let mut games = [
-        Session::new(A, A, [B], options).unwrap(),
-        Session::new(B, A, [A], options).unwrap(),
-    ];
-    for tick in 0..=132 {
-        for id in [A, B] {
-            if tick == 132 && id == B {
-                break;
-            }
-            let game = &mut games[id.0 as usize];
-            let batch = game.advance_tick(|| Button(1)).unwrap().unwrap();
-            for step in batch.steps {
-                if step.needs_checksum {
-                    game.submit_checksum(step.snapshot_tick, id.0 as u128);
-                }
-            }
-            while let Some(packet) = games[id.0 as usize].pop_datagram() {
-                games[packet.destination.0 as usize].receive_datagram(
-                    Duration::ZERO,
-                    id,
-                    &packet.bytes,
-                );
-            }
-        }
-    }
-    let [mut a, mut b] = games;
-    assert_eq!(a.confirmed_until(), Tick(132));
-    assert_eq!(b.confirmed_until(), Tick(132));
-    let mut reports = vec![];
-    while let Some(bytes) = b.pop_reliable(A) {
-        a.receive_reliable(B, &bytes);
-        let Some(Event::Desync {
-            tick,
-            first: (A, 0),
-            second: (B, 1),
-        }) = a.pop_event().unwrap()
-        else {
-            panic!("missing checksum mismatch");
-        };
-        reports.push(tick.to_string());
-    }
-    reports.join(",")
+    replay(
+        "authority shutdown",
+        "0:1200:0:0/8/0:1/8/0 kick:0:1 ask:0:1 send:0:>1 leave:0
+         pop:0:1 receive:0:1 events:0 events:1 finish:0:0 ask:0:1 ask:1:1 view:0 view:1",
+        "events:end, events:end, 1:0:0:-:1:0:0=1,1=0,;: 0:0:0:-:0:0::",
+    );
 }

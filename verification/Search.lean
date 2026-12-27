@@ -1,3 +1,4 @@
+import Trace
 import Plans
 import Window
 import Model
@@ -119,22 +120,61 @@ def legal (old v : View) : Bool :=
     | none => v.completed == v.tip && v.committed.length == v.confirmed
   immutable && committed && actual && retained
 
-def flag (b : Bool) := if b then "1" else "0"
+/-- C plays ahead of both survivors, sending distinct presses. Each link
+    retains its own queue of C packets. -/
+def setup (prediction : Nat) (replay := 0) : Trace.Script := Id.run do
+  let mut s := Trace.start [0, 1, 2] (fun id => if id == 2 then 8 else prediction) (replay := fun id => if id == 1 then replay else 0)
+  for tick in [:6] do
+    s := s.doStep s!"ask:2:{2*tick+1} finish:2:0 send:2:+0:+1"
+  return s
 
-def encode (f : Frame) : String :=
-  flag f.peer ++ (f.third.map toString).getD "-" ++ flag f.left ++ ","
+def showView (v : View) (guest frozen : Bool) : String :=
+  let encode (f : Frame) :=
+    let (a, b) := if guest then (f.peer.toNat, 1) else (1, f.peer.toNat)
+    let c := (f.third.map fun n => s!"2={n},").getD ""
+    let change := if f.left then "L2," else ""
+    s!"0={a},1={b},{c}{change};"
+  Trace.view v.sampled v.known v.confirmed v.pending v.completed frozen
+    (v.history.map encode) (v.committed.map encode)
 
-def opt (x : Option Nat) := (x.map toString).getD "-"
+def inspect (s : Trace.Script) (p : Pair) (distance := 0) :=
+  let boundary := min p.b.confirmed (p.b.tip - distance)
+  let kept := p.b.completed - distance
+  let b := { p.b with
+    confirmed := boundary, committed := p.b.committed.take kept,
+    pending := p.b.pending.map (min kept) }
+  (s.read "view:0" (showView p.a false p.frozenA)).read "view:1" (showView b true p.frozenB)
 
-/-- Only observations available to the application are compared. The two
-    input prefixes are implicit in the actions that delivered them. -/
-def showView (v : View) : String :=
-  let history := String.join (v.history.map encode)
-  let committed := String.join (v.committed.map encode)
-  s!"{v.sampled}:{v.known}:{v.confirmed}:{opt v.pending}:{v.completed}:{flag v.cutoff.isSome}:{history}:{committed}"
+/-- Translate each enabled move, including stuttering deliveries. Poll the
+    acting session before handing the next move to the environment. -/
+def play (s : Trace.Script) (old p : Pair) (code : Char) :=
+  let i := code.isUpper.toNat
+  let j := 1 - i
+  let command := match code.toLower with
+    | 'a' => s!"ask:{i}:1"
+    | 'f' => s!"finish:{i}:0"
+    | 'p' => s!"packet:{j}:{i}"
+    | 'c' => s!"packet:2:{i}"
+    | 'd' => s!"lost:{i}:2"
+    | 'x' => s!"lost:{i}:0"
+    | 'r' => s!"pop:{j}:{i} receive:{j}:{i}"
+    | _ => panic! "invalid move"
+  let departed := old.a.cutoff != p.a.cutoff || old.b.cutoff != p.b.cutoff
+  let events := if p.stopped then "failed," else if departed then "lost2," else ""
+  let sampled := old.a.sampled != p.a.sampled || old.b.sampled != p.b.sampled
+  let route := if sampled then s!":={j}" else ""
+  let next := ((s.doStep command).read s!"events:{i}" ("events:" ++ events)).doStep s!"send:{i}{route}"
+  -- No unrelated control traffic in this game. A Prepare cannot report
+  -- an unfinished worker, even on paths that stop before the next ask.
+  let next := if p.toA.isEmpty then next.doStep "empty:1:0" else next
+  if p.toB.isEmpty then next.doStep "empty:0:1" else next
 
-def observation (p : Pair) :=
-  s!"{showView p.a}:{flag p.frozenA} {showView p.b}:{flag p.frozenB}:{flag p.stopped}"
+def decisionValid (old p : Pair) : Bool :=
+  if old.a.cutoff.isSome then old.a.cutoff == p.a.cutoff
+  else match p.a.cutoff with
+    | none => true
+    | some n => p.readyA && p.report && p.a.third ≥ n &&
+      [old.a, old.b].all (·.confirmed ≤ n) && [old.a, old.b].any (·.confirmed == n)
 
 def check (old p : Pair) (code : Char) (trail : String) : IO Unit := do
   for (v, next) in [(old.a, p.a), (old.b, p.b)] do
@@ -142,22 +182,24 @@ def check (old p : Pair) (code : Char) (trail : String) : IO Unit := do
     if v.cutoff.isSome && v.cutoff != next.cutoff then throw (IO.userError s!"revoked cutoff {trail}")
   if code == 'a' && !correctRestore old.a p.a || code == 'A' && !correctRestore old.b p.b then
     throw (IO.userError s!"wrong restore snapshot {trail}")
-  if old.a.cutoff.isNone && p.a.cutoff.isSome then
-    unless p.readyA && p.report && p.a.cutoff == some old.cut && p.a.third ≥ old.cut do
-      throw (IO.userError s!"premature commitment {trail}")
+  unless decisionValid old p do throw (IO.userError s!"invalid frozen cutoff {trail}")
   if let some n := p.b.cutoff then
     unless p.a.cutoff == some n && p.b.third ≥ n do throw (IO.userError s!"unsafe installation {trail}")
   let common := min p.a.confirmed p.b.confirmed
   if p.a.history.take common != p.b.history.take common then throw (IO.userError s!"disagreement {trail}")
 
-def emit (out : IO.FS.Handle) (old p : Pair) (trail : String) (code : Char) : IO Unit := do
+def emit (out : IO.FS.Handle) (old p : Pair) (trail : String) (code : Char)
+    (s : Trace.Script) : IO Trace.Script := do
   check old p code trail
-  out.putStrLn s!"{trail} {observation p}"
+  let next := play s old p code
+  (inspect next p).write out trail
+  return next
 
 /-- A always samples first. In the first run B receives four more inputs
     from C than A does. In the second run A receives four more than B. -/
 def sixTicks (out : IO.FS.Handle) (behind : Bool) : IO Unit := do
   let mut p : Pair := { a.prediction := 8, b.prediction := 8 }
+  let mut script := setup 8
   let mut path := if behind then "1" else "2"
   let mut sequence := ""
   for i in [:6] do
@@ -168,7 +210,7 @@ def sixTicks (out : IO.FS.Handle) (behind : Bool) : IO Unit := do
   for code in sequence.toList do
     path := path.push code
     let some (_, next) := (p.actions 7).find? (·.1 == code) | throw (IO.userError s!"invalid path {path}")
-    emit out p next path code
+    script ← emit out p next path code script
     p := next
   unless p.a.cutoff == some (if behind then 6 else 5) && p.b.committed.length == 7 do
     throw (IO.userError s!"failed to recover {path}")
@@ -186,7 +228,7 @@ def service (start : Pair) : Bool := Id.run do
         [p.a, p.b].all fun v => (List.range 3).all (confirmedInput v)
     for code in "fFrRcCpPaA".toList do
       if let some (_, next) := (p.actions 4).find? (·.1 == code) then
-        if !legal p.a next.a || !legal p.b next.b then return false
+        if !legal p.a next.a || !legal p.b next.b || !decisionValid p next then return false
         if code == 'a' && !correctRestore p.a next.a || code == 'A' && !correctRestore p.b next.b then
           return false
         p := next
@@ -197,15 +239,33 @@ def service (start : Pair) : Bool := Id.run do
     it without A's input. Both games eventually commit the removal at zero. -/
 def formerDisagreement (out : IO.FS.Handle) : IO Unit := do
   let mut p : Pair := {}
+  let mut script := setup 1
   let mut path := "0"
   for code in "daCARFArrRafPAFpaf".toList do
     path := path.push code
     let some (_, next) := (p.actions 2).find? (·.1 == code) | throw (IO.userError s!"invalid path {path}")
-    emit out p next path code
+    script ← emit out p next path code script
     p := next
   for v in [p.a, p.b] do
     unless v.committed[0]? == some (Frame.mk true none true) do
       throw (IO.userError s!"incompatible commitments: {path}")
+
+/-- B keeps one tick for deliberate replay. Recovery still needs every press
+    it simulated with actual inputs, even those inside the replay window. -/
+def replayWindow (out : IO.FS.Handle) : IO Unit := do
+  let path := "afCPAFpdRaArrRrRafPAF"
+  let mut p : Pair := {}
+  let mut script := setup 1 1
+  for code in path.toList do
+    let some (_, next) := (p.actions 2).find? (·.1 == code) | throw (IO.userError s!"invalid path {path}")
+    check p next code path
+    script := play script p next code
+    script := inspect script next 1
+    p := next
+  unless p.a.cutoff == some 1 && p.b.cutoff == some 1 do
+    throw (IO.userError "lost C's press during replay")
+
+  script.write out s!"@replay-{path}"
 
 def negativeControls : IO Unit := do
   let v : View := {
@@ -219,20 +279,65 @@ def negativeControls : IO Unit := do
   if legal {} { gone with history := [⟨true, none, false⟩] } then
     throw (IO.userError "missed a departure")
 
+  IO.println "Checked valid and invalid press and departure controls"
+
+/-- Deliver a held prefix after another submission. Dropping the second
+    packet must not promote the second sample to an actual input. -/
+def heldPrefix (both : Bool) : Trace.Run Unit := do
+  Trace.advance 0 11
+  Trace.send 0 [] [1]
+  Trace.advance 0 12
+  Trace.send 0 [] (if both then [1] else [])
+  Trace.drain 0 1
+  Trace.advance 1 21
+  Trace.advance 1 22
+  unless (← Trace.game 1).confirmed == (if both then 2 else 1) do
+    throw (IO.userError "held prefix changed in transit")
+
+def directed (out : IO.FS.Handle) : IO Unit := do
+  let four label play := Trace.run out label [0, 1, 2, 3] play
+  for n in [:5] do four s!"@plans-{n}" (Plan.planned (some n) 1)
+  four "@overlap" (Plan.planned none 1)
+  four "@authority-last" (Plan.planned none 0)
+  four "@lagging-leaver" Plan.laggingLeaver
+  Trace.run out "@decision-before" [0, 1, 2] (Plan.delayedDecision .before)
+  Trace.run out "@decision-during" [0, 1, 2] (Plan.delayedDecision .during)
+  Trace.run out "@decision-after" [0, 1, 2] (Plan.delayedDecision .after)
+  four "@decision-unrelated" (Plan.delayedDecision .during 3)
+  four "@target-last" Plan.targetLast
+  four "@vote-during-recovery" (Plan.voteDuringRecovery false)
+  four "@kick-after-commit" (Plan.voteDuringRecovery true)
+  Trace.run out "@checksums" [0, 1] Plan.checksumTrace (checks := true)
+  four "@before" (Recovery.interruption false false)
+  four "@after" (Recovery.interruption true false)
+  four "@competing-before" (Recovery.interruption false true)
+  four "@competing-after" (Recovery.interruption true true)
+  four "@defensive-closed" (Recovery.interruption false false true)
+  four "@defensive-closed-competing" (Recovery.interruption false true true)
+  Trace.run out "@hold-first" [0, 1] (heldPrefix false)
+  Trace.run out "@hold-both" [0, 1] (heldPrefix true)
+  four "@two" (Recovery.twoStreams true)
+  four "@two-reversed" (Recovery.twoStreams false)
+  four "@late-report" (Recovery.lateReply false)
+  four "@late-data" (Recovery.lateReply true)
+  Trace.run out "@window" [0, 1, 2] (windowTrace true) 127 64
+  Trace.run out "@window-reversed" [0, 1, 2] (windowTrace false) 127
+  replayWindow out
+
 def explore (out : IO.FS.Handle) : IO Unit := do
   let mut seen : Std.HashSet Pair := {({} : Pair)}
-  let mut queue : Array (Pair × String) := #[({}, "")]
+  let mut queue : Array (Pair × String × Trace.Script) := #[({}, "", setup 1)]
   let mut cursor := 0
   let mut edges := 0
   let mut corrections := 0
   let mut witnesses : Std.HashMap String String := {}
   while cursor < queue.size do
-    let (p, path) := queue[cursor]!
+    let (p, path, script) := queue[cursor]!
     cursor := cursor + 1
     unless service p do throw (IO.userError s!"failed to recover: {path}")
     for (code, next) in p.actions 2 do
       let trail := path.push code
-      emit out p next trail code
+      let extended ← emit out p next trail code script
       edges := edges + 1
 
       -- Correct the final tick before merging paths. A third sample may
@@ -245,11 +350,11 @@ def explore (out : IO.FS.Handle) : IO Unit := do
         let corrected := if guest then fixed.b else fixed.a
         unless corrected.pending == some 1 && corrected.history[1]? == some (v.frame 1) do
           throw (IO.userError s!"failed to correct tick 1: {trail}")
-        emit out next fixed (trail.push ask) ask
+        let _ ← emit out next fixed (trail.push ask) ask extended
         corrections := corrections + 1
 
       if !next.stopped && !seen.contains next then
-        queue := queue.push (next, trail)
+        queue := queue.push (next, trail, extended)
         seen := seen.insert next
       for (name, reached) in [
           ("prepare while busy", code == 'R' && !p.notified && p.b.pending.isSome),
@@ -264,23 +369,10 @@ def explore (out : IO.FS.Handle) : IO Unit := do
   IO.println s!"{seen.size} game states, {edges} transitions, {corrections} final corrections"
   for (name, path) in witnesses.toList do IO.println s!"{name}: {path}"
   unless witnesses.size == 7 && seen.size == 59568 && edges == 327193 && corrections == 7773 do throw (IO.userError "missing coverage witness")
+  IO.println "Checked all game edges, service continuations and seven witnesses"
   formerDisagreement out
   for behind in [false, true] do sixTicks out behind
-  for n in [:5] do out.putStrLn s!"@plans-{n} {← Plan.recover n}"
-  out.putStrLn s!"@target-last {← Plan.targetLast}"
-  out.putStrLn s!"@vote-during-recovery {← Plan.voteDuringRecovery}"
-  out.putStrLn s!"@overlap {← Plan.overlap}"
-  out.putStrLn s!"@checksums {Plan.checksumTrace}"
-  out.putStrLn s!"@before {← Recovery.interruption false false}"
-  out.putStrLn s!"@after {← Recovery.interruption true false}"
-  out.putStrLn s!"@competing-before {← Recovery.interruption false true}"
-  out.putStrLn s!"@competing-after {← Recovery.interruption true true}"
-  out.putStrLn s!"@two {← Recovery.twoStreams true}"
-  out.putStrLn s!"@two-reversed {← Recovery.twoStreams false}"
-  out.putStrLn s!"@late-report {← Recovery.lateReply false}"
-  out.putStrLn s!"@late-data {← Recovery.lateReply true}"
-  out.putStrLn s!"@window {← windowTrace true}"
-  out.putStrLn s!"@window-reversed {← windowTrace false}"
+  directed out
 
 def main (args : List String) : IO Unit := do
   let [file] := args | throw (IO.userError "expected a trace file path")

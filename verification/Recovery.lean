@@ -1,4 +1,4 @@
-import Std
+import Trace
 
 
 /- A is the authority. B stays connected. H can disappear while the three
@@ -238,80 +238,215 @@ def exploreRecovery : IO Unit := do
   unless examples.size == 6 && seen.size == 15539 && edges == 24515 do
     throw (IO.userError "incomplete recovery search")
 
-def State.follow (s : State) (action : String) : IO State := do
+  IO.println "Checked all recovery edges and six witnesses"
+
+open Trace
+
+private def a := 0
+private def b := 1
+private def h := 2
+private def d := 3
+
+/-- The graph calls the lost stream D and the extra survivor H. In the
+    kick game they exchange roles. Compare even speculative input counts,
+    including those no longer needed after a restart or commitment. -/
+def State.align (s : State) (lost holder : Nat) : Run Unit := do
+  for (id, node) in [(Recovery.a, s.a), (Recovery.b, s.b), (holder, s.holder)] do
+    let g ← game id
+    unless node.received == (⟨g.count lost, g.count holder⟩ : Prefix) &&
+        node.confirmed == g.confirmed do
+      throw (IO.userError s!"recovery prefixes disagree for {id}: {repr node}")
+
+def State.follow (s : State) (action : String) (lost := d) (holder := h) : Run State := do
   let some (_, next) := s.moves.find? (·.1 == action) | throw (IO.userError s!"invalid step: {action}")
   unless next.valid do throw (IO.userError s!"invalid state after {action}")
+  next.align lost holder
   return next
 
-/-- B's transport already accepted a reply when the authority lost H.
-    That reply arrives before the replacement report on B's FIFO. -/
-def lateReply (data : Bool) : IO String := do
-  let a : Node := { received := ⟨0, 1⟩, confirmed := 0 }
-  let b : Node := { received := ⟨data.toNat, 1⟩, confirmed := data.toNat }
-  let mut s := initial a b a
-  for action in ["prepare B", "finish B", "finish A"] do s ← s.follow action
+/-- Enter the recovery graph with the receipts and issued confirmations
+    from the preceding button game, including any predictions. -/
+def snapshot : Run State := do
+  let node (g : Game) : Node := { received := ⟨g.count d, g.count h⟩, confirmed := g.confirmed }
+  for i in [a, b, h] do inspect i
+  return initial (node (← game a)) (node (← game b)) (node (← game h))
+
+def State.walk (s : State) (actions : List String) (lost := d) (holder := h) : Run State :=
+  actions.foldlM (fun v action => v.follow action lost holder) s
+
+def State.applyDecision (s : State) (i : Nat) : Run Unit := do
+  let some stop := (if i == Recovery.a then s.decision else s.installedB)
+    | throw (IO.userError "missing commitment")
+  let losses := match s.round with
+    | .first => [d]
+    | .both => [h, d]
+    | .later => [h]
+  s.align d h
+  install i (losses.map (·, stop))
+  events i
+
+/-- A new round overtakes a reply the transport already accepted. -/
+def lateReply (data : Bool) : Run Unit := do
+  for i in [a, d, h, b] do
+    advance i 1
+    if i == d then send d (if data then [b] else []) else broadcast i
+  let mut s ← snapshot
+  lose d
+  prepare b d
+  freeze [b, a]
+  s ← s.walk ["prepare B", "finish B", "finish A"]
   let mut reply := State.Reply.report
   if data then
-    for action in ["report B", "prepare H", "finish H", "report H"] do s ← s.follow action
-    let upload ← s.follow "fetch D"
-    reply := .data upload.a.received
+    prepare h d
+    freeze [h]
+    report b [d]
+    report h [d]
+    s ← s.walk ["prepare H", "finish H", "report B", "report H"]
+    fetch b d s.target
+    reply := .data { s.a.received with d := s.a.received.d + 1 }
 
-  for action in ["restart", "prepare B"] do s ← s.follow action
-  let delivered := s.receive .first reply
-  if delivered != s then throw (IO.userError "accepted a stale reply")
-  s ← delivered.follow "report B"
-  if data then s ← s.follow "fetch D"
+  if data then takeMessage b a s!"data:1:{d}:{s.a.received.d}"
+  else
+    takeMessage b a s!"receipt:1:{d}:{s.b.received.d}"
+    takeMessage b a s!"frozen:1:{s.b.confirmed}"
+  empty b a
+  lose h
+  s ← s.follow "restart"
+  prepare b h
+  freeze [a, b]
+  s ← s.follow "prepare B"
+  if !data then
+    -- The old receipt alone cannot complete a report. Treat it as a
+    -- stutter, then check both replacement receipts on the new FIFO.
+    act s!"receive:{b}:{a}"
+    inspect a
+    events a
+  act s!"receive:{b}:{a}"
+  if s.b.reported || s.receive .first reply != s then throw (IO.userError "accepted a stale reply")
+  inspect a
+  events a
+
+  report b [h, d]
+  empty b a
+  s ← s.follow "report B"
+  if data then
+    fetch b d s.target
+    repair b a d
+    s ← s.follow "fetch D"
   s ← s.follow "commit"
+  s.applyDecision a
+  commitMessage b s.decision.get!
   s ← s.follow "install B"
-  let some n := s.installedB | throw (IO.userError "missing replacement commit")
-  return s!"{delivered.a.received.d}:{n}"
+  s.applyDecision b
+  for i in [a, b] do advance i 1
 
-/-- The lagging survivor needs both streams. The first upload cannot
-    trigger a commit, and the first download cannot trigger installation. -/
-def twoStreams (authorityBehind : Bool) : IO String := do
-  let behind : Node := { received := ⟨0, 0⟩, confirmed := 0 }
-  let donor : Node := { received := ⟨1, 1⟩, confirmed := 1 }
-  let (a, b) := if authorityBehind then (behind, donor) else (donor, behind)
-  let mut s := initial a b behind
-  for action in ["restart", "prepare B", "finish B", "finish A", "report B"] do
-    s ← s.follow action
+/-- One message per missing stream, in client order. The first cannot
+    trigger commitment on upload or installation on download. -/
+def twoStreams (authorityBehind : Bool) : Run Unit := do
+  let (behind, donor) := if authorityBehind then (a, b) else (b, a)
+  for i in [behind, d, h, donor] do
+    advance i (i+1)
+    send i [if i == donor then behind else donor]
+  let mut s ← snapshot
+  unless (← game donor).confirmed == 1 && (← game behind).confirmed == 0 do
+    throw (IO.userError "expected exactly one donor")
+  lose d
+  lose h
+  s ← s.follow "restart"
+  prepare b d
+  prepare b h
+  freeze [a, b]
+  report b [h, d]
+  s ← s.walk ["prepare B", "finish A", "finish B", "report B"]
+  if authorityBehind then
+    for source in [h, d] do fetch b source s.target
+  else
+    s ← s.follow "commit"
+    s.applyDecision a
 
-  if !authorityBehind then s ← s.follow "commit"
-  let known (state : State) :=
-    let p := if authorityBehind then state.a.received else state.b.received
-    min p.d p.h
-  s ← s.follow (if authorityBehind then "fetch D" else "repair B:D")
-  let first := known s
-  s ← s.follow (if authorityBehind then "fetch H" else "repair B:H")
-  if authorityBehind then s ← s.follow "commit"
+  for (id, name) in [(h, "H"), (d, "D")] do
+    repair donor behind id
+    s ← s.follow ((if authorityBehind then "fetch " else "repair B:") ++ name)
+    if id == h && (if authorityBehind then s.decision else s.installedB).isSome then
+      throw (IO.userError "resumed after just one stream")
+    if id == d && authorityBehind then
+      s ← s.follow "commit"
+      s.applyDecision a
+    inspect behind
+  inspect a
+  inspect b
+  commitMessage b s.decision.get!
   s ← s.follow "install B"
-  let some n := s.installedB | throw (IO.userError "missing joint decision")
-  return s!"{first}:{known s}:{n}"
+  s.applyDecision b
+  for i in [a, b] do advance i (i+1)
 
-/-- H alone confirms two D presses. Compare the authority's and B's
-    visible input boundaries during transfer, then both departure ticks. -/
-def interruption (afterCommit competing : Bool) : IO String := do
-  let survivor : Node := { received := ⟨0, 2⟩, confirmed := 0 }
-  let b : Node := { received := ⟨competing.toNat, 2⟩, confirmed := competing.toNat }
-  let mut s := initial survivor b { received := ⟨2, 2⟩, confirmed := 2 }
-  let mut script := ["prepare B", "prepare H", "finish A", "finish B", "report B",
-    "finish H", "report H", "fetch D"]
+/-- H alone confirms two D presses. B reports first and may have one
+    press. Lose H on either side of its final upload. -/
+def interruption (afterCommit competing : Bool) (probeClosed := false) : Run Unit := do
+  for tick in [:2] do
+    for i in [a, b, d, h] do
+      advance i (if i == d then 2*tick+1 else 1)
+      if i == d then send i (if competing && tick == 0 then [h, b] else [h])
+      else broadcast i
+  let mut s ← snapshot
+  unless [s.a.confirmed, s.b.confirmed, s.holder.confirmed] == [0, competing.toNat, 2] do
+    throw (IO.userError "unexpected donor confirmations")
+  lose d
+  prepare b d
+  prepare h d
+  freeze [a, b, h]
+  report b [d]
+  report h [d]
+  s ← s.walk ["prepare B", "prepare H", "finish A", "finish B", "finish H", "report B", "report H"]
+  unless s.b.received.d < s.target do throw (IO.userError "expected one complete donor")
+  fetch h d s.target
+  repair h a d
+  s ← s.follow "fetch D"
+  inspect a
+  inspect b
+  takeMessage h a s!"data:1:{d}:{s.a.received.d}"
   if afterCommit then
-    script := script ++ ["fetch D", "commit"]
-    if !competing then script := script ++ ["repair B:D"]
-    script := script ++ ["lose H", "repair B:D", "install B", "next"]
-  else script := script ++ ["restart"]
-  script := script ++ ["prepare B", "report B", "commit", "install B"]
+    act s!"receive:{h}:{a}"
+    accept a d ((← game a).count d + 1)
+    s ← s.walk ["fetch D", "commit"]
+    s.applyDecision a
+    inspect b
+    if !competing then
+      repair a b d
+      s ← s.follow "repair B:D"
+      inspect a
+      inspect b
 
-  let mut observations := []
-  for action in script do
-    s ← s.follow action
-    if ["fetch D", "repair B:D", "restart", "lose H", "install B"].contains action then
-      let a := if s.dCut.isSome then 2 else s.a.received.d
-      let b := if s.installedB.isSome || s.prior.isSome then 2 else s.b.received.d
-      observations := s!"{a}{b}" :: observations
-  let some d := s.dCut | throw (IO.userError "missing D cutoff")
-  let some h := s.installedB | throw (IO.userError "missing H cutoff")
-  return String.intercalate "," (observations.reverse ++ [s!"{d}{h}"])
+  lose h
+  if afterCommit then s ← s.follow "lose H"
+  else
+    s ← s.follow "restart"
+    -- Legal runs discard the final upload at EOF. The separate defensive
+    -- probe checks that even misrouted late bytes cannot change the round.
+    if probeClosed then act s!"receive:{h}:{a}"
+  inspect a
+  inspect b
+  if afterCommit then
+    repair a b d
+    s ← s.follow "repair B:D"
+    inspect a
+    inspect b
+    commitMessage b s.decision.get!
+    s ← s.follow "install B"
+    s.applyDecision b
+    inspect a
+    s ← s.follow "next"
+
+  prepare b h
+  freeze [a, b]
+  report b (if afterCommit then [h] else [h, d])
+  empty b a
+  s ← s.walk ["prepare B", "report B", "commit"]
+  s.applyDecision a
+  commitMessage b s.decision.get!
+  s ← s.follow "install B"
+  s.applyDecision b
+  for i in [a, b] do
+    inspect i
+    advance i 1
 
 end Recovery

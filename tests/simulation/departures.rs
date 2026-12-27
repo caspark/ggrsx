@@ -4,10 +4,13 @@
 use super::{model::Controls, scenario::IDS};
 use ggrsx::{
     AdvanceError, ClientId, ClientInput, Event, MembershipChange, Options, Session, SessionFailure,
-    Tick, TickInputs,
+    SyncTest, Tick, TickInputs,
 };
 use hegel::{TestCase, generators as gs};
-use std::time::Duration;
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 fn sessions<const N: usize>(ids: [ClientId; N], options: Options) -> [Session<Controls>; N] {
     ids.map(|id| {
@@ -68,9 +71,18 @@ fn send_to(
 fn resume(
     [host, guest]: [&mut Session<Controls>; 2],
     guest_id: ClientId,
+    departures: &[ClientId],
     expected: impl Fn(u32) -> TickInputs<Controls>,
 ) {
     let a = IDS[0];
+    for session in [&mut *host, &mut *guest] {
+        for &lost in departures {
+            assert!(
+                matches!(session.pop_event().unwrap(), Some(Event::Disconnected(client)) if client == lost)
+            );
+        }
+        assert!(session.pop_event().unwrap().is_none());
+    }
     let goal = Tick(host.next_tick().max(guest.next_tick()).0 + 129);
     // In lockstep the first call samples and the second can advance.
     for _ in 0..2 * (goal.0 + 1) {
@@ -95,9 +107,7 @@ fn resume(
     }
     for session in [host, guest] {
         assert!(session.confirmed_until() >= goal);
-        while let Some(event) = session.pop_event().unwrap() {
-            assert!(matches!(event, Event::Disconnected(_)));
-        }
+        assert!(session.pop_event().unwrap().is_none());
     }
 }
 
@@ -163,6 +173,7 @@ fn recover_prefix(count: u32, received: u32, lagging: usize, delay: u32) {
     };
     let mut late = None;
     let mut held = false;
+    let mut histories = [Vec::new(), Vec::new()];
     let mut survivors = [&mut first, &mut second];
     for observer in &mut survivors {
         observer.set_target_input_delay(delay).unwrap();
@@ -195,7 +206,9 @@ fn recover_prefix(count: u32, received: u32, lagging: usize, delay: u32) {
             }
         }
         for i in 0..2 {
-            survivors[i].advance_tick(Controls::default).unwrap();
+            if let Some(batch) = survivors[i].advance_tick(Controls::default).unwrap() {
+                record(&mut histories[i], batch);
+            }
             while let Some(packet) = survivors[i].pop_datagram() {
                 if packet.destination == c {
                     leaving.receive_datagram(Duration::ZERO, IDS[i], &packet.bytes);
@@ -210,7 +223,9 @@ fn recover_prefix(count: u32, received: u32, lagging: usize, delay: u32) {
     }
     let far = 1 - lagging;
     // Even if A sampled before B, this last call can confirm tick count-1.
-    survivors[far].advance_tick(Controls::default).unwrap();
+    if let Some(batch) = survivors[far].advance_tick(Controls::default).unwrap() {
+        record(&mut histories[far], batch);
+    }
     assert_eq!(survivors[far].confirmed_until(), Tick(count));
     assert!(survivors[lagging].confirmed_until() <= Tick(received));
     let floor = survivors[lagging].confirmed_until();
@@ -247,35 +262,39 @@ fn recover_prefix(count: u32, received: u32, lagging: usize, delay: u32) {
         }
     );
 
-    for session in [&mut first, &mut second] {
-        assert!(!session.recovering());
-        assert!(matches!(session.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == c));
-        assert!(session.pop_event().unwrap().is_none());
-    }
-    let behind = if lagging == 0 {
-        &mut first
-    } else {
-        &mut second
-    };
-    if tip > Tick(received) {
-        let batch = behind.advance_tick(Controls::default).unwrap().unwrap();
-        assert!(batch.start >= floor && batch.start <= Tick(received));
-        for step in batch.steps {
-            let tick = step.snapshot_tick.0 - 1;
-            if tick < count {
-                assert_eq!(step.inputs.clients[2].input, command(tick));
-            } else {
-                assert_eq!(step.inputs.membership_changes, [MembershipChange::Left(c)]);
-            }
-        }
-    }
-    resume([&mut first, &mut second], b, |n| {
+    let history = |n| {
         let mut roster = vec![(b, numbered(0)), (a, numbered(0))];
         if n < count {
             roster.push((c, command(n)));
         }
         expected(&roster, (n == count).then_some(c).as_slice())
-    });
+    };
+    for (i, session) in [&mut first, &mut second].into_iter().enumerate() {
+        assert!(!session.recovering());
+        for n in 0..session.confirmed_until().0 {
+            assert_eq!(histories[i][n as usize], history(n));
+        }
+        let batch = session.advance_tick(Controls::default).unwrap().unwrap();
+        if i == lagging && tip > Tick(received) {
+            assert!(batch.start >= floor && batch.start <= Tick(received));
+        }
+        record(&mut histories[i], batch);
+        assert_eq!(histories[i].len(), session.next_tick().0 as usize);
+        assert!(session.confirmed_until() >= Tick(count));
+        for (n, inputs) in histories[i].iter().enumerate() {
+            assert_eq!(*inputs, history(n as u32));
+        }
+    }
+    resume([&mut first, &mut second], b, &[c], history);
+}
+
+fn record(history: &mut Vec<TickInputs<Controls>>, batch: ggrsx::SimulationBatch<Controls>) {
+    assert!(batch.start.0 as usize <= history.len());
+    history.truncate(batch.start.0 as usize);
+    for step in batch.steps {
+        history.push(step.inputs);
+        assert_eq!(step.snapshot_tick.0 as usize, history.len());
+    }
 }
 
 #[test]
@@ -350,6 +369,70 @@ fn simultaneous_losses_correct_both_predictions_in_id_order() {
 }
 
 #[test]
+fn recovery_preserves_an_unsent_checksum() {
+    let [a, b, c] = IDS;
+    let mut games = sessions(
+        IDS,
+        Options {
+            max_prediction: 0,
+            checksum_interval: Some(NonZeroU32::MIN),
+            sync_test: SyncTest::Replay {
+                distance: NonZeroU16::new(4).unwrap(),
+                verify: true,
+            },
+            ..Options::default()
+        },
+    );
+
+    for game in &mut games {
+        assert!(game.advance_tick(Controls::default).unwrap().is_none());
+    }
+    for (i, sender) in IDS.into_iter().enumerate() {
+        while let Some(packet) = games[i].pop_datagram() {
+            let dest = IDS.iter().position(|&id| id == packet.destination).unwrap();
+            games[dest].receive_datagram(Duration::ZERO, sender, &packet.bytes);
+        }
+    }
+
+    // B queues its report for snapshot one, but the writer is blocked when C leaves.
+    let [mut host, mut guest, _] = games;
+    for (session, checksum) in [(&mut host, 41), (&mut guest, 42)] {
+        session.advance_tick(|| unreachable!()).unwrap().unwrap();
+        session.submit_checksum(Tick(1), checksum);
+        assert!(session.advance_tick(Controls::default).unwrap().is_none());
+        assert_eq!(session.confirmed_until(), Tick::ZERO);
+    }
+
+    host.connection_lost(c);
+    deliver(&mut host, a, &mut guest, b);
+    freeze(&mut host);
+    freeze(&mut guest);
+    deliver(&mut guest, b, &mut host, a);
+    deliver(&mut host, a, &mut guest, b);
+
+    // Recovery messages take priority. The comparison follows the decision.
+    assert!(matches!(host.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == c));
+    let Some(Event::Desync {
+        tick,
+        first,
+        second,
+    }) = host.pop_event().unwrap()
+    else {
+        panic!("missing B's queued disagreement");
+    };
+    assert_eq!((tick, first, second), (Tick(1), (a, 41), (b, 42)));
+    assert!(host.pop_event().unwrap().is_none());
+
+    // Both machines can still use the inputs sampled before the freeze.
+    send_to(&mut guest, b, &mut host, a);
+    send_to(&mut host, a, &mut guest, b);
+    for session in [&mut host, &mut guest] {
+        session.advance_tick(|| unreachable!()).unwrap().unwrap();
+        assert_eq!(session.next_tick(), Tick(2));
+    }
+}
+
+#[test]
 fn checksums_from_a_lost_guest_do_not_poison_the_new_history() {
     // C published snapshot 28 before it disappeared. The two survivors
     // only confirmed through 27, so snapshot 28 now has a different roster.
@@ -387,11 +470,11 @@ fn reliable_freeze_and_resume_with_delayed_workers() {
     assert!(observed.departure_corrections > 0);
 
     // With delay, C assigned through 72, but the survivors only confirmed
-    // through 40 and 46. Never extend the departure to the assignment tip.
+    // through 40 and 42. Never extend the departure to the assignment tip.
     scenario.changes.fill(32);
     let delayed = super::simulate(&scenario);
     assert!(delayed.unequal_freeze);
-    assert_eq!(delayed.cutoff, Some(46));
+    assert_eq!(delayed.cutoff, Some(42));
 }
 
 // B is the only recipient of D's shots. Lose B during the transfer to A or
@@ -401,7 +484,11 @@ fn reliable_freeze_and_resume_with_delayed_workers() {
 fn losing_the_only_donor_cannot_reopen_a_commit(tc: TestCase) {
     let count = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
     let transferred = tc.draw(gs::integers::<u32>().max_value(count));
-    let forwarded = tc.draw(gs::integers::<u32>().max_value(count + 1));
+    let forwarded = if transferred == count {
+        tc.draw(gs::integers::<u32>().max_value(count + 1))
+    } else {
+        0
+    };
     donor_loss(count, transferred, forwarded);
 }
 
@@ -489,7 +576,6 @@ fn donor_loss(count: u32, transferred: u32, forwarded: u32) {
     }
 
     host.connection_lost(b);
-    deliver(&mut donor, b, &mut host, a);
     deliver(&mut host, a, &mut survivor, c);
     freeze(&mut host);
     freeze(&mut survivor);
@@ -525,7 +611,8 @@ fn donor_loss(count: u32, transferred: u32, forwarded: u32) {
             assert_eq!(step.inputs, history(step.snapshot_tick.0 - 1));
         }
     }
-    resume([&mut host, &mut survivor], c, history);
+    let notices = if committed { [d, b] } else { [b, d] };
+    resume([&mut host, &mut survivor], c, &notices, history);
 }
 
 #[test]
@@ -564,38 +651,56 @@ fn neither_worker_can_be_skipped_at_the_barrier() {
         let [mut host, mut guest, _] = sessions(
             IDS,
             Options {
-                checksum_interval: std::num::NonZeroU32::new(1),
+                checksum_interval: Some(NonZeroU32::MIN),
+                sync_test: SyncTest::Replay {
+                    distance: NonZeroU16::MIN,
+                    verify: true,
+                },
                 ..Options::default()
             },
         );
+
         for session in [&mut host, &mut guest] {
+            session.advance_tick(Controls::default).unwrap().unwrap();
+            session.submit_checksum(Tick(1), 7);
+
             let work = session.advance_tick(Controls::default).unwrap().unwrap();
-            assert!(work.steps[0].needs_checksum);
+            assert_eq!(work.start, Tick::ZERO);
+            assert_eq!(work.steps.len(), 2);
+            assert!(work.steps.iter().all(|step| step.needs_checksum));
         }
+
         host.connection_lost(c);
         deliver(&mut host, a, &mut guest, b);
 
         for (id, session) in [(a, &mut host), (b, &mut guest)] {
+            // The new result is ready, but the old checksum for snapshot 1
+            // cannot stand in for the worker's replay of that snapshot.
+            session.submit_checksum(Tick(2), 8);
             if id == busy {
                 assert_eq!(
                     session.advance_tick(|| unreachable!()).unwrap_err(),
                     AdvanceError::MissingChecksum(Tick(1))
                 );
+                assert!(session.recovering());
             } else {
-                session.submit_checksum(Tick(1), 0);
+                session.submit_checksum(Tick(1), 7);
                 freeze(session);
             }
         }
+
         deliver(&mut guest, b, &mut host, a);
         assert!(host.recovering());
         assert!(host.pop_reliable(b).is_none());
 
         let last = if busy == a { &mut host } else { &mut guest };
-        last.submit_checksum(Tick(1), 0);
+        last.submit_checksum(Tick(1), 7);
         freeze(last);
         deliver(&mut guest, b, &mut host, a);
         deliver(&mut host, a, &mut guest, b);
-        resume([&mut host, &mut guest], b, |n| {
+
+        // Neither worker had C's inputs. Both must correct from tick zero.
+        resume([&mut host, &mut guest], b, &[c], |n| {
             expected(
                 &[(b, numbered(0)), (a, numbered(0))],
                 (n == 0).then_some(c).as_slice(),
@@ -635,7 +740,7 @@ fn lockstep_keeps_the_sample_collected_before_recovery() {
             expected(&[(b, numbered(9)), (a, numbered(9))], &[c])
         );
     }
-    resume([&mut host, &mut guest], b, |_| {
+    resume([&mut host, &mut guest], b, &[c], |_| {
         expected(&[(b, numbered(0)), (a, numbered(0))], &[])
     });
 }
@@ -711,7 +816,7 @@ fn overlapping_losses_transfer_both_streams() {
             assert_eq!(corrected.steps[0].inputs, actual);
             let pair = [(b, numbered(0)), (a, numbered(0))];
             assert_eq!(corrected.steps[1].inputs, expected(&pair, &[d, c]));
-            resume([&mut host, &mut guest], b, |n| {
+            resume([&mut host, &mut guest], b, &[d, c], |n| {
                 let left = [d, c];
                 expected(&pair, if n == 1 { &left } else { &[] })
             });
@@ -766,4 +871,76 @@ fn the_authority_hears_about_a_broken_route_until_the_last_input_arrives() {
     assert!(
         matches!(host.pop_event().unwrap(), Some(Event::Released { client, .. }) if client == c)
     );
+}
+
+#[test]
+fn verified_replay_compares_only_unchanged_history_across_recovery() {
+    let [host, guest, _] = IDS;
+    for (actual, repeated) in [(true, 5), (true, 6), (false, 6)] {
+        let [mut a, mut b] = sessions(
+            [host, guest],
+            Options {
+                sync_test: SyncTest::Replay {
+                    distance: NonZeroU16::MIN,
+                    verify: true,
+                },
+                ..Options::default()
+            },
+        );
+        b.advance_tick(|| numbered(9)).unwrap().unwrap();
+        if actual {
+            send_to(&mut b, guest, &mut a, host);
+        }
+        let batch = a.advance_tick(Controls::default).unwrap().unwrap();
+        let original = &batch.steps[0].inputs;
+        assert_eq!(
+            original.clients[0].input,
+            numbered(if actual { 9 } else { 0 })
+        );
+        a.submit_checksum(Tick(1), 5);
+        a.connection_lost(guest);
+        freeze(&mut a);
+        assert!(matches!(a.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == guest));
+
+        let replay = a.advance_tick(Controls::default).unwrap().unwrap();
+        assert_eq!(replay.start, Tick::ZERO);
+        assert_eq!(replay.steps.len(), 2);
+        assert_eq!(replay.steps[0].inputs == *original, actual);
+        assert_eq!(
+            replay.steps[usize::from(actual)].inputs,
+            expected(&[(host, numbered(0))], &[guest])
+        );
+        a.submit_checksum(Tick(1), repeated);
+        a.submit_checksum(Tick(2), 7);
+        if actual && repeated != 5 {
+            assert!(
+                matches!(a.pop_event().unwrap(), Some(Event::Desync {tick: Tick(1), first: (x,5), second: (y,6)}) if x == host && y == host)
+            );
+        }
+        assert!(a.pop_event().unwrap().is_none());
+    }
+}
+
+// Deliberately violate the transport contract: an application must discard
+// buffered replies from a closed connection, but they cannot revive a donor.
+#[test]
+fn defensive_late_donor_reply_after_eof_is_ignored() {
+    let [a, b, c] = IDS;
+    let [mut host, mut donor, _] = sessions(IDS, Options::default());
+    host.connection_lost(c);
+    deliver(&mut host, a, &mut donor, b);
+    freeze(&mut donor);
+    let replies = std::iter::from_fn(|| donor.pop_reliable(a)).collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2);
+    host.connection_lost(b);
+    for reply in replies {
+        host.receive_reliable(b, &reply);
+        assert!(host.recovering());
+        assert!(host.pop_event().unwrap().is_none());
+    }
+    freeze(&mut host);
+    for lost in [b, c] {
+        assert!(matches!(host.pop_event().unwrap(), Some(Event::Disconnected(id)) if id == lost));
+    }
+    assert!(host.pop_event().unwrap().is_none());
 }

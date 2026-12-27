@@ -71,18 +71,37 @@ fn malformed_suffix_does_not_consume_ack_or_baseline() {
 }
 
 #[test]
+fn malformed_runs_are_rejected_before_buffering() {
+    let mut s = new();
+    let mut packet = inputs(1, 0, &[1, 2]);
+    packet.extend_from_slice(&[1, 0xff]);
+    s.receive_datagram(Duration::ZERO, B, &packet);
+    assert!(!s.peers[&B].rx.has_pending(Tick(1)));
+    assert!(s.pop_datagram().is_none());
+
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4]));
+    assert_eq!(s.streams[&B].until, Tick(1));
+    s.receive_datagram(Duration::ZERO, B, &inputs(1, 0, &[1, 2]));
+    assert_eq!(s.streams[&B].actual[&Tick(2)], Byte(7));
+}
+
+#[test]
 fn held_suffix_is_atomic_and_retryable() {
     let mut s = new();
     let good = inputs(1, 0, &[1, 2]);
 
+    // A valid literal run expands to two bytes. Only decoding against the
+    // missing predecessor reveals a trailing byte after the Byte input.
     let mut held = good.clone();
-    held.extend_from_slice(&[1, 0xff]);
+    held.extend_from_slice(&[3, 4, 67, 66]);
     s.receive_datagram(Duration::ZERO, B, &held);
-
+    assert!(s.peers[&B].rx.has_pending(Tick(1)));
     assert!(s.pop_datagram().is_none());
-    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4]));
 
+    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4]));
+    assert!(!s.peers[&B].rx.has_pending(Tick(1)));
     assert_eq!(s.streams[&B].until, Tick(1));
+    assert!(!s.streams[&B].actual.contains_key(&Tick(1)));
     s.receive_datagram(Duration::ZERO, B, &good);
 
     assert_eq!(s.streams[&B].actual[&Tick(2)], Byte(7));

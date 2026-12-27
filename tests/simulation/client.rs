@@ -1,10 +1,10 @@
 use super::{
     Coverage,
-    link::Network,
+    link::{Message, Network, Packet, Prefix},
     model::{Controls, Reference, World},
     scenario::{IDS, Scenario, choice},
 };
-use ggrsx::{AdvanceError, Event, Session, SimulationBatch, Tick, TickInputs};
+use ggrsx::{Event, Session, SimulationBatch, Tick, TickInputs};
 use std::{collections::VecDeque, time::Duration};
 
 struct Snapshot {
@@ -103,8 +103,7 @@ pub struct Client {
     pub settled: Tick,
     /// Completed history at the first worker barrier, before any transfer.
     pub frozen: Option<u32>,
-    /// A receipt we emitted proves we had already accepted these inputs.
-    received: [u32; 3],
+    received: [Prefix; 3],
     /// Only an actual change to outstanding work counts as an invalidation.
     invalidated: bool,
     blocked: bool,
@@ -138,7 +137,7 @@ impl Client {
             departed: false,
             settled: Tick::ZERO,
             frozen: None,
-            received: [0; 3],
+            received: Default::default(),
             invalidated: false,
             blocked: false,
         }
@@ -171,19 +170,36 @@ impl Client {
         (self.session.next_tick(), self.session.confirmed_until())
     }
 
-    pub fn receive(&mut self, time: u64, source: usize, bytes: &[u8]) {
+    pub fn receive(&mut self, time: u64, packet: &Packet, reference: &Reference) {
         let before = self.boundaries();
+        let source = packet.source;
+        if let Message::Inputs { start, end, .. } = packet.message
+            && !(source == 2 && (self.departed || self.session.recovering()))
+        {
+            let old = self.accepted(source);
+            self.received[source].deliver(before.0.0, start, end);
+            self.check_invalidation(source, old, reference);
+        }
         self.session
-            .receive_datagram(self.now(time), IDS[source], bytes);
+            .receive_datagram(self.now(time), IDS[source], &packet.bytes);
         assert_eq!(self.boundaries(), before, "receipt moved the game clock");
     }
 
-    pub fn note_receipt(&mut self, source: usize, end: u32, reference: &Reference) {
-        assert!(end >= self.received[source]);
+    pub fn accepted(&self, source: usize) -> u32 {
+        self.received[source].end
+    }
+
+    pub fn repair(&mut self, source: usize, tick: u32, reference: &Reference) {
+        assert_eq!(self.accepted(source), tick);
+        self.received[source].end += 1;
+        self.check_invalidation(source, tick, reference);
+    }
+
+    fn check_invalidation(&mut self, source: usize, old: u32, reference: &Reference) {
         if let Some(work) = &self.work {
             for step in &work.batch.steps {
                 let tick = step.snapshot_tick.0 - 1;
-                if (self.received[source]..end).contains(&tick) {
+                if (old..self.accepted(source)).contains(&tick) {
                     let actual = step
                         .inputs
                         .clients
@@ -196,7 +212,6 @@ impl Client {
                 }
             }
         }
-        self.received[source] = end;
     }
 
     pub fn finish_if_due(&mut self, time: u64, reference: &Reference, coverage: &mut Coverage) {
@@ -211,6 +226,11 @@ impl Client {
         if self.session.next_timeout().is_some_and(|at| at <= now) {
             coverage.busy_timer += u64::from(self.busy());
             let before = self.boundaries();
+            for i in 0..self.received.len() {
+                if i != 2 || !(self.session.recovering() || self.departed) {
+                    self.received[i].resume();
+                }
+            }
             self.session.handle_timeout(now);
             assert_eq!(self.boundaries(), before, "timeout moved the game clock");
         }
@@ -289,10 +309,7 @@ impl Client {
         let confirmed = self.session.confirmed_until().0;
         assert!(previous.0 <= confirmed && confirmed <= end);
         let previously_settled = self.settled;
-        self.settled = self
-            .session
-            .next_tick()
-            .min(self.session.inputs_known_until());
+        self.settled = Tick(end.min(self.known(scenario.players.len())));
         assert!(self.settled >= previously_settled);
         assert!(end == tip || end == tip + 1);
         assert!(end <= self.sampled && self.sampled <= tip + 1);
@@ -331,7 +348,8 @@ impl Client {
         if let Some(batch) = batch {
             self.check_batch(&batch, tip, rebuild, scenario, reference);
             coverage.corrections_only += u64::from(end == tip);
-            let duration = choice(scenario.seed ^ self.id as u64, time) % (player.worker_ms + 1);
+            let duration =
+                choice(scenario.seed ^ 0x574f_524b ^ self.id as u64, time) % (player.worker_ms + 1);
             assert!(batch.start >= previous);
             self.work = Some(Work {
                 previously_settled,
@@ -363,7 +381,7 @@ impl Client {
             }
             old.clients.iter().any(|entry| {
                 let remote = IDS.iter().position(|&id| id == entry.client).unwrap();
-                self.received[remote] > n
+                self.accepted(remote) > n
                     && reference.scripts[remote].inputs[n as usize] != entry.input
             })
         });
@@ -420,7 +438,7 @@ impl Client {
             for (entry, source) in step.inputs.clients.iter().zip([1, 0, 2]) {
                 assert_eq!(entry.client, IDS[source]);
                 let inputs = &reference.scripts[source].inputs;
-                let until = self.received[source];
+                let until = self.accepted(source);
                 if source == self.id || n < until {
                     assert_eq!(entry.input, inputs[n as usize], "available input {n}");
                 } else {
@@ -452,6 +470,11 @@ impl Client {
         let mut changed = false;
         let mut changed_checksum = false;
         let mut replayed = false;
+        let tip = self.game.oldest + self.game.snapshots.len() as u32 - 1;
+        let distance = match self.session.options().sync_test {
+            ggrsx::SyncTest::Disabled => 0,
+            ggrsx::SyncTest::Replay { distance, .. } => u32::from(distance.get()),
+        };
         for step in batch.steps {
             let inputs = step.inputs;
             world = world.play(&inputs);
@@ -480,15 +503,21 @@ impl Client {
                     assert_eq!(old.world, world);
                     replayed = true;
                 }
-                if old.inputs.as_ref() != Some(&inputs) {
+                let earlier = old.inputs.as_ref().unwrap();
+                changed_checksum |= tick > tip.saturating_sub(distance)
+                    && needed
+                    && old.world.checksum != world.checksum;
+                if earlier.membership_changes != inputs.membership_changes {
+                    coverage.departure_corrections += 1;
+                }
+                if inputs.clients.iter().any(|entry| {
+                    earlier
+                        .clients
+                        .iter()
+                        .any(|e| e.client == entry.client && e.input != entry.input)
+                }) {
                     changed = true;
-                    changed_checksum |= needed && old.world.checksum != world.checksum;
-                    if !inputs.membership_changes.is_empty() {
-                        coverage.departure_corrections += 1;
-                    }
-                    coverage.rollback = coverage
-                        .rollback
-                        .max((self.game.oldest + self.game.snapshots.len() as u32) - tick);
+                    coverage.rollback = coverage.rollback.max(tip + 1 - tick);
                 }
                 self.game.snapshots[index] = Snapshot {
                     world,
@@ -514,16 +543,8 @@ impl Client {
         self.game
             .commit(self.session.confirmed_until().0, self.settled, reference);
 
-        if let Some(&(first, _)) = results.first() {
-            assert_eq!(
-                self.session
-                    .advance_tick(|| panic!("sample before checksum"))
-                    .unwrap_err(),
-                AdvanceError::MissingChecksum(first)
-            );
-            for (snapshot, value) in results.into_iter().rev() {
-                self.session.submit_checksum(snapshot, value);
-            }
+        for (snapshot, value) in results.into_iter().rev() {
+            self.session.submit_checksum(snapshot, value);
         }
     }
 
@@ -583,15 +604,17 @@ impl Client {
         }
     }
 
-    // Every accepted packet produces a receipt. Once the game has sent all
-    // replies, the shortest input stream sets the exact limit on known inputs.
-    pub fn check_known_inputs(&self, active: usize) {
+    fn known(&self, active: usize) -> u32 {
         let mut known = self.assigned;
         for peer in 0..active {
             if self.id != peer && !(peer == 2 && self.departed) {
-                known = known.min(self.received[peer]);
+                known = known.min(self.accepted(peer));
             }
         }
-        assert_eq!(self.session.inputs_known_until().0, known);
+        known
+    }
+
+    pub fn check_known_inputs(&self, active: usize) {
+        assert_eq!(self.session.inputs_known_until().0, self.known(active));
     }
 }

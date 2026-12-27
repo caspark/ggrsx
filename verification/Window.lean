@@ -1,4 +1,4 @@
-import Std
+import Trace
 
 /- Follow one sender and two of its recipients. Both recipients remain in
    the session through recovery. The sender may have many more recipients;
@@ -79,17 +79,59 @@ theorem decodeSuffix {Value Record : Type} (actual : Nat → Value)
 
 end Window
 
+open Trace
+
 /-- One recipient acknowledges the first press immediately. The other
     delays its receipt. Only then can the sender fill the whole window. -/
-def windowTrace (authorityBehind : Bool) : IO String := do
+def windowTrace (authorityBehind : Bool) : Run Unit := do
+  let (behind, donor) := if authorityBehind then (0, 1) else (1, 0)
+  let c := 2
   let start := [Window.Action.send 1, .deliver 1, .deliverToDonor 1].foldl (Window.step 128) {}
   let slow := Window.step 128 start (.send 128)
   let fast := Window.step 128 start (.acknowledge 1)
-  let (a, b) := if authorityBehind then (slow, fast) else (fast, slow)
   unless slow.sent == start.sent do throw (IO.userError "sent before the slow receipt")
+
+  advance c 1
+  broadcast c
+  -- These replies carry receipts, not new inputs.
+  act s!"send:{donor}:!{c} delay:{c}:127"
+  update c fun g => { g with delay := 127 }
+  advance c 9 (some slow.sent)
+  act s!"quiet:{c}"
+  for i in [0, 1] do
+    let link := if i == behind then slow else fast
+    observe s!"unacked:{c}:{i}" (toString (link.sent - link.ack))
+  act s!"send:{behind}:!{c}"
 
   let actions : List Window.Action := [.acknowledge 1, .send 128, .deliverToDonor 129, .send 1]
   let s := actions.foldl (Window.step 128) slow
   unless s.received == 1 && s.donor == 129 && s.sent == 129 do
     throw (IO.userError "the sender did not stop at the window boundary")
-  return s!"{a.sent - a.ack}:{b.sent - b.ack}:{s.received}:{s.donor}:{s.sent - s.ack}"
+  for tick in [:129] do
+    if tick == 1 then
+      advance c 9 (some s.sent)
+      send c [donor] [] (if authorityBehind then [behind] else [])
+    for i in [behind, donor] do
+      advance i 1
+      broadcast i
+    if tick == 0 then act s!"send:{c}:!{behind}:!{donor}"
+  advance c 9 (some s.sent)
+  observe s!"unacked:{c}:{behind}" (toString (s.sent - s.ack))
+  inspect behind
+  inspect donor
+  unless (← game behind).count c == s.received && (← game donor).confirmed == s.donor do
+    throw (IO.userError "the two recipients must differ by a full window")
+
+  lose c
+  prepare 1 c
+  freeze [0, 1]
+  report 1 [c]
+  if authorityBehind then fetch 1 c s.donor else install 0 [(c, s.donor)]
+  for _ in [s.received:s.donor] do
+    repair donor behind c
+    if authorityBehind && (← game behind).count c == s.donor then install 0 [(c, s.donor)]
+    inspect behind
+  commitMessage 1 s.donor
+  install 1 [(c, s.donor)]
+  for i in [0, 1] do events i
+  advance behind 1

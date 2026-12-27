@@ -73,10 +73,14 @@ impl Coverage {
                 "recovered a full window after losing a new receipt",
                 self.stalled_then_acked,
             ),
-            ("split a resend across packets", self.split_packets > 0),
+            (
+                "sent an input packet starting past the latest ACK",
+                self.split_packets > 0,
+            ),
             ("stalled before collecting controls", self.blocked > 0),
             ("filled all 128 resend slots", self.backlog == 128),
-            ("corrected a prediction", self.rollback > 0),
+            ("corrected an input prediction", self.rollback > 0),
+            ("corrected membership", self.departure_corrections > 0),
             ("corrected at least eight ticks", self.rollback >= 8),
             ("corrected without advancing", self.corrections_only > 0),
             ("confirmed without a batch", self.no_batch_confirm > 0),
@@ -86,7 +90,7 @@ impl Coverage {
                 self.replay_correction > 0,
             ),
             (
-                "replaced a checksum during verified replay",
+                "changed a checksum inside the verified replay window",
                 self.replaced > 0,
             ),
             (

@@ -75,7 +75,7 @@ impl<'a> Run<'a> {
         }
 
         for (source, dest, bytes) in self.reliable.remove(&self.time).unwrap_or_default() {
-            if dest < self.active {
+            if source < self.active && dest < self.active {
                 network.deliver_reliable(source, dest, &bytes, self);
                 self.clients[dest]
                     .session
@@ -93,7 +93,7 @@ impl<'a> Run<'a> {
             network.deliver(&packet, &mut self.coverage);
             let client = &mut self.clients[packet.dest];
             self.coverage.busy_packet += u64::from(client.busy());
-            client.receive(self.time, packet.source, &packet.bytes);
+            client.receive(self.time, &packet, &self.reference);
         }
 
         // An arrival at the disconnect deadline wins the tie. Otherwise vary

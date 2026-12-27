@@ -157,21 +157,41 @@ def explore : IO Unit := do
   unless earlier && laterReady && interrupted && seen.size == 61731 && edges == 159611 do
     throw (IO.userError "incomplete release search")
 
-/-- Given all required inputs and an instruction on `t`, a survivor can
-    publish through that departure. A delayed instruction after recovery
-    must not change an earlier removal or add a second one. -/
-def history (d h : Nat) : String := Id.run do
-  let mut result := ""
-  for tick in [:4] do
-    for stop in [d, h] do
-      let (value, left) := frame (some stop) tick
-      result := result ++ (if left then "L" else if value.isSome then "+" else "-")
-  return result
+  IO.println "Checked all voting edges and three witnesses"
 
-def recover (frozen : Nat) : IO String := do
+open Trace
+
+private def a := 0
+private def b := 1
+-- D leaves first but sorts after H in a simultaneous removal.
+private def h := 2
+private def d := 3
+
+/-- Queue each instruction on the next unassigned authority input. -/
+def instruct (target : Nat) (voluntary := false) : Run Unit := do
+  if voluntary then
+    act s!"leave:{target}"
+    deliverMessage target a "leave"
+  else act s!"kick:{a}:{target}"
+  modify fun w => { w with pending := w.pending ++ [(target, voluntary)] }
+
+/-- A delayed instruction after recovery must not change an earlier
+    removal or add a second one. -/
+def recover (expected : Nat) : Run Unit := do
+  let frozen := max (← game a).confirmed (← game b).confirmed
+  unless frozen == expected do throw (IO.userError "wrong frozen prefix")
+  for i in [d, h] do
+    lose i
+    prepare b i
+  freeze [a, b]
+  report b [h, d]
+  empty b a
+
   let mut effective := []
-  for t in [:2] do
-    let planned := scheduled t
+  unless (← get).instructions.map (·.slot) == [0, 1] do throw (IO.userError "missing instruction")
+  for p in (← get).instructions do
+    let target := p.target
+    let planned := p.stop
     let n := cutoff (some planned) frozen
     let some learned := learn (some n) planned | throw (IO.userError "missing cutoff")
     if learned != n then throw (IO.userError "late packet changed a cutoff")
@@ -179,86 +199,343 @@ def recover (frozen : Nat) : IO String := do
     for tick in [:4] do
       let (value, removed) := frame (some learned) tick
       if removed then left := left + 1
-      if value.isSome != (tick < frozen && tick < t + 2) then
+      if value.isSome != (tick < frozen && tick < planned) then
         throw (IO.userError "requested an unavailable press or discarded a confirmed one")
     unless left == 1 do throw (IO.userError "expected exactly one removal")
-    effective := effective ++ [learned]
-  let [d, h] := effective | throw (IO.userError "missing effective boundaries")
-  return history d h
+    effective := (target, learned) :: effective
+  install a effective
+  for (target, stop) in effective do
+    for _ in [(← game b).count target:stop] do
+      repair a b target
+      inspect b
+  commitMessage b frozen
+  install b effective
+  empty a b
+  drain a b
+  inspect b
 
-/-- B is still missing D's final press. D has not heard about H's later
-    departure. Only B's receipt must delay release of D. -/
-def overlap : IO String := do
-  let complete : Voter := ⟨2, true, true, true, true⟩
-  let s : Group := {
-    survivors := { complete with dataD := false, votedD := false },
-    d := ⟨1, true, true, true, false⟩, h := complete }
-  if s.eligible .d then throw (IO.userError "early release")
-  let ready := { s with survivors := complete }
-  unless ready.eligible .d && !ready.eligible .h do throw (IO.userError "wrong quorum")
-  let released := { ready with routeD := Route.closed }
-  unless released.eligible .h do throw (IO.userError "waiting for a released machine")
-  return history (scheduled 0) (scheduled 1)
+/-- Project knowledge and votes separately. A's readiness is local, but
+    B, D and H count only after their votes arrive at the authority. -/
+def group : Run Group := do
+  let w ← get
+  let voter (g : Game) : Voter :=
+    let known := (w.instructions.filter (·.slot < g.count a)).length
+    ⟨known, g.count d ≥ scheduled 0, g.count h ≥ scheduled 1,
+      g.votes.arrived.contains d, g.votes.arrived.contains h⟩
+  let x := voter (w.game a)
+  let y := voter (w.game b)
+  let survivors : Voter := ⟨min x.known y.known, x.dataD && y.dataD, x.dataH && y.dataH,
+    x.votedD && y.votedD, x.votedH && y.votedH⟩
+  let route (id : Nat) := if w.removed.contains id then Route.closed
+    else if w.losses.contains id then Route.lost else Route.attached
+  return { survivors, d := voter (w.game d), h := voter (w.game h), routeD := route d, routeH := route h }
 
-/-- The authority counts a vote only when it arrives. In particular, a
-    voter can have every input from D before learning of D's departure. -/
-def readyForD : Voter := { known := 1, dataD := true, votedD := true }
+/-- One application call can both complete a quorum and release several
+    clients. Verify each internal transition before the next external move. -/
+def settle : Run Unit := do
+  for p in (← get).instructions do
+    if (← get).removed.contains p.target then continue
+    let before ← group
+    let target := if p.target == d then Target.d else Target.h
+    unless p.slot == target.input && p.stop == scheduled target.input do
+      throw (IO.userError "instruction on wrong input")
+    let released ← releaseNext
+    unless released == before.eligible target do throw (IO.userError "wrong release quorum")
+    if !released then return
+    unless before.sufficient target && before.moves.contains (← group) do
+      throw (IO.userError "invalid release transition")
 
-def targetLast : IO String := do
-  let waiting : Group := {
-    survivors := readyForD, h := readyForD, d := { dataD := true } }
-  let informed := { waiting with d.known := 1 }
-  let voted := { informed with d := readyForD }
+/-- Even a participant scheduled to leave next must vote on the current
+    departure. H has both instructions, but not D's last press. -/
+def laggingLeaver : Run Unit := do
+  instruct d true
+  instruct h
+  for tick in [:2] do
+    for i in [d, h, a, b] do
+      advance i (i + 1 + 4*tick)
+      if i == d && tick == 1 then broadcast i [] [h] else broadcast i
+  vote d
+  vote b
+  settle
+  let waiting ← group
+  unless waiting.h.known == 2 && !waiting.h.dataD && waiting.routeD == .attached &&
+      waiting.d.votedD && waiting.survivors.votedD do throw (IO.userError "expected H to be last")
+  empty h a
+  empty a d
+  events a
+  drain d h
+  popVote h
+  empty a d
+  events a
+  receiveVote h
+  settle
+  events a
+  release d
+  events d
+
+/-- A kick for H is in the held authority prefix. B receives it either
+    before or during preparation, or after installing the commitment.
+    When D is lost instead, H's kick is still binding during recovery. -/
+inductive Arrival where
+  | before | during | after
+  deriving BEq
+
+def delayedDecision (whenReceived : Arrival) (lost := h) : Run Unit := do
+  instruct h
+  for n in [:2] do
+    advance h (n+1)
+    send h [b]
+  for n in [:4] do
+    if lost == d then
+      advance d (n+1)
+      send d [b]
+    advance a (n+1)
+    send a [] [b]
+    advance b (n+1)
+
+  lose lost
+  if whenReceived == .before then drain a b
+  prepare b lost
+  if whenReceived == .during then drain a b
+  let expected := if whenReceived == .after then 0 else
+    if whenReceived == .during && lost == h then 2 else 4
+  unless (← game b).known (← get).ids == expected do
+    throw (IO.userError "wrong input boundary during preparation")
+  inspect b
+  if whenReceived == .before then vote b
+  empty b a
+
+  let survivors := (← get).ids.erase lost
+  if lost == d then prepare h lost
+  freeze survivors
+  report b [lost]
+  if lost == d then report h [lost]
+
+  let w ← get
+  let cutoff := (survivors.map fun i => (w.game i).confirmed).max?.getD 0
+  unless cutoff == 0 do throw (IO.userError "unexpected confirmed input")
+  install a [(lost, cutoff)]
+  commitMessage b cutoff
+  install b [(lost, cutoff)]
+  if whenReceived == .after then drain a b
+  inspect b
+  if lost == d then vote b
+  empty b a
+  events b
+  advance b 5
+  empty b a
+
+/-- A or B is still missing D's final press. D has not heard about H's later
+    departure. Only the missing press must delay release of D. -/
+def overlap (last : Nat) : Run Unit := do
+  for id in [d, h, b] do
+    for _ in (← game id).votes.queued do
+      vote id
+      settle
+    empty id a
+  let waiting ← group
+  unless waiting.d.known == 1 && waiting.routeD == .attached && !waiting.eligible .d &&
+      (← game last).count d == 1 && (← game (if last == a then b else a)).count d == 2 do
+    throw (IO.userError "expected just one missing press")
+  events a
+  empty a d
+
+  drain d last
+  settle
+  if last == b then
+    vote b
+    settle
+  empty b a
+  unless (← group).routeD == .closed && (← group).routeH == .closed do
+    throw (IO.userError "waiting for a released machine")
+  for id in [d, h] do
+    for _ in (← game id).releases do release id
+    empty a id
+  for id in [a, d, h] do events id
+
+/-- Delay B's reliable releases beyond the whole send window. The two
+    survivors must keep playing after the other routes close. -/
+def delayedRelease : Run Unit := do
+  for id in [d, h] do
+    act s!"lost:{a}:{id} lost:{id}:{a}"
+    advance id 0
+  for tick in [5:140] do
+    for i in [a, b] do
+      act s!"timer:{i}:{16*tick}"
+      advance i (i+1)
+      send i [if i == a then b else a]
+  unless (← game a).confirmed == 139 && (← game b).confirmed == 140 do
+    throw (IO.userError "stalled after release")
+  events b
+  release b
+  release b
+  events b
+
+/-- B may have missed both plans. With no loss, delay D's final input
+    instead, once on each survivor. -/
+def planned (loss : Option Nat) (last : Nat) : Run Unit := do
+  instruct d true
+  instruct h
+  let freezeAt := loss.map (max 2)
+  for tick in [:5] do
+    if freezeAt == some tick then recover loss.get!
+    for i in (if loss.isSome then [d, h, b, a] else [d, h, a, b]) do
+      if (i == d || i == h) && tick ≥ loss.getD 4 then continue
+      advance i (i + 1 + 4*tick)
+      if loss.isSome && (i == d || i == h) then broadcast i [b]
+      else if i == a && freezeAt.any (tick < ·) && !(loss == some 3 && tick == 0) then
+        broadcast i [] [last]
+      else if loss.isNone && i == d && tick ≥ 1 then broadcast i [] [last]
+      else if loss.isNone && i == a && tick > 0 then broadcast i [d]
+      else broadcast i
+    if loss.isNone && tick == 3 then overlap last
+  for i in [a, b] do
+    unless (← game i).confirmed ≥ 4 do throw (IO.userError "unconfirmed departure")
+    inspect i
+  unless (← game a).history.take 4 == (← game b).history.take 4 do
+    throw (IO.userError "different confirmed histories")
+  if loss.isNone then delayedRelease
+  else for i in [a, b] do events i
+
+def pendingKick (ticks : Nat) (late : Bool) : Run Unit := do
+  instruct d
+  for tick in [:ticks] do
+    for i in [d, h, b, a] do
+      if late && i == d && tick ≥ scheduled 0 then continue
+      advance i (tick + 1)
+      broadcast i [] (if late && i == a then [d] else [])
+  unless (← game d).sampled == scheduled 0 do throw (IO.userError "wrong kick input count")
+
+/-- The authority counts a vote only when it arrives. A voter can have
+    every input from D before learning of D's departure. -/
+def targetLast : Run Unit := do
+  pendingKick 2 true
+  vote b
+  vote h
+  settle
+  empty d a
+  let waiting ← group
+  events a
+  empty a d
+  drain a d
+  let informed ← group
+  events a
+  empty a d
+  vote d
+  let voted ← group
   unless waiting.moves.contains informed && informed.moves.contains voted &&
       !waiting.eligible .d && !informed.eligible .d && voted.eligible .d do
     throw (IO.userError "D must receive the instruction and vote before release")
-  return s!"{(waiting.eligible .d).toNat}:{(informed.eligible .d).toNat}:{(voted.eligible .d).toNat}"
+  settle
+  events a
+  for i in [d, b, h] do
+    release i
+    events i
 
-/-- While A is recovering H, B's earlier vote completes the quorum for D.
-    A must install H's removal before releasing D. The recovery graph names
-    the lost stream D and the extra survivor H, so swap those two roles here. -/
-def voteDuringRecovery : IO String := do
-  let waiting : Group := {
-    survivors := { readyForD with votedD := false }, d := readyForD, h := readyForD }
-  let lost := { waiting with routeH := Route.lost }
-  -- This vote was already in flight. The route search pauses new votes
-  -- during recovery, so deliver this one explicitly.
-  let voted := { lost with survivors := readyForD }
-  unless waiting.moves.contains lost && !waiting.eligible .d && !voted.eligible .d do
-    throw (IO.userError "vote released D before recovery finished")
+/-- B's vote arrives while A is recovering H. The aggregate voting search
+    pauses new votes during recovery. This additional transition consumes
+    an already queued vote; preparation cannot create it. -/
+def voteDuringRecovery (lateKick : Bool) : Run Unit := do
+  pendingKick 4 lateKick
+  if !lateKick then vote d
+  vote h
+  settle
+  unless (← game b).votes.queued == [d] do throw (IO.userError "missing B vote")
+  if lateKick then popVote b
+  let waiting ← group
+  events a
+  lose h
+  prepare b h
+  prepare d h
+  let lost ← group
+  unless waiting.moves.contains lost && !waiting.eligible .d && lost.recovering do
+    throw (IO.userError "unexpected release before loss")
+  if !lateKick then popVote b
+  receiveVote b
+  let voted ← group
+  unless lost.survivors.steps.contains voted.survivors && voted.survivors.votedD &&
+      !lost.survivors.votedD && !voted.eligible .d do throw (IO.userError "vote bypassed recovery")
+  settle
+  events a
+  empty a d
+  empty b a
+  empty d a
+  freeze [a, b, d]
 
-  let localEnd := scheduled 0
-  let guest : Recovery.Node := { received := ⟨4, localEnd⟩, confirmed := 3 }
-  let mut s := Recovery.initial { guest with confirmed := 4 } guest guest
-  let frozen := s!"{s.a.confirmed}:{s.b.confirmed}:{s.holder.confirmed}:{s.holder.received.h}"
-  for action in ["prepare B", "prepare H", "finish A", "finish B", "finish H", "report B"] do
-    s ← s.follow action
+  -- The recovery graph calls the lost stream D and the extra survivor H.
+  -- Exchange those roles in both the initial state and every alignment.
+  let node (g : Game) : Recovery.Node := { received := ⟨g.count h, g.count d⟩, confirmed := g.confirmed }
+  let mut s := Recovery.initial (node (← game a)) (node (← game b)) (node (← game d))
+  unless [s.a.confirmed, s.b.confirmed, s.holder.confirmed] == [4, 3, if lateKick then 0 else 3] do
+    throw (IO.userError "wrong frozen confirmations")
+  report b [h]
+  deliverMessage d a s!"receipt:1:{h}:{s.holder.received.d}"
+  s ← s.walk ["prepare B", "prepare H", "finish A", "finish B", "finish H", "report B"] h d
   if s.decision.isSome then throw (IO.userError "missing D's report")
-  s ← s.follow "report H"
-  s ← s.follow "commit"
+  inspect a
+  events a
+  empty a b
+  empty a d
+  deliverMessage d a s!"frozen:1:{s.holder.confirmed}"
+  s ← s.walk ["report H", "commit"] h d
   let some stop := s.decision | throw (IO.userError "missing recovery decision")
-  let committed := { voted with routeH := Route.closed }
-  unless voted.moves.contains committed && committed.eligible .d do
-    throw (IO.userError "complete quorum did not release D after commitment")
+  install a [(h, stop)]
+  let committed ← group
+  unless voted.moves.contains committed && committed.eligible .d == !lateKick do
+    throw (IO.userError "release must wait for both recovery and D's vote")
+  settle
+  events a
+  inspect b
+  inspect d
 
-  s ← s.follow "install B"
+  commitMessage b stop
+  s ← s.follow "install B" h d
+  install b [(h, stop)]
+  events b
   if s.installedH.isSome then throw (IO.userError "D installed B's message")
-  -- D still participates in recovery, but did not supply its own inputs
-  -- for ticks 2 and 3. It needs all four inputs from the lost stream.
+  let localEnd := scheduled 0
   unless s.holder.received.h ≥ cutoff (some localEnd) stop && s.holder.received.h < stop do
     throw (IO.userError "expected D's stream to end before H's cutoff")
-  s ← s.follow "install H"
+  inspect d
+  commitMessage d stop (some localEnd)
+  s ← s.follow "install H" h d
   unless s.complete do throw (IO.userError "incomplete installation")
-  let release := if committed.eligible .d then "D" else ""
-  let notices (installed : Option Nat) := if installed.isSome then "H" ++ release else ""
-  return s!"{frozen}:{(voted.eligible .d).toNat}:{notices s.decision}:{notices s.installedB}:{notices s.installedH}:{stop}"
+  install d [(h, stop)]
+  events d
 
-/-- At one checksum per tick, the oldest unsent reports fall out of a
-    128-entry queue. Gameplay continues even when the queue is full. -/
-def checksumTrace : String :=
-  let reports := List.range' 1 131
-  let kept := reports.drop (reports.length - 128)
-  String.intercalate "," (kept.map toString)
+  if lateKick then
+    empty d a
+    empty a d
+    drain a d
+    let informed ← group
+    advance d 5
+    vote d
+    unless committed.moves.contains informed && !informed.eligible .d && informed.moves.contains (← group) do
+      throw (IO.userError "D must learn its kick and vote after installation")
+    settle
+    events a
+  for i in [b, d] do
+    release i
+    events i
+  advance d 5
+  for i in [a, b] do advance i 5
+
+/-- A worker submits a checksum per tick. The next advance publishes
+    completed confirmations, retaining only the last 128 unsent reports. -/
+def checksumTrace : Run Unit := do
+  let mut reports := []
+  for tick in [:133] do
+    for i in [a, b] do
+      if tick == 132 && i == b then break
+      if i == b then reports := List.range' 1 (← game b).confirmed
+      advance i 1
+      broadcast i
+  unless reports.length == 131 && (← game a).confirmed == 132 && (← game b).confirmed == 132 do
+    throw (IO.userError "missing checksum backlog")
+  for tick in reports.drop (reports.length - 128) do
+    deliverMessage b a s!"checksum:{tick}:{b}"
+    observe s!"events:{a}" s!"events:{tick}:{a}={a}:{b}={b},"
+  empty b a
 
 #print axioms stable
 

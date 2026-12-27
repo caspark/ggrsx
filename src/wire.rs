@@ -273,6 +273,11 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self, start: Tick) -> bool {
+        self.pending.contains_key(&start)
+    }
+
     /// Check all new inputs before accepting any of them. If the last one is
     /// malformed, the sender must still retry from the first missing tick.
     /// The caller must also ignore the packet's receipt for our own inputs.

@@ -44,6 +44,45 @@ impl Message {
     }
 }
 
+/// Track the receiver from offered records, independently of whether it
+/// emits an ACK. These tiny inputs cannot exhaust the decode byte budget.
+#[derive(Default)]
+pub struct Prefix {
+    pub end: u32,
+    waiting: BTreeMap<u32, u32>,
+}
+
+impl Prefix {
+    pub fn deliver(&mut self, tip: u32, start: u32, end: u32) {
+        if end > tip + 128 || end > self.end + 128 {
+            return;
+        }
+        if start > self.end {
+            self.waiting.insert(start, end);
+            return;
+        }
+        self.end = self.end.max(end);
+        self.resume();
+    }
+
+    pub fn resume(&mut self) {
+        let mut budget = 128;
+        while let Some((&start, &end)) = self.waiting.first_key_value() {
+            if start > self.end {
+                break;
+            }
+            if end > self.end {
+                if end - start > budget {
+                    break;
+                }
+                budget -= end - start;
+                self.end = end;
+            }
+            self.waiting.pop_first();
+        }
+    }
+}
+
 pub struct Packet {
     pub source: usize,
     pub dest: usize,
@@ -158,7 +197,7 @@ impl Network {
                     postcard::take_from_bytes::<(u64, u64, u32)>(body).unwrap();
                 assert_eq!(lost, IDS[2].0);
                 assert!(tick < run.coverage.cutoff.unwrap());
-                run.clients[dest].note_receipt(2, tick + 1, &run.reference);
+                run.clients[dest].repair(2, tick, &run.reference);
                 run.coverage.transferred += 1;
             }
             7 if source == 2 && dest == 0 && run.active == 3 => {
@@ -204,7 +243,7 @@ impl Network {
                 ack <= self.received(dest, source),
                 "receipt for undelivered inputs {ack}"
             );
-            run.clients[source].note_receipt(dest, ack, &run.reference);
+            assert!(ack <= run.clients[source].accepted(dest));
         }
 
         let link = &mut self.links[source][dest];
