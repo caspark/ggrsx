@@ -48,6 +48,14 @@ struct Stream<I> {
 }
 
 impl<I: Input> Stream<I> {
+    // Once we have all inputs up to a departure, this stream no longer
+    // limits how far the remaining players can advance.
+    fn first_missing(&self) -> Option<Tick> {
+        self.left
+            .is_none_or(|end| self.until < end)
+            .then_some(self.until)
+    }
+
     fn accept(&mut self, values: Vec<(Tick, I)>, until: Tick) {
         if !values.is_empty() {
             self.prediction = None;
@@ -163,10 +171,6 @@ enum Message {
         // A guest may still be waiting for release past its own last input.
         local_end: Option<Tick>,
     },
-    Link {
-        peer: ClientId,
-        degraded: bool,
-    },
     Checksum {
         tick: Tick,
         value: u128,
@@ -235,10 +239,8 @@ struct Control {
     /// Every new loss starts a round. Earlier replies may still be in flight.
     round: u64,
     freeze: Freeze,
-    /// Membership messages take precedence over measurements and link notices.
+    /// Membership messages take precedence over checksums.
     queues: BTreeMap<ClientId, VecDeque<Outgoing>>,
-    /// For a slow transport, keep only the latest observation of each route.
-    links: BTreeMap<ClientId, bool>,
     /// Guests send confirmed results without blocking on a slow transport.
     checksums: BTreeMap<Tick, u128>,
     /// The authority compares reports as they arrive, including its own.
@@ -344,11 +346,6 @@ impl<I: Input> Session<I> {
                 max_bytes: options.max_bytes,
             });
         }
-        if options.disconnect_timeout <= PROBE * 2 {
-            return Err(SessionCreationError::DisconnectTimeoutTooShort(
-                options.disconnect_timeout,
-            ));
-        }
 
         let mut streams = BTreeMap::from([(local, Stream::default())]);
         let mut peers = BTreeMap::new();
@@ -400,8 +397,7 @@ impl<I: Input> Session<I> {
     pub fn inputs_known_until(&self) -> Tick {
         self.streams
             .values()
-            .filter(|s| s.left.is_none_or(|end| s.until < end))
-            .map(|s| s.until)
+            .filter_map(Stream::first_missing)
             .min()
             .unwrap_or(self.next)
     }
@@ -613,6 +609,25 @@ impl<I: Input> Session<I> {
         })
     }
 
+    fn needs_sample(&self) -> bool {
+        // Keep playing and acknowledging after assigning our last input,
+        // even if the authority has not released us yet.
+        !self.sampled
+            && self.streams[&self.local]
+                .left
+                .is_none_or(|end| self.output.until < end)
+    }
+
+    fn has_sample_space(&self, ack: Tick) -> bool {
+        // Reserve space for padding too. A requested delay reduction can fail
+        // if the next sample contains a command we can't skip.
+        self.next.0.saturating_sub(ack.0) + self.target.max(self.delay) < WINDOW
+    }
+
+    fn within_prediction_limit(&self, until: Tick) -> bool {
+        self.next < until.window_end(self.options.max_prediction)
+    }
+
     fn collect_once(&mut self, collect: impl FnOnce() -> I) -> Result<(), SampleError> {
         let ack = self
             .peers
@@ -623,17 +638,9 @@ impl<I: Input> Session<I> {
 
         self.output.records.retain(|&t, _| t >= ack);
 
-        // Already assigned controls remain immutable, even if some lie past
-        // our departure. Keep playing and acknowledging until released.
-        if self.streams[&self.local]
-            .left
-            .is_some_and(|t| self.output.until >= t)
-        {
+        if !self.needs_sample() {
             self.sampled = true;
-        }
-
-        if !self.sampled && self.next.0.saturating_sub(ack.0) + self.target.max(self.delay) < WINDOW
-        {
+        } else if self.has_sample_space(ack) {
             self.sample(collect())?;
 
             // Even when we skip a sample, peers may still need earlier inputs.
@@ -668,8 +675,8 @@ impl<I: Input> Session<I> {
     ///
     /// The session calls `collect` once when it needs fresh controls. It may
     /// already have called it when `Ok(None)` tells you to wait. A retry for
-    /// the same tick will not consume another sample. If 128 inputs are still
-    /// waiting for a peer's receipt, the session can stall before collection.
+    /// the same tick will not consume another sample. If the sample and its
+    /// padding won't fit in the 128-input window, collection waits for a receipt.
     /// After supplying the last input for your own departure, keep calling
     /// this method until release. You may receive work without being asked
     /// for another sample.
@@ -708,7 +715,7 @@ impl<I: Input> Session<I> {
         let known = self.inputs_known_until();
         let correction = self.earliest_correction();
 
-        let advance = self.sampled && self.next < known.window_end(self.options.max_prediction);
+        let advance = self.sampled && self.within_prediction_limit(known);
         if !advance && correction.is_none() {
             self.confirmed = self.next.min(known);
 
@@ -771,10 +778,24 @@ impl<I: Input> Session<I> {
 
     /// Look up a gameplay route's measurements. Local, unknown and retired
     /// routes have no entry. A reliable release notice can still be in flight.
+    ///
+    /// The wait flags describe the next tick, even just after a successful
+    /// advance. For example, if we have inputs through tick 11 and can predict
+    /// eight ticks, we need another input to run tick 20. To detect a stall,
+    /// compare [`Self::next_tick`] before and after [`Self::advance_tick`]:
+    /// a batch may only correct earlier ticks. During recovery both flags are
+    /// false; check [`Self::recovering`] instead.
     pub fn network_stats(&self, id: ClientId) -> Option<NetworkStats> {
         let p = self.peers.get(&id)?;
+        let playing = self.events.failure.is_none() && !self.recovering();
+
         Some(NetworkStats {
             unacked_inputs: self.output.until.0 - p.acked.0,
+            waiting_for_input: playing
+                && self.streams[&id]
+                    .first_missing()
+                    .is_some_and(|until| !self.within_prediction_limit(until)),
+            waiting_for_ack: playing && self.needs_sample() && !self.has_sample_space(p.acked),
             ..p.stats
         })
     }
@@ -840,18 +861,24 @@ impl<I: Input> Session<I> {
     /// far ahead to store. It checks the size and structure of repeated inputs
     /// without needing to reconstruct old values. Check [`Session::pop_event`]
     /// after each group of arrivals, even while the game is busy.
-    pub fn receive_datagram(&mut self, now: Duration, id: ClientId, data: &[u8]) {
+    ///
+    /// Returns `true` if this packet set [`NetworkStats::last_received`] to
+    /// `now`, an absolute time on your monotonic clock. Two arrivals can have
+    /// the same time. A duplicate receipt counts even if nothing advances.
+    /// Inputs buffered beyond a gap return `false`: we cannot decode them
+    /// yet. Decoding them later does not count as another arrival.
+    pub fn receive_datagram(&mut self, now: Duration, id: ClientId, data: &[u8]) -> bool {
         if self.events.failure.is_some()
             || self.control.frozen(id)
             || data.len() > self.options.max_bytes
         {
-            return;
+            return false;
         }
         let Some(peer) = self.peers.get_mut(&id) else {
-            return;
+            return false;
         };
         let Ok((header, rest)) = postcard::take_from_bytes::<Header>(data) else {
-            return;
+            return false;
         };
 
         let mut reply = None;
@@ -864,7 +891,7 @@ impl<I: Input> Session<I> {
                     .rx
                     .accept::<I>(start, rest, self.next.window_end(WINDOW))
                 else {
-                    return;
+                    return false;
                 };
 
                 let stream = self.streams.get_mut(&id).unwrap();
@@ -883,16 +910,16 @@ impl<I: Input> Session<I> {
                 && ack <= peer.sent_until =>
             {
                 let Ok(end) = start.checked_add(2) else {
-                    return;
+                    return false;
                 };
                 // Out-of-order decisions wait for retransmission. A later
                 // datagram can never acknowledge across this gap.
                 if start > peer.rx.until || start >= self.next.window_end(WINDOW) {
-                    return;
+                    return false;
                 }
                 let until = Tick(start.0 + 1);
                 let Some(values) = peer.rx.accept::<I>(start, rest, until) else {
-                    return;
+                    return false;
                 };
                 let stream = self.streams.get_mut(&id).unwrap();
                 if start == stream.until {
@@ -902,7 +929,7 @@ impl<I: Input> Session<I> {
                 peer.acked = peer.acked.max(ack);
                 reply = Some(Header::Ack(stream.until));
             }
-            _ if !rest.is_empty() => return,
+            _ if !rest.is_empty() => return false,
             Header::Retired(end) if id == self.authority => {
                 // Release can be stuck behind other reliable traffic. Once the
                 // guest is gone its ACK must not stall a healthy game.
@@ -917,18 +944,11 @@ impl<I: Input> Session<I> {
                 })
             }
             Header::Pong { sent, tick, remote } => {
-                if !peer.observe(
-                    sent,
-                    now,
-                    tick,
-                    remote,
-                    self.next,
-                    self.options.disconnect_timeout,
-                ) {
-                    return;
+                if !peer.observe(sent, now, tick, remote, self.next) {
+                    return false;
                 }
             }
-            _ => return,
+            _ => return false,
         }
 
         if let Some(packet) = reply {
@@ -938,15 +958,8 @@ impl<I: Input> Session<I> {
             });
         }
 
-        if peer.interrupted {
-            self.events.push_back(Event::Resumed(id));
-            peer.interrupted = false;
-        }
-        peer.last_seen = Some(now);
-        if peer.degraded {
-            peer.degraded = false;
-            self.link_changed(id, false);
-        }
+        peer.stats.last_received = Some(now);
+
         if let Some(end) = retirement {
             self.retire_through(end);
         }
@@ -954,6 +967,7 @@ impl<I: Input> Session<I> {
             self.schedule(client, reason, end);
         }
         self.check_releases();
+        true
     }
 
     // Wait until the game has returned every result from the previous batch.
@@ -1000,52 +1014,22 @@ impl<I: Input> Session<I> {
                     return Duration::ZERO;
                 }
 
-                let deadline = peer
-                    .last_seen
-                    .map(|last| {
-                        if peer.degraded {
-                            return Duration::MAX;
-                        }
-                        last.saturating_add(if peer.interrupted {
-                            self.options.disconnect_timeout
-                        } else {
-                            self.options.disconnect_timeout / 2
-                        })
-                    })
-                    .unwrap_or_default();
-                deadline.min(peer.probe).min(peer.retry)
+                peer.probe.min(peer.retry)
             })
             .min()
     }
 
     /// Use elapsed time from the same starting point as [`Session::receive_datagram`].
-    /// If a packet arrives exactly at a deadline, deliver it first so that an
-    /// active peer does not time out. Choose a recent starting point because
+    /// Early calls are harmless. Choose a recent starting point because
     /// deadlines cannot advance past `Duration::MAX`.
     pub fn handle_timeout(&mut self, now: Duration) {
         if self.events.failure.is_some() {
             return;
         }
 
-        let mut degraded = Vec::new();
-
         for (&id, peer) in &mut self.peers {
             if self.control.frozen(id) {
                 continue;
-            }
-
-            let last = *peer.last_seen.get_or_insert(now);
-            if !peer.degraded && now.saturating_sub(last) >= self.options.disconnect_timeout {
-                degraded.push(id);
-                peer.degraded = true;
-            }
-            if now.saturating_sub(last) >= self.options.disconnect_timeout / 2 && !peer.interrupted
-            {
-                self.events.push_back(Event::Interrupted {
-                    client: id,
-                    deadline: last.saturating_add(self.options.disconnect_timeout),
-                });
-                peer.interrupted = true;
             }
 
             if peer.rx.ready() {
@@ -1091,9 +1075,6 @@ impl<I: Input> Session<I> {
             }
         }
 
-        for id in degraded {
-            self.link_changed(id, true);
-        }
         self.check_releases();
     }
 
@@ -1200,7 +1181,6 @@ impl<I: Input> Session<I> {
 
     fn close_gameplay(&mut self, client: ClientId) {
         self.peers.remove(&client);
-        self.control.links.remove(&client);
         self.packets.retain(|(dest, _, _)| *dest != client);
         self.outgoing.0.retain(|d| d.destination != client);
     }
@@ -1320,13 +1300,11 @@ impl<I: Input> Session<I> {
             return Some(bytes);
         }
 
-        if destination == self.authority && self.local != self.authority {
-            if let Some((peer, degraded)) = self.control.links.pop_first() {
-                return Some(postcard::to_allocvec(&Message::Link { peer, degraded }).unwrap());
-            }
-            if let Some((tick, value)) = self.control.checksums.pop_first() {
-                return Some(postcard::to_allocvec(&Message::Checksum { tick, value }).unwrap());
-            }
+        if destination == self.authority
+            && self.local != self.authority
+            && let Some((tick, value)) = self.control.checksums.pop_first()
+        {
+            return Some(postcard::to_allocvec(&Message::Checksum { tick, value }).unwrap());
         }
         None
     }
@@ -1423,20 +1401,6 @@ impl<I: Input> Session<I> {
                         .is_some_and(|n| tick.0.is_multiple_of(n.get())) =>
             {
                 self.observe_checksum(id, tick, value);
-            }
-            Message::Link { peer, degraded }
-                if !authority && peer != id && self.streams.contains_key(&peer) =>
-            {
-                // A report can outlive the route it describes.
-                if peer == self.local
-                    || (self.peers.contains_key(&peer) && !self.control.frozen(peer))
-                {
-                    self.events.push_back(Event::LinkChanged {
-                        reporter: id,
-                        peer,
-                        degraded,
-                    });
-                }
             }
             Message::Receipt { round, .. }
             | Message::Frozen { round, .. }
@@ -1545,17 +1509,6 @@ impl<I: Input> Session<I> {
         Some(())
     }
 
-    fn link_changed(&mut self, peer: ClientId, degraded: bool) {
-        self.events.push_back(Event::LinkChanged {
-            reporter: self.local,
-            peer,
-            degraded,
-        });
-        if self.local != self.authority {
-            self.control.links.insert(peer, degraded);
-        }
-    }
-
     fn prepare(&mut self, lost: ClientId, end: Option<Tick>) {
         // There can be at most one new round per original remote ID.
         self.control.round += 1;
@@ -1584,7 +1537,6 @@ impl<I: Input> Session<I> {
         self.packets.retain(|(dest, _, _)| *dest != lost);
         self.outgoing.0.retain(|d| d.destination != lost);
         self.control.queues.remove(&lost);
-        self.control.links.remove(&lost);
 
         if self.local == self.authority {
             for &guest in self.peers.keys() {

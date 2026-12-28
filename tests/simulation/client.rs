@@ -97,7 +97,6 @@ pub struct Client {
     due: u64,
     /// The session sees local time while the scheduler uses global time.
     offset: u64,
-    interrupted: [bool; 3],
     pub departed: bool,
     /// Actual inputs at the last advance, including those still checked by forced replay.
     pub settled: Tick,
@@ -133,7 +132,6 @@ impl Client {
             work: None,
             due: offset % 7,
             offset,
-            interrupted: [false; 3],
             departed: false,
             settled: Tick::ZERO,
             frozen: None,
@@ -557,24 +555,12 @@ impl Client {
     ) {
         while let Some(event) = self.session.pop_event().unwrap() {
             match event {
-                Event::Interrupted { client, .. } => {
-                    let i = IDS.iter().position(|v| *v == client).unwrap();
-                    assert!(!self.interrupted[i]);
-                    self.interrupted[i] = true;
-                }
-                Event::Resumed(client) => {
-                    let i = IDS.iter().position(|v| *v == client).unwrap();
-                    assert!(self.interrupted[i]);
-                    self.interrupted[i] = false;
-                    coverage.resumed += 1;
-                }
                 Event::Disconnected(id) if leaving && id == IDS[2] && !self.departed => {
                     assert!(coverage.cutoff.is_some(), "departure before both barriers");
                     assert!(!self.busy());
                     coverage.departures += 1;
                     self.departed = true
                 }
-                Event::LinkChanged { .. } => {}
                 unexpected => panic!("unexpected event: {unexpected:?}"),
             }
         }
@@ -584,23 +570,45 @@ impl Client {
                 assert!(self.session.network_stats(id).is_none());
                 continue;
             }
-            let gap = self
+            let stats = self
                 .session
                 .network_stats(id)
-                .expect("lost an active client")
-                .unacked_inputs;
-            assert!(gap <= 128);
-            let ack = self.assigned - gap;
+                .expect("lost an active client");
+            let tip = self.session.next_tick().0;
+            let playing = !self.session.recovering();
+            assert_eq!(
+                stats.waiting_for_input,
+                playing && self.accepted(peer) + self.session.options().max_prediction <= tip
+            );
+
+            assert!(stats.unacked_inputs <= 128);
+            let ack = self.assigned - stats.unacked_inputs;
             assert!(ack >= self.acked[peer] && ack <= network.acknowledged(self.id, peer));
+
+            // Reserve a slot after every assigned input, even when the
+            // requested delay would place a new sample on an occupied tick.
+            let slot = self.assigned.max(tip + self.session.target_input_delay());
+            assert_eq!(
+                stats.waiting_for_ack,
+                playing && self.sampled == tip && slot >= ack + 128
+            );
+
             self.acked[peer] = ack;
-            network.observe_progress(self.id, peer, ack, self.blocked && gap == 128, coverage);
+            network.observe_progress(
+                self.id,
+                peer,
+                ack,
+                self.blocked && stats.unacked_inputs == 128,
+                coverage,
+            );
+
             // Recovery records travel through the authority, not the failed
             // client's datagram link. They cannot advance confirmation yet.
             if peer != 2 || !self.session.recovering() {
                 assert!(self.session.inputs_known_until().0 <= network.received(peer, self.id));
             }
             assert!(self.settled.0 <= network.received(peer, self.id));
-            coverage.backlog = coverage.backlog.max(gap);
+            coverage.backlog = coverage.backlog.max(stats.unacked_inputs);
         }
     }
 

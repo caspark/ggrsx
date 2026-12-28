@@ -324,27 +324,26 @@ fn authority_loss_preempts_pending_effects_and_stays_terminal() {
 #[test]
 fn a_missing_route_does_not_remove_either_endpoint() {
     let [a, b, c] = IDS;
-    let [mut host, mut guest, mut third] = sessions(IDS, Options::default());
+    let [_, mut guest, mut third] = sessions(IDS, Options::default());
     guest.handle_timeout(Duration::ZERO);
-    guest.handle_timeout(Duration::from_secs(6));
-    deliver(&mut guest, b, &mut host, a);
-    for expected in [a, c] {
-        assert!(
-            matches!(host.pop_event().unwrap(), Some(Event::LinkChanged { reporter, peer, degraded: true }) if reporter == b && peer == expected)
-        );
+    guest.handle_timeout(Duration::from_secs(60));
+    assert!(guest.pop_reliable(a).is_none());
+    assert!(guest.pop_event().unwrap().is_none());
+    assert!(!guest.recovering());
+    for peer in [a, c] {
+        assert_eq!(guest.network_stats(peer).unwrap().last_received, None);
     }
-    assert!(!host.recovering());
-    assert!(guest.network_stats(c).is_some());
+
     third.advance_tick(Controls::default).unwrap();
+    let now = Duration::from_secs(61);
     while let Some(packet) = third.pop_datagram() {
         if packet.destination == b {
-            guest.receive_datagram(Duration::from_secs(7), c, &packet.bytes);
+            assert!(guest.receive_datagram(now, c, &packet.bytes));
         }
     }
-    deliver(&mut guest, b, &mut host, a);
-    assert!(
-        matches!(host.pop_event().unwrap(), Some(Event::LinkChanged { reporter, peer, degraded: false }) if reporter == b && peer == c)
-    );
+    assert_eq!(guest.network_stats(c).unwrap().last_received, Some(now));
+    assert_eq!(guest.network_stats(a).unwrap().last_received, None);
+    assert!(guest.pop_reliable(a).is_none());
 }
 
 #[test]
@@ -825,7 +824,7 @@ fn overlapping_losses_transfer_both_streams() {
 }
 
 #[test]
-fn the_authority_hears_about_a_broken_route_until_the_last_input_arrives() {
+fn a_scheduled_guest_can_still_hold_up_another_guest() {
     let [a, b, c] = IDS;
     let [mut host, mut guest, mut leaving] = sessions(IDS, Options::default());
     host.kick(c).unwrap();
@@ -854,23 +853,31 @@ fn the_authority_hears_about_a_broken_route_until_the_last_input_arrives() {
     }
     deliver(&mut leaving, c, &mut host, a);
     guest.handle_timeout(now);
-    deliver(&mut guest, b, &mut host, a);
-    assert!(
-        matches!(host.pop_event().unwrap(), Some(Event::LinkChanged { reporter, peer, degraded: true }) if reporter == b && peer == c)
-    );
+    for _ in 0..8 {
+        guest.advance_tick(Controls::default).unwrap().unwrap();
+    }
+    assert!(guest.network_stats(c).unwrap().waiting_for_input);
+    assert!(!host.network_stats(c).unwrap().waiting_for_input);
+    assert!(guest.pop_reliable(a).is_none());
 
-    // The first packet restores the route, not the missing final input.
-    guest.receive_datagram(now, c, &missing[0]);
-    deliver(&mut guest, b, &mut host, a);
-    assert!(
-        matches!(host.pop_event().unwrap(), Some(Event::LinkChanged { reporter, peer, degraded: false }) if reporter == b && peer == c)
-    );
+    // B can predict one more tick after C's first input. At tick 9 it
+    // still needs C's final input even though C left on tick 2.
+    assert!(guest.receive_datagram(now, c, &missing[0]));
+    assert!(!guest.network_stats(c).unwrap().waiting_for_input);
+    guest.advance_tick(Controls::default).unwrap().unwrap();
+    assert_eq!(guest.next_tick(), Tick(9));
+    assert!(guest.network_stats(c).unwrap().waiting_for_input);
+    assert!(guest.pop_reliable(a).is_none());
     assert!(host.pop_event().unwrap().is_none());
-    guest.receive_datagram(now, c, &missing[1]);
+
+    assert!(guest.receive_datagram(now, c, &missing[1]));
+    assert!(!guest.network_stats(c).unwrap().waiting_for_input);
     deliver(&mut guest, b, &mut host, a);
     assert!(
         matches!(host.pop_event().unwrap(), Some(Event::Released { client, .. }) if client == c)
     );
+    assert!(host.network_stats(c).is_none());
+    assert!(!host.receive_datagram(now, c, &missing[1]));
 }
 
 #[test]

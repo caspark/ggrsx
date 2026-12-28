@@ -445,8 +445,8 @@ impl Mesh {
                     self.machines[dest].received[j].end += 1;
                 }
             }
-            8 => self.schedule.request(source),
-            9 => {
+            7 => self.schedule.request(source),
+            8 => {
                 let target = postcard::from_bytes::<u64>(body).unwrap();
                 assert!(
                     !self.machines[source].cancelled_before_ready[index(ClientId(target))],
@@ -1095,7 +1095,7 @@ fn a_cancelled_decision_cannot_create_a_new_vote() {
         mesh.lose(&[3]);
         if known {
             let vote = mesh.machines[1].session.pop_reliable(A).unwrap();
-            assert_eq!(postcard::from_bytes::<(u32, u64)>(&vote).unwrap(), (9, D.0));
+            assert_eq!(postcard::from_bytes::<(u32, u64)>(&vote).unwrap(), (8, D.0));
             mesh.receive_control(1, 0, &vote);
         } else {
             assert!(mesh.machines[1].session.pop_reliable(A).is_none());

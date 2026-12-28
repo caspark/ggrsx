@@ -27,6 +27,10 @@ The guest continues sending its last inputs until the host says it can close.
 Press **K** on the host to remove the guest with the highest remaining port.
 Press **L** on the host to end the game for everyone.
 
+Each window warns when it goes two seconds without an accepted UDP packet
+from another player, counting from the start of play until the first packet.
+The warning clears when packets resume. Silence alone never removes a player.
+
 For an unexpected loss, close one guest window directly to see the other
 players continue. Close the host instead to see the guests report that
 they have lost the authority. Press Escape on the error screen to close the window.

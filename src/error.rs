@@ -11,7 +11,6 @@ pub enum SessionCreationError {
         target_bytes: usize,
         max_bytes: usize,
     },
-    DisconnectTimeoutTooShort(std::time::Duration),
     /// The ID occurs twice, possibly once as the local client.
     DuplicateClient(ClientId),
     UnknownAuthority(ClientId),
@@ -30,9 +29,6 @@ impl fmt::Display for SessionCreationError {
                 f,
                 "packet target {target_bytes} and maximum {max_bytes} must both be between 64 and 65535 bytes, and the target cannot exceed the maximum"
             ),
-            Self::DisconnectTimeoutTooShort(timeout) => {
-                write!(f, "disconnect_timeout {timeout:?} must exceed 500 ms")
-            }
             Self::UnknownAuthority(id) => write!(f, "authority {} is not in the roster", id.0),
             Self::DuplicateClient(id) => write!(f, "client {} occurs twice in the roster", id.0),
         }

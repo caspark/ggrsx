@@ -7,7 +7,7 @@ use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -151,7 +151,6 @@ async fn play() -> Result<()> {
     let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(&link.roster))]));
     let origin = Instant::now();
     let mut due = origin;
-    let mut interrupted = BTreeSet::new();
     let mut next_report = Tick(120);
     let mut leaving = false;
 
@@ -174,31 +173,14 @@ async fn play() -> Result<()> {
 
         while let Some(event) = session.pop_event()? {
             match event {
-                Event::Interrupted { client, .. } => {
-                    interrupted.insert((link.local, client));
-                }
-                Event::Resumed(client) => {
-                    interrupted.remove(&(link.local, client));
-                }
-                Event::LinkChanged {
-                    reporter,
-                    peer,
-                    degraded,
-                } => {
-                    if degraded {
-                        interrupted.insert((reporter, peer));
-                    } else {
-                        interrupted.remove(&(reporter, peer));
-                    }
-                }
                 Event::Released { client, reason } => {
                     eprintln!("Client {} released: {reason:?}", client.0);
+
+                    // On the host the last frame may still be queued. The
+                    // released guest closes TCP after reading that frame.
                     if client == link.local {
                         return Ok(());
                     }
-                    // On the host the last frame may still be queued. The
-                    // released guest closes TCP after reading that frame.
-                    interrupted.retain(|&(a, b)| a != client && b != client);
                 }
                 Event::SessionEnded => {
                     eprintln!("The host ended the game");
@@ -215,7 +197,6 @@ async fn play() -> Result<()> {
                         session.next_tick()
                     );
                     link.close(id);
-                    interrupted.retain(|&(a, b)| a != id && b != id);
                 }
                 // This game chooses to stop rather than display divergent worlds.
                 Event::Desync { tick, .. } => {
@@ -262,8 +243,13 @@ async fn play() -> Result<()> {
             "Recovering missing inputs...".to_string()
         } else if leaving {
             "Leaving after everyone has your inputs...".to_string()
-        } else if let Some((reporter, peer)) = interrupted.first() {
-            format!("{} is waiting for inputs from {}", reporter.0, peer.0)
+        } else if let Some(peer) = link.roster.iter().find(|&&id| {
+            session.network_stats(id).is_some_and(|stats| {
+                now.saturating_sub(stats.last_received.unwrap_or_default())
+                    >= Duration::from_secs(2)
+            })
+        }) {
+            format!("No gameplay packets from {} for at least 2 seconds", peer.0)
         } else {
             format!(
                 "WASD: move   L: leave   Tick {}   Confirmed {}",

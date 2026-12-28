@@ -96,8 +96,7 @@ impl<'a> Run<'a> {
             client.receive(self.time, &packet, &self.reference);
         }
 
-        // An arrival at the disconnect deadline wins the tie. Otherwise vary
-        // which machine runs first, without relying on thread scheduling.
+        // Vary which machine runs first without relying on thread scheduling.
         for turn in 0..self.active {
             let id = (turn + (ties % self.active as u64) as usize) % self.active;
 

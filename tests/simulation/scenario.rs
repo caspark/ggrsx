@@ -46,7 +46,6 @@ impl Player {
             checksum_interval: NonZeroU32::new(scenario.interval),
             target_bytes: scenario.target,
             max_bytes: scenario.limit,
-            ..Options::default()
         }
     }
 }

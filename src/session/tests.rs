@@ -48,7 +48,7 @@ fn inputs(start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
 fn malformed_suffix_does_not_consume_ack_or_baseline() {
     let mut s = new();
     s.advance_tick(Byte::default).unwrap();
-    s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes());
+    assert!(!s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes()));
 
     // B cannot have received tick zero because we have not sent it yet.
     assert_eq!(s.peers[&B].acked, Tick(0));
@@ -58,13 +58,13 @@ fn malformed_suffix_does_not_consume_ack_or_baseline() {
     for suffix in [&[1, 0xff][..], &[3, 4, 67, 66], &[1, 3], &[0], &[3, 1]] {
         let mut invalid = valid.clone();
         invalid.extend_from_slice(suffix);
-        s.receive_datagram(Duration::ZERO, B, &invalid);
+        assert!(!s.receive_datagram(Duration::ZERO, B, &invalid));
 
         assert_eq!(s.peers[&B].acked, Tick(0));
         assert_eq!(s.streams[&B].until, Tick(0));
         assert!(s.pop_datagram().is_none());
     }
-    s.receive_datagram(Duration::ZERO, B, &valid);
+    assert!(s.receive_datagram(Duration::ZERO, B, &valid));
 
     assert_eq!(s.peers[&B].acked, Tick(1));
     assert_eq!(s.streams[&B].actual[&Tick(1)], Byte(5));
@@ -164,6 +164,8 @@ fn future_stale_duplicate_and_impossible_probes() {
     let mut peer = Peer::default();
     let sent = Duration::from_secs(1);
     peer.probes.push_back((sent, Tick(100)));
+    assert!(!peer.observe(sent, sent, Tick(99), Tick(102), Tick(106)));
+
     for (now, remote, valid) in [
         (0, 102, false),
         (20, 102, false),
@@ -177,8 +179,7 @@ fn future_stale_duplicate_and_impossible_probes() {
                 Duration::from_secs(now),
                 Tick(100),
                 Tick(remote),
-                Tick(106),
-                Duration::from_secs(5)
+                Tick(106)
             ),
             valid
         );
@@ -286,9 +287,12 @@ fn near_valid_duplicates_cannot_ack_or_refresh(tc: TestCase) {
         packet.push(2 * len);
         packet.extend(std::iter::repeat_n(9, len as usize - 1));
     }
-    s.receive_datagram(Duration::from_secs(1), B, &packet);
+    assert!(!s.receive_datagram(Duration::from_secs(1), B, &packet));
 
-    assert_eq!(s.peers[&B].last_seen, Some(Duration::ZERO));
+    assert_eq!(
+        s.network_stats(B).unwrap().last_received,
+        Some(Duration::ZERO)
+    );
     assert_eq!(s.peers[&B].acked, Tick(0));
     assert!(s.pop_datagram().is_none());
 
@@ -330,14 +334,12 @@ fn valid_limits_and_roster(tc: TestCase) {
         checksum_interval: NonZeroU32::new(tc.draw(gs::integers::<u32>())),
         target_bytes: tc.draw(gs::integers::<u16>()) as usize,
         max_bytes: tc.draw(gs::integers::<u32>().max_value(65536)) as usize,
-        disconnect_timeout: Duration::from_millis(tc.draw(gs::integers::<u64>())),
     };
     let session = Session::<Byte>::new(A, A, [], options);
 
     let valid = options.max_prediction < 128
         && (64..=options.max_bytes).contains(&options.target_bytes)
-        && options.max_bytes < 65536
-        && options.disconnect_timeout > Duration::from_millis(500);
+        && options.max_bytes < 65536;
     if !valid {
         let error = session
             .err()
@@ -349,9 +351,6 @@ fn valid_limits_and_roster(tc: TestCase) {
                 max_bytes,
             } => {
                 assert!(target_bytes < 64 || target_bytes > max_bytes || max_bytes > 65535);
-            }
-            SessionCreationError::DisconnectTimeoutTooShort(timeout) => {
-                assert!(timeout <= Duration::from_millis(500))
             }
             SessionCreationError::UnknownAuthority(_) => panic!("missing local authority"),
             SessionCreationError::DuplicateClient(id) => {
@@ -447,20 +446,26 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
 #[hegel::test]
 fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     let c = ClientId(6);
-
-    let mut s = Session::new(A, A, [B, c, ClientId(7)], Options::default()).unwrap();
+    let d = ClientId(7);
+    let peers = [B, c, d];
+    let mut s = Session::new(A, A, peers, Options::default()).unwrap();
     for _ in 0..8 {
         s.advance_tick(Byte::default).unwrap().unwrap();
     }
 
     assert!(s.advance_tick(Byte::default).unwrap().is_none());
 
+    for id in peers {
+        assert!(s.network_stats(id).unwrap().waiting_for_input);
+    }
+
     let first = tc.draw(gs::integers::<u32>().max_value(7));
     let second = tc.draw(gs::integers::<u32>().max_value(7));
     for (id, index) in [(B, first), (c, second)] {
         let mut delta = vec![0; index as usize];
         delta.push(1);
-        s.receive_datagram(Duration::ZERO, id, &inputs(0, 0, &delta));
+        assert!(s.receive_datagram(Duration::ZERO, id, &inputs(0, 0, &delta)));
+        assert!(!s.network_stats(id).unwrap().waiting_for_input);
     }
 
     let batch = s.advance_tick(|| unreachable!()).unwrap().unwrap();
@@ -469,6 +474,7 @@ fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     assert_eq!(batch.steps.last().unwrap().snapshot_tick, Tick(8));
     assert!(batch.steps.iter().all(|step| !step.needs_checksum));
     assert_eq!(s.next_tick(), Tick(8));
+    assert!(s.network_stats(d).unwrap().waiting_for_input);
     assert_eq!(s.confirmed_until(), Tick(0));
 }
 
@@ -516,42 +522,26 @@ fn checksum_schedule_includes_replayed_snapshots(tc: TestCase) {
 }
 
 #[hegel::test]
-fn deadline_reports_silence_without_removing_the_peer(tc: TestCase) {
-    let timeout = Duration::from_millis(tc.draw(gs::integers::<u64>().min_value(501)));
+fn silence_keeps_timer_deadlines_active(tc: TestCase) {
+    let start = Duration::from_secs(tc.draw(gs::integers::<u64>()));
+    let mut s = new();
+    assert_eq!(s.next_timeout(), Some(Duration::ZERO));
 
-    let mut s = Session::<Byte>::new(
-        A,
-        A,
-        [B],
-        Options {
-            disconnect_timeout: timeout,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    s.handle_timeout(Duration::ZERO);
-    while s.pop_datagram().is_some() {}
-    s.handle_timeout(Duration::from_nanos(1));
+    for now in [start, start.saturating_add(Duration::from_secs(60))] {
+        s.handle_timeout(now);
+        let probe = Header::Ping {
+            sent: now,
+            tick: Tick::ZERO,
+        };
+        assert_eq!(s.pop_datagram().unwrap().bytes, probe.bytes());
+        assert_eq!(
+            s.next_timeout(),
+            Some(now.saturating_add(Duration::from_millis(100)))
+        );
+    }
 
-    assert!(s.pop_datagram().is_none());
-
-    s.handle_timeout(timeout - Duration::from_nanos(1));
-
-    assert!(
-        matches!(s.pop_event().unwrap(), Some(Event::Interrupted { client: B, deadline }) if deadline == timeout)
-    );
-    s.handle_timeout(timeout);
-
-    assert!(matches!(
-        s.pop_event().unwrap(),
-        Some(Event::LinkChanged {
-            reporter: A,
-            peer: B,
-            degraded: true
-        })
-    ));
-    assert!(s.network_stats(B).is_some());
-    assert!(s.next_timeout().unwrap() > timeout);
+    assert_eq!(s.network_stats(B).unwrap().last_received, None);
+    assert!(s.pop_event().unwrap().is_none());
     assert!(!s.started_offline());
 }
 
@@ -621,9 +611,10 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
     s.advance_tick(Byte::default).unwrap();
     while s.pop_datagram().is_some() {}
     let prefix = tc.draw(gs::integers::<u32>().max_value(129));
-    s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(prefix)).bytes());
-
     let sent = delay + 1;
+    let accepted = s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(prefix)).bytes());
+    assert_eq!(accepted, prefix <= sent);
+
     let expected = sent.checked_sub(prefix).unwrap_or(sent);
 
     assert_eq!(s.network_stats(B).unwrap().unacked_inputs, expected);
@@ -633,18 +624,43 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
 }
 
 #[test]
-fn timeouts_must_allow_idle_probes() {
-    for millis in [0, 1, 499, 500, 501] {
-        let options = Options {
-            disconnect_timeout: Duration::from_millis(millis),
-            ..Default::default()
-        };
+fn rejected_inputs_do_not_clear_a_lockstep_wait() {
+    let mut s = Session::<Byte>::new(
+        A,
+        A,
+        [B],
+        Options {
+            max_prediction: 0,
+            target_bytes: 64,
+            max_bytes: 64,
+            ..Options::default()
+        },
+    )
+    .unwrap();
 
-        assert_eq!(
-            Session::<Byte>::new(A, A, [B], options).is_ok(),
-            millis > 500
-        );
-    }
+    let now = Duration::from_secs(1);
+    assert!(!s.receive_datagram(now, B, &inputs(0, 0, &[1; 64])));
+    assert!(!s.receive_datagram(now, B, &inputs(1, 0, &[1])));
+    let stats = s.network_stats(B).unwrap();
+    assert_eq!(stats.last_received, None);
+    assert!(stats.waiting_for_input);
+
+    s.connection_lost(B);
+    assert!(!s.receive_datagram(now, B, &inputs(0, 0, &[1])));
+    assert_eq!(s.network_stats(B).unwrap().last_received, None);
+}
+
+#[test]
+fn an_old_receipt_counts_as_contact_without_moving_the_cursor() {
+    let mut s = new();
+    s.advance_tick(Byte::default).unwrap();
+    s.pop_datagram().unwrap();
+    assert!(s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes()));
+
+    let now = Duration::from_secs(1);
+    assert!(s.receive_datagram(now, B, &Header::Ack(Tick::ZERO).bytes()));
+    assert_eq!(s.network_stats(B).unwrap().last_received, Some(now));
+    assert_eq!(s.network_stats(B).unwrap().unacked_inputs, 0);
 }
 
 #[hegel::test]
@@ -804,7 +820,7 @@ fn a_different_snapshot_cannot_satisfy_a_checksum_request() {
 fn event_overflow_is_not_a_stall() {
     let mut session = new();
     for _ in 0..4096 {
-        session.events.push_back(Event::Resumed(B));
+        session.events.push_back(Event::Disconnected(B));
     }
 
     session.requested.insert(Tick(1), Some(7));
@@ -882,8 +898,10 @@ fn the_first_failure_preempts_events_and_late_work(tc: TestCase) {
     assert_eq!(batch.steps[0].snapshot_tick, Tick(1));
     assert_eq!(session.confirmed_until(), Tick(1));
 
-    // The worker is recomputing snapshot one. Meanwhile, the network has queued
-    // interruption notices and probes. Neither may hide the first fatal error.
+    // The worker is recomputing snapshot one. A disagreement between the
+    // two guests and queued probes must not hide the first fatal error.
+    session.observe_checksum(B, Tick(1), 31);
+    session.observe_checksum(c, Tick(1), 32);
     session.handle_timeout(Duration::from_secs(3));
     assert!(!session.events.queue.is_empty());
     assert!(!session.outgoing.0.is_empty());
@@ -1295,15 +1313,22 @@ fn a_decision_is_atomic_and_only_the_authority_can_issue_it() {
     .bytes();
     let data = inputs(0, 0, &[1]);
     decision.extend_from_slice(postcard::take_from_bytes::<Header>(&data).unwrap().1);
-    guest.receive_datagram(Duration::ZERO, c, &decision);
+
+    assert!(!guest.receive_datagram(Duration::ZERO, c, &decision));
+    assert_eq!(guest.network_stats(c).unwrap().last_received, None);
     decision.push(1);
-    guest.receive_datagram(Duration::ZERO, A, &decision);
+    assert!(!guest.receive_datagram(Duration::ZERO, A, &decision));
+    assert_eq!(guest.network_stats(A).unwrap().last_received, None);
     assert!(guest.pop_datagram().is_none());
     assert_eq!(guest.streams[&c].left, None);
     assert_eq!(guest.streams[&A].until, Tick::ZERO);
+
     decision.pop();
-    guest.receive_datagram(Duration::ZERO, A, &decision);
+    let now = Duration::from_millis(8);
+    assert!(guest.receive_datagram(now, A, &decision));
+    assert_eq!(guest.network_stats(A).unwrap().last_received, Some(now));
     assert_eq!(guest.streams[&c].left, Some(Tick(2)));
+
     let prepare = Message::Prepare {
         round: 1,
         lost: c,

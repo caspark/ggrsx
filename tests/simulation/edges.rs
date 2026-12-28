@@ -56,12 +56,12 @@ fn a_partition_forces_the_longest_possible_correction() {
 
     // Neither machine has heard from the other when it reaches the last
     // prediction slot. Healing must restore snapshot zero and replace all 127
-    // guesses. The session should warn of an interruption but not disconnect.
+    // guesses without disconnecting either player.
     let result = simulate(&scenario);
     assert_eq!(result.prediction, 127);
     assert_eq!(result.rollback, 127);
     assert_eq!(result.backlog, 128);
-    assert_eq!(result.resumed, 2);
+    assert_eq!(result.departures, 0);
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]

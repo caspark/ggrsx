@@ -71,6 +71,10 @@
 //!
 //! # Losing a connection
 //!
+//! [`Session::network_stats`] tells you when you last heard from each peer
+//! and whose inputs or acknowledgments you need to advance. The game decides
+//! when to warn players and whether to close a connection.
+//!
 //! A silent gameplay route does not by itself remove a player. The game can
 //! repair the route or have the authority close a guest's connection. Call
 //! [`Session::connection_lost`] when a reliable connection closes. If the
@@ -123,10 +127,7 @@ pub use peer::NetworkStats;
 pub use session::Session;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{
-    num::{NonZeroU16, NonZeroU32},
-    time::Duration,
-};
+use std::num::{NonZeroU16, NonZeroU32};
 
 /// The application gives each machine a distinct ID. All machines must use
 /// the same IDs because the simulation receives inputs in that order.
@@ -275,8 +276,6 @@ pub struct Options {
     /// This limit includes the library’s headers. Subtract any headers your
     /// application adds from the transport limit.
     pub max_bytes: usize,
-    /// Report a degraded gameplay link after this much silence. Allow more than 500 ms.
-    pub disconnect_timeout: Duration,
 }
 
 impl Default for Options {
@@ -287,7 +286,6 @@ impl Default for Options {
             checksum_interval: None,
             target_bytes: 1200,
             max_bytes: 65507,
-            disconnect_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -354,14 +352,6 @@ pub enum Departure {
 /// removes a departing client at the same tick every time it runs.
 #[derive(Debug)]
 pub enum Event {
-    /// The peer has been silent for half the allowed time. `deadline` is
-    /// when the session reports a degraded route if no valid packet arrives.
-    Interrupted {
-        client: ClientId,
-        deadline: Duration,
-    },
-    /// We heard from this peer again after an interruption.
-    Resumed(ClientId),
     /// The session no longer exchanges packets with this peer. The game
     /// may still have inputs to play from before the departure.
     Disconnected(ClientId),
@@ -371,12 +361,6 @@ pub enum Event {
     Released { client: ClientId, reason: Departure },
     /// The authority ended the game. Flush its reliable messages before closing.
     SessionEnded,
-    /// A machine reports that one of its gameplay routes stopped or resumed working.
-    LinkChanged {
-        reporter: ClientId,
-        peer: ClientId,
-        degraded: bool,
-    },
     /// Two checksums disagree. If both client IDs match, the first value
     /// came from the original execution and the second from a local replay.
     /// The application decides whether to stop the game.

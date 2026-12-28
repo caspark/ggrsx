@@ -7,6 +7,8 @@ use std::{collections::VecDeque, time::Duration};
 pub(super) const RESEND: Duration = Duration::from_millis(100);
 pub(super) const PROBE: Duration = Duration::from_millis(250);
 
+const MAX_RTT: Duration = Duration::from_secs(5);
+
 /// These measurements describe one remote machine from the local machine's
 /// point of view. A relay, if any, is part of the measured path. Until the
 /// first reply, `round_trip` is `None` and `tick_advantage` is zero.
@@ -22,6 +24,12 @@ pub struct NetworkStats {
     /// This counts local inputs the peer has yet to acknowledge, including those
     /// still waiting to be sent.
     pub unacked_inputs: u32,
+    /// Arrival time of the last accepted gameplay datagram, or `None` before the first.
+    pub last_received: Option<Duration>,
+    /// We need another input from this peer to advance the next tick.
+    pub waiting_for_input: bool,
+    /// We need this peer's receipt to make room for the next local sample.
+    pub waiting_for_ack: bool,
 }
 
 /// Each remote machine has its own progress in both directions. For example,
@@ -46,16 +54,7 @@ pub(super) struct Peer {
     /// Each unanswered probe records our send time and simulation tick so we can
     /// match the peer’s reply.
     pub probes: VecDeque<(Duration, Tick)>,
-    /// We measure silence from the last valid packet or, before one arrives, from
-    /// the first timer check.
-    pub last_seen: Option<Duration>,
-    /// We have warned the game about this peer’s silence and are waiting for a
-    /// packet or a timeout.
-    pub interrupted: bool,
-    /// We have reported prolonged silence, but still probe and retry the link.
-    pub degraded: bool,
-    /// Probe replies update our timing estimates. We count outstanding inputs
-    /// separately when the game asks.
+    /// We compute outstanding inputs and waits when the game asks.
     pub stats: NetworkStats,
 }
 
@@ -71,7 +70,6 @@ impl Peer {
         start: Tick,
         remote: Tick,
         end: Tick,
-        timeout: Duration,
     ) -> bool {
         let Some(rtt) = now.checked_sub(sent) else {
             return false;
@@ -79,7 +77,7 @@ impl Peer {
         let Some(index) = self.probes.iter().position(|&p| p == (sent, start)) else {
             return false;
         };
-        if rtt > timeout || remote.0.abs_diff(end.0) > 2 * WINDOW {
+        if rtt > MAX_RTT || remote.0.abs_diff(end.0) > 2 * WINDOW {
             return false;
         }
 

@@ -89,6 +89,11 @@ ends the whole machine's input stream. Choose one machine to coordinate
 membership and give each other machine a reliable, ordered connection to
 it. Gameplay still runs on datagrams without waiting for that connection.
 
+If `advance_tick` leaves `next_tick()` unchanged, check `recovering()` and
+`network_stats(id)`. The latter shows whose inputs or receipts you need
+and when you last received a gameplay packet. Your game decides when to
+warn players or close a connection.
+
 Call `leave()` on a guest or `kick(id)` on the authority. A decision on
 input 40 takes effect at tick 42. Apply `MembershipChange::Left` in the
 simulation, including on replay. Keep networking until `Event::Released`:

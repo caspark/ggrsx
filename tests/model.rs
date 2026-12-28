@@ -188,13 +188,13 @@ fn describe(bytes: &[u8]) -> String {
                 postcard::from_bytes::<(u64, u32, Option<u32>)>(body).unwrap();
             format!("commit:{round}:{cutoff}:{}", optional(local))
         }
-        7 => {
+        6 => {
             let (tick, value) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
             format!("checksum:{tick}:{value}")
         }
-        8 if body.is_empty() => "leave".into(),
-        9 => format!("vote:{}", postcard::from_bytes::<u64>(body).unwrap()),
-        10 => format!("release:{}", postcard::from_bytes::<u64>(body).unwrap()),
+        7 if body.is_empty() => "leave".into(),
+        8 => format!("vote:{}", postcard::from_bytes::<u64>(body).unwrap()),
+        9 => format!("release:{}", postcard::from_bytes::<u64>(body).unwrap()),
         _ => panic!("unexpected control kind {kind}"),
     }
 }
@@ -302,11 +302,13 @@ impl Network {
                     held.push_back(packet.bytes);
                 }
                 "~" if *count == 1 => (),
-                _ => self.games.get_mut(&to).unwrap().session.receive_datagram(
-                    self.now,
-                    from,
-                    &packet.bytes,
-                ),
+                _ => {
+                    self.games.get_mut(&to).unwrap().session.receive_datagram(
+                        self.now,
+                        from,
+                        &packet.bytes,
+                    );
+                }
             }
         }
         for (to, mode, count, inputs) in routes {

@@ -9,7 +9,6 @@ pub struct Coverage {
     pub late_loss: u64,
     pub duplicates: u64,
     pub reordered: u64,
-    pub resumed: u64,
     pub busy_timer: u64,
     pub busy_packet: u64,
     pub checksums: u64,

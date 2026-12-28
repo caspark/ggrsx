@@ -219,11 +219,16 @@ fn resume_large_reordered_inputs_at_the_next_deadline() {
     let first = a.pop_datagram().unwrap();
     let second = a.pop_datagram().unwrap();
     b.handle_timeout(Duration::ZERO);
-    b.receive_datagram(Duration::ZERO, ClientId(1), &second.bytes);
-    b.receive_datagram(Duration::ZERO, ClientId(1), &first.bytes);
+    assert!(!b.receive_datagram(Duration::ZERO, ClientId(1), &second.bytes));
+    assert_eq!(b.network_stats(ClientId(1)).unwrap().last_received, None);
+    assert!(b.receive_datagram(Duration::ZERO, ClientId(1), &first.bytes));
 
     assert_eq!(b.next_timeout(), Some(Duration::ZERO));
-    b.handle_timeout(Duration::ZERO);
+    b.handle_timeout(Duration::from_millis(1));
+    assert_eq!(
+        b.network_stats(ClientId(1)).unwrap().last_received,
+        Some(Duration::ZERO)
+    );
 
     assert!(b.next_timeout().unwrap() > Duration::ZERO);
 

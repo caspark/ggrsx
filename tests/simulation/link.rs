@@ -200,7 +200,7 @@ impl Network {
                 run.clients[dest].repair(2, tick, &run.reference);
                 run.coverage.transferred += 1;
             }
-            7 if source == 2 && dest == 0 && run.active == 3 => {
+            6 if source == 2 && dest == 0 && run.active == 3 => {
                 let (tick, _) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
                 self.departed_checksum = tick;
             }
@@ -214,7 +214,7 @@ impl Network {
             let (_, confirmed) = postcard::from_bytes::<(u64, u32)>(body).unwrap();
             assert_eq!(run.clients[source].frozen, Some(confirmed));
         }
-        if kind == 7 {
+        if kind == 6 {
             assert_eq!(dest, 0);
             let (tick, value) = postcard::from_bytes::<(u32, u128)>(body).unwrap();
             let link = &mut self.links[source][dest];
