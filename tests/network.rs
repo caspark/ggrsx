@@ -279,6 +279,25 @@ fn a_departing_guest_needs_no_space_after_assigning_its_final_input() {
 }
 
 #[test]
+fn a_kick_cannot_be_repeated_after_link_loss_or_session_failure() {
+    let [mut host, _] = pair(Options::default());
+    host.kick(IDS[1]).unwrap();
+    host.connection_lost(IDS[1]);
+    assert!(host.recovering());
+    assert_eq!(host.kick(IDS[1]), Err(KickError::NotActiveGuest(IDS[1])));
+
+    let [mut host, _] = pair(Options::default());
+    host.kick(IDS[1]).unwrap();
+    host.receive_reliable(IDS[1], &[]);
+    assert_eq!(
+        host.kick(IDS[1]),
+        Err(KickError::SessionFailed(SessionFailure::InvalidControl(
+            IDS[1]
+        )))
+    );
+}
+
+#[test]
 fn recovery_and_failure_suppress_both_waits() {
     let [mut host, mut guest] = pair(Options {
         max_prediction: 1,

@@ -1100,6 +1100,10 @@ impl<I: Input> Session<I> {
     }
 
     /// Schedule a connected guest's removal. Only the authority can do this.
+    /// If the guest is already leaving, this succeeds without changing the
+    /// reason or scheduling another departure. Once the guest is released or
+    /// its connection is lost, this returns [`KickError::NotActiveGuest`].
+    ///
     /// Keep the routes open: the guest still supplies its last few inputs.
     /// If a route closes early, report it with [`Self::connection_lost`].
     pub fn kick(&mut self, client: ClientId) -> Result<(), KickError> {
@@ -1114,14 +1118,16 @@ impl<I: Input> Session<I> {
     }
 
     fn request_departure(&mut self, client: ClientId, reason: Departure) -> bool {
-        if self.planned.ended
-            || !self.peers.contains_key(&client)
-            || self.control.frozen(client)
-            || self.planned.active.contains_key(&client)
-            || self.planned.pending.iter().any(|&(id, _)| id == client)
-        {
+        if self.planned.ended || !self.peers.contains_key(&client) || self.control.frozen(client) {
             return false;
         }
+
+        if self.planned.active.contains_key(&client)
+            || self.planned.pending.iter().any(|&(id, _)| id == client)
+        {
+            return true;
+        }
+
         self.planned.pending.push_back((client, reason));
         true
     }

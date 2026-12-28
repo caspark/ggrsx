@@ -61,11 +61,7 @@ impl fmt::Display for KickError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAuthority => f.write_str("only the authority can remove a guest"),
-            Self::NotActiveGuest(id) => write!(
-                f,
-                "client {} is not an active guest or is already leaving",
-                id.0
-            ),
+            Self::NotActiveGuest(id) => write!(f, "client {} is not a connected guest", id.0),
             Self::SessionFailed(failure) => failure.fmt(f),
         }
     }

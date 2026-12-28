@@ -165,7 +165,7 @@ async fn play() -> Result<()> {
         if link.local == link.authority && is_key_pressed(KeyCode::K) {
             for &guest in link.roster.iter().rev() {
                 if session.kick(guest).is_ok() {
-                    eprintln!("Scheduled removal of {}", guest.0);
+                    eprintln!("Requested removal of {}", guest.0);
                     break;
                 }
             }

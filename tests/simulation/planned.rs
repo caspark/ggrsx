@@ -1015,7 +1015,18 @@ fn only_the_authority_can_kick_and_its_leave_ends_every_session() {
         mesh.machines[0].session.kick(A),
         Err(KickError::NotActiveGuest(A))
     );
+    let unknown = ClientId(99);
+    assert_eq!(
+        mesh.machines[0].session.kick(unknown),
+        Err(KickError::NotActiveGuest(unknown))
+    );
+
     mesh.machines[0].session.leave();
+    assert_eq!(
+        mesh.machines[0].session.kick(D),
+        Err(KickError::NotActiveGuest(D))
+    );
+
     for i in 1..4 {
         mesh.control(0, i);
     }
@@ -1216,28 +1227,38 @@ fn competing_requests_for_one_guest_use_one_decision_slot() {
     for prediction in [0, 8] {
         for (first, in_flight) in [
             (Departure::Left, false),
+            (Departure::Left, true),
             (Departure::Kicked, false),
             (Departure::Kicked, true),
         ] {
             let mut mesh = Mesh::new(prediction);
 
-            // Guest zero's request can arrive before the kick, while the
-            // kick is pending, or after it has taken the first input slot.
             mesh.machines[3].session.leave();
             if first == Departure::Kicked {
                 mesh.kick(D);
+            } else {
+                mesh.control(3, 0);
             }
+
+            // Compete while the first request is pending or after it has
+            // taken the first input slot. C must still get the second slot.
             if in_flight {
                 mesh.step(None, |_, _| false);
             }
-            mesh.control(3, 0);
+            if first == Departure::Kicked {
+                mesh.control(3, 0);
+            }
+
+            assert_eq!(mesh.machines[0].session.kick(D), Ok(()));
+            mesh.kick(C);
+            // Repeating D's kick must not move it behind C in the queue.
+            assert_eq!(mesh.machines[0].session.kick(D), Ok(()));
+            mesh.heal();
+
             assert_eq!(
                 mesh.machines[0].session.kick(D),
                 Err(KickError::NotActiveGuest(D))
             );
-            mesh.kick(C);
-            mesh.heal();
-
             assert_eq!(mesh.machines[3].notices, [(D, Some(first))]);
             for survivor in &mesh.machines[..2] {
                 assert_eq!(
@@ -1306,6 +1327,9 @@ fn release_needs_the_targets_vote_even_when_its_inputs_are_available() {
         }
         assert!(mesh.machines[..3].iter().all(|m| m.committed > 2));
         assert!(mesh.machines.iter().all(|m| m.notices.is_empty()));
+
+        // B and C have already voted. They won't send their votes again.
+        assert_eq!(mesh.machines[0].session.kick(D), Ok(()));
         mesh.blocked.clear();
         mesh.heal();
         assert_eq!(mesh.machines[3].notices, [(D, Some(Departure::Kicked))]);
