@@ -2,129 +2,99 @@
 //! If the real controls differ from a prediction, the game restores a saved
 //! state and runs the affected ticks again. This is called rollback.
 //!
-//! Each machine runs one [`Session`] and supplies one [`Input`] per tick for
-//! everyone playing on that machine. The application connects the machines
-//! before play. They must agree on the authority, client IDs, starting state,
-//! tick rate, input format, protocol version and packet limits. Use the same checksum
-//! interval to compare results. Each machine can choose its own input delay,
-//! prediction limit and replay settings.
+//! Each machine supplies one [`Input`] per tick for everyone playing on it.
+//! Agree on the authority, client IDs, starting state, tick rate, input format,
+//! protocol version, packet limits and checksum interval before play. Each
+//! machine can choose its own input delay, prediction limit and replay settings.
 //!
 //! # Running a game
 //!
-//! 1. Choose one machine as the membership authority. Every pair exchanges
-//!    gameplay datagrams. Each guest also needs a reliable, ordered connection
-//!    to the authority. For offline play, the local machine is the authority.
-//!    Create the session and save snapshot zero, the state before input zero.
-//!    Reserve room for [`Session::required_snapshot_count`] snapshots.
-//! 2. Deliver messages with [`Session::receive_datagram`] and
-//!    [`Session::receive_reliable`]. Check the original sender even when a
-//!    relay forwards the bytes. Reject messages from previous games.
-//! 3. Call [`Session::handle_timeout`] when [`Session::next_timeout`] is due.
-//!    Use elapsed time from the same local clock for arrivals and timers.
-//!    Keep doing this while waiting for inputs or running a simulation batch.
-//! 4. When a tick is due, ask [`Session::advance_tick`] for work. Pass a
-//!    closure so the game only consumes controls when it needs a fresh sample.
-//!    If there is no work, wait for more input or the next deadline.
-//! 5. For each batch, restore its starting snapshot once. Run every step in
-//!    order and save the resulting snapshots. Submit any requested checksums
-//!    before asking for more work. Only a new tick moves the game clock forward.
+//! Start with [`Rollback::online`] or [`Rollback::offline`]. Save snapshot
+//! zero, the state before input zero. Reserve [`Rollback::required_snapshot_count`]
+//! snapshots including the current one. You can run the two loops below on
+//! separate threads or alternate between them in a single game loop.
 //!
-//! After each group of packets, timers or simulation updates, read events with
-//! [`Session::pop_event`] until it returns `Ok(None)`. Stop on `Err`. Send
-//! each packet from [`Session::pop_datagram`] until it returns `None`. For
-//! each writable control connection, pull messages with [`Session::pop_reliable`].
-//! Preserve their order and boundaries. Never wait for one connection to
-//! drain before servicing the others.
+//! ## Simulation
 //!
-//! After applying a batch, the game can commit effects for inputs before
-//! [`Session::confirmed_until`]. Even a call that returned no batch can
-//! confirm an earlier prediction. Keep snapshots from that boundary onward for
-//! corrections and deliberate replays.
+//! 1. When a tick is due, pass all pending [`NetworkUpdate`]s in order to
+//!    [`Rollback::advance_tick`]. Offline, pass `[]`. Consume button presses
+//!    only inside the sampling closure. A retry may not call it.
+//! 2. Send any [`Advance::assignments`] to [`Network::apply`] immediately,
+//!    even if the attempt produced no simulation work.
+//! 3. For each batch, restore its starting snapshot once. Run every step in
+//!    order, save the resulting snapshot and [`submit_checksum`](Rollback::submit_checksum)
+//!    when requested. A local verification replay may return a [`Desync`].
+//! 4. Online, send any [`Rollback::take_progress`] result to [`Network::apply`]
+//!    on the same ordered queue as assignments. Do this after every attempt.
+//! 5. Publish the completed world. Commit effects and discard snapshots before
+//!    [`Rollback::confirmed_until`]. Check it even when no batch was issued.
+//!    Advance the game clock only if [`Rollback::next_tick`] increased.
 //!
-//! Once the simulation has used actual inputs through a snapshot, the session
-//! can compare that snapshot's checksum with another client's. Deliberate
-//! replay holds back `confirmed_until()` so the game keeps enough history,
-//! but does not delay checksum comparisons. A disagreement during replay or
-//! between clients produces an [`Event::Desync`]. The game can keep running.
+//! ## Networking
+//!
+//! Each pair exchanges gameplay datagrams. Every guest also needs an ordered,
+//! reliable connection to the authority. Authenticate the original sender,
+//! even through a relay, and reject packets from previous games.
+//!
+//! Deliver incoming messages with [`Network::receive_reliable`] and
+//! [`Network::receive_datagram`]. Service [`Network::next_timeout`] with
+//! [`Network::handle_timeout`] using the same local clock as for arrivals.
+//! Wake promptly on local submissions. Keep going during stalls and replays.
+//!
+//! After processing work, drain [`Network::pop_event`] until `Ok(None)`.
+//! Stop on failure. Move all [`Network::drain_updates`] results to simulation
+//! in order. Send outgoing datagrams with [`Network::pop_datagram`]. Pull
+//! messages with [`Network::pop_reliable`] only when that connection can
+//! accept a whole message. Preserve order and boundaries. Never wait for
+//! one connection to drain before servicing the others.
 //!
 //! # Leaving a game
 //!
-//! A guest calls [`Session::leave`]. The authority can call [`Session::kick`]
-//! instead. Keep driving the session in both cases. The authority attaches
-//! each decision to a fresh tick of its own inputs. For example, a decision
-//! on tick 40 keeps the guest's inputs through tick 41. On tick 42 the game
-//! applies [`MembershipChange::Left`] before simulating the remaining inputs.
-//! Retries carry the same decision. A planned departure needs no pause.
+//! A guest can [`leave`](Network::leave) or the authority can [`kick`](Network::kick)
+//! it. Stop play on the departing machine. Give the transport a chance to
+//! drain reliable notices before closing. Deliver complete messages before
+//! reporting EOF with [`Network::connection_lost`]. Losing the authority or
+//! having it leave ends the game. Silence on a gameplay route alone does not
+//! remove anyone. The application decides when to warn or close a link.
 //!
-//! Do not close a route just because a player left the simulation. A
-//! slower machine may still need that guest's last input. The authority
-//! waits for everyone to report receipt before sending permission to close.
-//! An [`Event::Released`] naming **your own** ID means you can stop playing
-//! and close your connections. The authority must keep sending reliable
-//! messages even after its local release event. Let the guest close its end
-//! after reading the permission. Process complete messages before reporting
-//! the end of a connection, even when both happen in the same network poll.
+//! On [`Event::Disconnected`] stop routing gameplay for that client. The
+//! authority collects any inputs it missed from the remaining guests and
+//! forwards the missing records. For example, if one survivor accepted a shot
+//! at tick 40, all survivors keep that shot, even if nobody has simulated it
+//! yet. With no more inputs from that client, [`MembershipChange::Left`]
+//! applies before input 41, including on replay. Other streams stay live.
 //!
-//! Calling `leave` on the authority ends the whole game. After receiving
-//! [`Event::SessionEnded`], stop advancing. On the authority, drain the
-//! reliable queues and finish any partial writes before closing connections.
+//! # Results and failures
 //!
-//! # Losing a connection
+//! Guests report checksums of snapshots based on actual inputs. Deliberate
+//! replay holds back effects but does not delay these comparisons. Guests
+//! retain the latest 128 unsent reports. The authority compares results as
+//! they arrive and keeps the latest 128 per participating machine. A slow
+//! connection can miss a comparison without delaying gameplay. The game
+//! decides whether a disagreement should stop play.
 //!
-//! [`Session::network_stats`] tells you when you last heard from each peer
-//! and whose inputs or acknowledgments you need to advance. The game decides
-//! when to warn players and whether to close a connection.
-//!
-//! A silent gameplay route does not by itself remove a player. The game can
-//! repair the route or have the authority close a guest's connection. Call
-//! [`Session::connection_lost`] when a reliable connection closes. If the
-//! authority is gone, guests cannot continue. Otherwise each survivor finishes
-//! outstanding work and reports how far it simulated with actual inputs,
-//! including ticks it may deliberately replay. Keep calling
-//! [`Session::advance_tick`] during recovery so it can send that report.
-//!
-//! Suppose B simulated C's actual shot on tick 4, but A missed the shot before
-//! C disconnected. The authority arranges for A to receive C's actual input
-//! before the game resumes. Both survivors keep the shot. A can correct its
-//! prediction, but neither machine needs to undo any confirmed effects.
-//!
-//! If a scheduled guest disappears early, recovery keeps the inputs needed
-//! for the longest such prefix among the survivors, but never asks for inputs
-//! beyond the planned departure. If that prefix ends at snapshot 37 and
-//! the guest was going to leave at 42, it now leaves at 37. A late copy of the
-//! original instruction does not remove it a second time.
-//!
-//! # Checking the simulation
-//!
-//! Guests report checksums for snapshots based on actual inputs. The authority compares every pair
-//! of reports for a snapshot, even if it has not reached that tick itself.
-//! [`Event::Desync`] identifies two different results, not which one was wrong.
-//! Each guest keeps the latest 128 unsent reports. The authority keeps results
-//! for the latest 128 reported snapshots. A slow connection can therefore
-//! miss a comparison, but cannot delay gameplay. Local [`SyncTest`] replay
-//! checks are independent of those queues.
-//!
-//! # Handling errors
-//!
-//! Submit only the requested checksums, once per snapshot in the batch. An
-//! unexpected submission panics. If a checksum is missing, submit it and try again. A [`SessionFailure`]
-//! ends the game. Stop servicing the failed session and close its routes.
+//! Submit a requested checksum exactly once. An unexpected submission panics.
+//! If one is missing, submit it and retry. A [`SessionFailure`] ends play:
+//! stop both loops, close the routes and ignore late worker results. When
+//! running on separate threads, check for termination before publishing a
+//! world. `Rollback` and `Network` report failures independently.
 //!
 //! The `box_game` example runs two or three clients over loopback UDP and TCP.
-//! See the [comparison guide](https://github.com/caspark/ggrsx/blob/main/COMPARISON.md)
-//! if you are moving an existing game to this library.
 #![forbid(unsafe_code)]
 
+mod control;
 mod error;
+mod network;
 mod peer;
-mod session;
+mod rollback;
 mod wire;
 
 pub use error::{
     AdvanceError, InvalidInputDelay, KickError, SessionCreationError, SessionFailure, TickExhausted,
 };
+pub use network::{Network, NetworkUpdate};
 pub use peer::NetworkStats;
-pub use session::Session;
+pub use rollback::{Advance, LocalUpdate, Rollback};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::num::{NonZeroU16, NonZeroU32};
@@ -196,7 +166,9 @@ impl std::ops::Sub for Tick {
 ///
 /// Limit the size of every collection when deserializing, including nested
 /// fields. Even a small packet can tell a deserializer to allocate a large
-/// collection.
+/// collection. Budget for many ticks in memory: a slow machine can receive
+/// up to 255 ticks beyond its assigned inputs, and replay history can be
+/// longer still. Enforce bounds appropriate to your roster and device.
 pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
     /// Predict missing controls from the last real input. The session repeats
     /// this prediction until more inputs arrive. Before the first real input
@@ -249,17 +221,20 @@ impl SyncTest {
 /// These settings control how far the game can predict and how the machines
 /// exchange inputs. Each sender uses Postcard to serialize inputs and compresses
 /// the differences between consecutive ticks. With each fresh sample or retry,
-/// it sends every input the recipient has yet to acknowledge, up to 128 ticks.
+/// it sends every input the recipient has yet to acknowledge, up to 510 ticks
+/// in packets of at most 128 ticks.
 /// Large inputs can therefore cost much more bandwidth when packets get lost.
 /// A packet can expand to at most 8 MiB before the game deserializes the inputs.
+/// The receiver can hold up to 128 out-of-order packets per peer. It also
+/// keeps the latest 510 compressed records per peer for departure repairs.
+/// These buffers grow as packets arrive.
 ///
 /// Choose a target of at least 64 bytes and a maximum between that target and
 /// 65,535 bytes. For example, if your transport allows 1,200 bytes and you add
 /// a 20-byte header, set both limits to at most 1,180. Each input must fit in
 /// one packet even on a retry, when acknowledging the other peer’s inputs can
-/// take up to five bytes. On the authority, a departure can add up to eleven
-/// bytes to that header. Each compressed record must also fit in 65,509
-/// bytes so the authority can forward it during recovery.
+/// take up to five bytes. Each compressed record must also fit in 65,519 bytes
+/// so the authority can forward it during recovery.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// The game can predict 0 to 127 ticks ahead. Zero selects lockstep, where
@@ -338,35 +313,40 @@ pub struct Datagram {
     pub bytes: Vec<u8>,
 }
 
-/// Why the authority scheduled a departure.
+/// Why the authority closed a gameplay route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Departure {
     /// The client asked to leave.
     Left,
     /// The authority removed the client.
     Kicked,
+    /// The reliable connection closed unexpectedly.
+    Lost,
 }
 
-/// Use these notices to update the display or close network connections. The
-/// simulation should use [`TickInputs::membership_changes`] instead, so it
-/// removes a departing client at the same tick every time it runs.
+/// Two different results for one snapshot. Matching IDs mean a local replay
+/// differed from the original execution. Neither result is necessarily correct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Desync {
+    pub tick: Tick,
+    pub first: (ClientId, u128),
+    pub second: (ClientId, u128),
+}
+
+/// Connection notices and peer comparisons. Apply membership changes only
+/// through [`TickInputs::membership_changes`], including on replay.
 #[derive(Debug)]
 pub enum Event {
-    /// The session no longer exchanges packets with this peer. The game
-    /// may still have inputs to play from before the departure.
-    Disconnected(ClientId),
-    /// Everyone who needs the departing client's controls has them. If this
-    /// is your ID, close your routes and stop. The authority must still send
-    /// queued reliable messages and let the departing guest close its link.
-    Released { client: ClientId, reason: Departure },
-    /// The authority ended the game. Flush its reliable messages before closing.
+    /// Stop routing gameplay. The authority should still send any queued
+    /// kick notice before closing the control connection.
+    Disconnected { client: ClientId, reason: Departure },
+    /// The authority removed this machine. Stop local play.
+    Kicked,
+    /// The authority ended the game. Drain its reliable notices before closing.
     SessionEnded,
-    /// Two checksums disagree. If both client IDs match, the first value
-    /// came from the original execution and the second from a local replay.
-    /// The application decides whether to stop the game.
-    Desync {
-        tick: Tick,
-        first: (ClientId, u128),
-        second: (ClientId, u128),
-    },
+    /// Two participating machines reported different results.
+    Desync(Desync),
 }
+
+#[cfg(test)]
+mod tests;

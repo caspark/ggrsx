@@ -18,7 +18,7 @@ structure View where
   /-- Each count includes only consecutive inputs from tick zero. -/
   peer : Nat := 0
   third : Nat := 0
-  /-- This is the first tick without C, even if more inputs arrived earlier. -/
+  /-- This is the first tick without C, after every preceding input arrived. -/
   cutoff : Option Nat := none
   /-- The session has issued these frames, including unfinished work. -/
   history : List Frame := []
@@ -58,7 +58,7 @@ def issue (v : View) : View :=
     cutoff. The application stops rather than installing an impossible one. -/
 def install (v : View) (stop : Nat) : View :=
   if v.cutoff == some stop then v
-  else if stop < v.confirmed ∨ stop > v.third ∨ v.cutoff.isSome then { v with failed := some stop }
+  else if stop < v.confirmed ∨ stop ≠ v.third ∨ v.cutoff.isSome then { v with failed := some stop }
   else { v with cutoff := some stop }
 
 inductive Action where
@@ -76,7 +76,7 @@ def step (v : View) : Action → View
 /-- If C has left, we must have its actual inputs all the way to the cutoff. -/
 def Safe (v : View) : Prop :=
   v.confirmed ≤ v.tip ∧ v.tip ≤ v.confirmed + v.prediction ∧ v.confirmed ≤ v.known ∧
-  v.cutoff.getD v.third ≤ v.third
+  v.cutoff.getD v.third = v.third
 
 private theorem advanceSafe (v : View) (h : v.Safe) :
     v.issue.Safe ∧ v.confirmed ≤ v.issue.confirmed := by
@@ -187,6 +187,53 @@ theorem stableHistory (events : List Action) (a : Action) (depth : Nat) :
   intro v n hn
   rw [consistentStep v a h hc n (Nat.lt_of_lt_of_le hn (preserves v a h).2), fixedFrame v a h n hn, hc n hn]
 
+/-- Before installation, a survivor can only confirm actual presses. Once
+    installed, it has the same end as every other survivor. The common end
+    can be chosen retroactively, after both machines have done more work. -/
+def Covered (v : View) (e : Nat) : Prop :=
+  match v.cutoff with
+  | none => v.third ≤ e
+  | some n => n = e
+
+def actual (e n : Nat) : Frame :=
+  ⟨true, if n < e then some (2*n+1) else none, e == n⟩
+
+theorem agrees (v : View) (e n : Nat) (safe : v.Safe) (valid : v.Consistent)
+    (covered : v.Covered e) (lt : n < v.confirmed) : v.history[n]? = some (actual e n) := by
+  rw [valid n lt]
+  cases hc : v.cutoff with
+  | none =>
+    simp [Safe, known, hc] at safe
+    simp [Covered, hc] at covered
+    have ht : n < v.third := by omega
+    have he : n < e := by omega
+    have hp : n < v.peer := by omega
+    simp [frame, actual, hc, ht, he, hp, show e ≠ n by omega]
+  | some k =>
+    simp [Safe, known, hc] at safe
+    simp [Covered, hc] at covered
+    have hp : n < v.peer := by omega
+    have ht : v.third = e := by omega
+    simp [frame, actual, hc, hp, ht, covered]
+    split <;> simp_all
+
+theorem agreement (xs ys : List Action) (p q e n : Nat) :
+    let a := xs.foldl step ({ prediction := p } : View)
+    let b := ys.foldl step ({ prediction := q } : View)
+    a.Covered e → b.Covered e → n < a.confirmed → n < b.confirmed → a.history[n]? = b.history[n]? := by
+  have consistent : ∀ events : List Action, ∀ v : View, v.Safe → v.Consistent →
+      (events.foldl step v).Consistent := by
+    intro events
+    induction events with
+    | nil => exact fun _ _ h => h
+    | cons event _ ih => exact fun v h hc => ih _ (preserves v event h).1 (consistentStep v event h hc)
+  intro a b ha hb na nb
+  have ca : a.Consistent := consistent xs { prediction := p } (by simp [Safe, tip, known]) (by simp [Consistent])
+  have cb : b.Consistent := consistent ys { prediction := q } (by simp [Safe, tip, known]) (by simp [Consistent])
+  rw [agrees a e n (runSafe xs p) ca ha na, agrees b e n (runSafe ys q) cb hb nb]
+
+#print axioms agreement
+#print axioms agrees
 #print axioms stableHistory
 #print axioms preserves
 #print axioms runSafe

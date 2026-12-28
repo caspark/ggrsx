@@ -12,7 +12,7 @@ libraries will take more than renaming a few calls.
 | --- | --- | --- |
 | A roster | Register each player with `SessionBuilder` and submit controls by player handle. | Give each machine a `ClientId`. Combine all the players on that machine into one input per tick. |
 | A connection | Give the session a `NonBlockingSocket` and let it synchronize with the other players. | Connect the machines first. Your game checks who sent each packet and whether it belongs to this game. |
-| A game loop | Call `poll_remote_clients` and `advance_frame`. In lockstep you can ask GGRS to wait briefly for inputs. | Pass incoming packets and elapsed time to the session. Send the packets it returns. Your game decides when to wait and can keep networking while a worker runs the simulation. |
+| A game loop | Call `poll_remote_clients` and `advance_frame`. In lockstep you can ask GGRS to wait briefly for inputs. | Use `Rollback` on the simulation side and `Network` with your transport. Each can make progress while the other is busy. |
 | Spectators | Start a spectator session or allow spectators to join a game in progress. | There is no spectator mode. All participating machines must be known at launch. |
 
 For example, consider three people playing across two machines. With GGRS you
@@ -63,12 +63,13 @@ oldest snapshot you need to keep.
 ## Checking results and pacing play
 
 GGRS has a separate `SyncTestSession` for replay checks. In ggrsx, the same
-`Session` works offline, online and in lockstep. Enable `SyncTest::Replay`
+`Rollback` works offline, online and in lockstep. Enable `SyncTest::Replay`
 to rerun recent ticks, with or without checking the results. When a step
 requests a checksum, submit it under the **resulting snapshot** before the
 next advance. If you miss one, you can submit it and retry. If replaying
-unchanged inputs produces a different checksum, you get the same `Desync`
-event as when peers disagree. You decide whether to stop playing.
+unchanged inputs produces a different checksum, `submit_checksum` returns
+a `Desync`. Peer disagreements arrive through `Network::pop_event`. You
+decide whether to stop playing.
 
 GGRS can issue a `WaitRecommendation`. In ggrsx the game chooses how much to
 slow down. `tick_advantage()` estimates how far ahead your simulation is in
@@ -89,24 +90,30 @@ ends the whole machine's input stream. Choose one machine to coordinate
 membership and give each other machine a reliable, ordered connection to
 it. Gameplay still runs on datagrams without waiting for that connection.
 
-If `advance_tick` leaves `next_tick()` unchanged, check `recovering()` and
-`network_stats(id)`. The latter shows whose inputs or receipts you need
-and when you last received a gameplay packet. Your game decides when to
-warn players or close a connection.
+`Rollback::online` returns a `Rollback` and a `Network`. Move all results
+from `Network::drain_updates()` into one `advance_tick` call. Send any returned assignments straight
+to `Network::apply`, even on a stall. After running the batch, send the
+result of `take_progress()` the same way. Check for progress even if the
+attempt returned no batch. `Rollback::offline` needs only an empty array of
+updates and no network loop.
 
-Call `leave()` on a guest or `kick(id)` on the authority. A decision on
-input 40 takes effect at tick 42. Apply `MembershipChange::Left` in the
-simulation, including on replay. Keep networking until `Event::Released`:
-other machines may still need the guest's final inputs. The authority must
-send its queued release before the guest can close the reliable connection.
-Calling `leave()` on the authority ends the game for everyone.
+If `advance_tick` leaves `next_tick()` unchanged, `waiting_for_input(id)`
+tells you whose inputs the simulation needs. `network_stats(id)` shows
+when you last received a gameplay packet and how many inputs you may need
+to resend. The game decides when to warn players or close a connection.
 
-If one machine has confirmed tick 20 but another missed tick 18 from a
-player who disappeared, the survivors pause. The authority collects their
-reports and forwards any missing inputs before committing the departure.
-Neither survivor has to undo confirmed effects. If the authority itself
-disappears, the game ends. Check `pop_event()` even while paused so you
-can detect this without waiting for the next simulation tick.
+Call `leave()` on a guest or `kick(id)` on the authority. The departing
+machine stops playing immediately. Give the transport a chance to send
+pending reliable notices before closing. If a guest disappears instead,
+tell the authority with `connection_lost(id)`. Losing the authority or
+having it leave ends play for everyone.
+
+Survivors keep the longest consecutive run of actual inputs they received.
+For example, one machine may have received a shot at tick 20 while another
+missed it. The authority collects and forwards missing inputs, so both
+survivors play the shot. If that was the last input, `MembershipChange::Left`
+applies before input 21, including on replay. Networking can finish this
+exchange during a replay or while simulation waits for more inputs.
 
 ## Source and credits
 

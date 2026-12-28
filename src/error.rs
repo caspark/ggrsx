@@ -49,7 +49,7 @@ impl fmt::Display for InvalidInputDelay {
 
 impl Error for InvalidInputDelay {}
 
-/// Only the authority can schedule the removal of a connected guest.
+/// Only the authority can remove a connected guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KickError {
     NotAuthority,
@@ -117,12 +117,14 @@ impl Error for AdvanceError {
     }
 }
 
-/// Once a session fails, it cannot issue more work or send datagrams.
-/// Every event poll returns the original cause.
+/// `Rollback` and `Network` each retain their first failure. If either fails,
+/// the application must stop simulation and networking and ignore late results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionFailure {
     /// The application did not drain events before the queue filled.
     EventOverflow,
+    /// An update between `Rollback` and `Network` is missing, invalid or out of order.
+    InvalidHandoff,
     /// The reliable connection to the membership authority closed.
     AuthorityLost,
     /// This client sent an invalid message on the reliable connection.
@@ -143,6 +145,7 @@ pub enum SessionFailure {
 impl fmt::Display for SessionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidHandoff => f.write_str("missing, out of order or incompatible rollback and network updates"),
             Self::AuthorityLost => f.write_str("lost the reliable connection to the membership authority"),
             Self::InvalidControl(id) => write!(f, "client {} sent an invalid control message", id.0),
             Self::InconsistentRecovery => f.write_str("the survivors disagree about which inputs are available for recovery"),
@@ -150,7 +153,7 @@ impl fmt::Display for SessionFailure {
             Self::HistoryUnavailable(tick) => write!(f, "the session cannot change input {tick} because it is already confirmed or no longer available"),
             Self::TickExhausted => TickExhausted.fmt(f),
             Self::InputSerializationFailed => f.write_str("Postcard could not serialize a local input or its padding"),
-            Self::InputTooLarge => f.write_str("reduce the local input size to fit both the 8 MiB decoded limit and the configured datagram size"),
+            Self::InputTooLarge => f.write_str("reduce the local input size to fit the 8 MiB decoded limit, configured datagram size and reliable repair message"),
         }
     }
 }

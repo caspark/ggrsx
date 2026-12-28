@@ -4,6 +4,8 @@ ggrsx is a standalone Rust rollback library. Applications depend on it through G
 
 Preserve the original licenses and credits. COMPARISON.md explains the practical differences between the libraries and records where the code came from. Elsewhere, explain how the library works today without assuming readers have used another rollback library.
 
+Always pass `--headless` to every `box_game` process in automated runs so no window opens or steals focus.
+
 Run these checks from the repository root:
 
 - `cargo nextest run --all-features`
@@ -11,9 +13,9 @@ Run these checks from the repository root:
 - `cargo clippy --all-targets --all-features --no-deps`
 - `cargo doc --no-deps`
 - `cargo check --lib --target wasm32-unknown-unknown --all-features`
-- `bash verification/check.sh` checks the Lean proofs and compares the model with Rust sessions. See [verification/README.md](verification/README.md) for setup, assumptions and examples.
+- `bash verification/check.sh` checks the Lean proofs and compares the model with Rust rollback and network decisions. See [verification/README.md](verification/README.md) for setup, assumptions and examples.
 
-Use Hegel to exercise different sequences of session operations and packet deliveries. The `hegel` and `hegel-review` Pi skills and license in `.pi/skills` come from https://github.com/hegeldev/hegel-skill at `88dc42e0751539d8c68208a8210f70f34f3e275d`.
+Use Hegel to exercise different sequences of rollback attempts, network operations and packet deliveries. The `hegel` and `hegel-review` Pi skills and license in `.pi/skills` come from https://github.com/hegeldev/hegel-skill at `88dc42e0751539d8c68208a8210f70f34f3e275d`.
 
 ## Readability
 
@@ -48,4 +50,4 @@ Do not rebuild that test binary while the campaign is running. To replay a failu
 
 The simulator moves the clock to the next packet, timer, worker completion or request for a tick. Each direction has its own packet schedule. Faults last for a specified time, not a fixed number of packets, so resends cannot exhaust the fault schedule at startup. When delivery recovers, every remaining machine must confirm at least 96 ticks beyond the furthest simulation at recovery and catch up on receipts.
 
-The game keeps only the snapshots the session says it needs. A separate reference game checks the inputs, shots and resulting state. Statistics count runs that actually reached a condition. The fixed scenarios assert a few important combinations, such as losing a new receipt, filling the sender's window and recovering on that same link. When a client disappears, the survivors must agree on when it left and retain the actual inputs that any survivor confirmed. Test both directions of unequal delivery and a second loss during recovery.
+The game keeps only the snapshots rollback says it needs. A separate reference game checks the inputs, shots and resulting state. Statistics count runs that actually reached a condition. Cover a buffered packet with a newer receipt and recovery on that same link. When a client disappears, the survivors must agree on when it left and retain the longest consecutive prefix any survivor accepted. Test both directions of unequal delivery and a second loss during recovery.

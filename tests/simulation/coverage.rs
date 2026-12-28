@@ -13,7 +13,6 @@ pub struct Coverage {
     pub busy_packet: u64,
     pub checksums: u64,
     pub stalls: u64,
-    pub blocked: u64,
     pub retries: u64,
     pub backlog: u32,
     pub prediction: u32,
@@ -25,76 +24,63 @@ pub struct Coverage {
     pub protected: u64,
     pub skips: u64,
     pub padding: u64,
-    pub no_batch_confirm: u64,
+    pub grouped: u64,
+    pub stale_attempts: u64,
     pub steps: u64,
     pub split_packets: u64,
     pub held_then_acked: bool,
-    pub stalled_then_acked: bool,
     pub busy_loss: bool,
-    pub busy_prepare: bool,
+    pub busy_stop: bool,
     pub transferred: u32,
-    pub departed_checksum_ahead: bool,
-    pub unequal_freeze: bool,
-    pub cutoff: Option<u32>,
     pub departures: u64,
     pub departure_corrections: u64,
+    pub coalesced: u64,
+    pub delayed_local: u64,
+    pub evictions: u64,
+    pub simultaneous: [u32; 2],
+    pub longest_writer_wait: u64,
 }
 
 impl Coverage {
-    /// Each event counts a whole run at most once. A thousand lost packets
-    /// in one partition are not evidence of a thousand different histories.
     pub fn record(&self, tc: &TestCase) {
         for (label, reached) in [
-            ("guest received prepare during a batch", self.busy_prepare),
-            (
-                "transferred a missing input during recovery",
-                self.transferred > 0,
-            ),
-            (
-                "received a checksum past the final cutoff",
-                self.departed_checksum_ahead,
-            ),
-            (
-                "lost a guest while the authority was simulating",
-                self.busy_loss,
-            ),
-            (
-                "survivors froze at different confirmations",
-                self.unequal_freeze,
-            ),
+            ("Stop during execution", self.busy_stop),
+            ("reliable repair delivered", self.transferred > 0),
+            ("loss with authority busy", self.busy_loss),
             ("lost a packet at or beyond tick 32", self.late_loss > 0),
             ("delivered out of order", self.reordered > 0),
             (
                 "withheld receipts and later caught up",
                 self.held_then_acked,
             ),
-            (
-                "recovered a full window after losing a new receipt",
-                self.stalled_then_acked,
-            ),
-            (
-                "sent an input packet starting past the latest ACK",
-                self.split_packets > 0,
-            ),
-            ("stalled before collecting controls", self.blocked > 0),
-            ("filled all 128 resend slots", self.backlog == 128),
-            ("corrected an input prediction", self.rollback > 0),
-            ("corrected membership", self.departure_corrections > 0),
+            ("split outstanding window", self.split_packets > 0),
+            ("beyond 128 outstanding", self.backlog > 128),
             ("corrected at least eight ticks", self.rollback >= 8),
             ("corrected without advancing", self.corrections_only > 0),
-            ("confirmed without a batch", self.no_batch_confirm > 0),
-            ("received a correction during a batch", self.invalidated > 0),
+            ("corrected membership", self.departure_corrections > 0),
             (
-                "replayed unchanged inputs and corrected a prediction in one batch",
+                "attempt while newer facts in transit",
+                self.stale_attempts > 0,
+            ),
+            (
+                "serviced multiple arrivals before polling events",
+                self.grouped > 0,
+            ),
+            ("outstanding predictions invalidated", self.invalidated > 0),
+            (
+                "unchanged replay and correction together",
                 self.replay_correction > 0,
             ),
+            ("changed verified checksum", self.replaced > 0),
             (
-                "changed a checksum inside the verified replay window",
-                self.replaced > 0,
-            ),
-            (
-                "protected an edge or command and also reduced delay",
+                "protected an input and also reduced delay",
                 self.protected > 0 && self.skips > 0,
+            ),
+            ("coalesced receiver publications", self.coalesced > 0),
+            ("two outstanding local messages", self.delayed_local > 0),
+            (
+                "both orders of simultaneous completion and arrival",
+                !self.simultaneous.contains(&0),
             ),
         ] {
             if reached {
@@ -102,10 +88,7 @@ impl Coverage {
             }
         }
         tc.event_value("sends during faults", self.varied as f64);
-        tc.event_value(
-            "last tick with network faults enabled",
-            self.last_varied.into(),
-        );
+        tc.event_value("last tick during faults", self.last_varied.into());
         tc.event_value(
             "percentage of sends during faults",
             100. * self.varied as f64 / self.sent as f64,
@@ -113,5 +96,9 @@ impl Coverage {
         tc.event_value("greatest prediction depth", self.prediction.into());
         tc.event_value("deepest correction", self.rollback.into());
         tc.event_value("peak outstanding inputs", self.backlog.into());
+        tc.event_value(
+            "longest scheduled reliable write (ms)",
+            self.longest_writer_wait as f64,
+        );
     }
 }

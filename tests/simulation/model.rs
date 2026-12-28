@@ -1,5 +1,5 @@
 use super::scenario::{IDS, Scenario, choice};
-use ggrsx::{ClientInput, Input, MembershipChange, TickInputs};
+use ggrsx::{ClientId, ClientInput, Input, MembershipChange, TickInputs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,14 +11,20 @@ pub struct Controls {
 
 impl Input for Controls {
     fn predict(&self) -> Self {
+        // Deliberately non-idempotent: chaining predictions would change
+        // this number again on every tick of a gap.
         Self {
+            number: self.number + 1,
             held: self.held,
-            ..Self::default()
+            shot: None,
         }
     }
 
     fn pad(&self) -> Self {
-        self.predict()
+        Self {
+            held: self.held,
+            ..Default::default()
+        }
     }
 
     fn can_skip(&self, previous: &Self) -> bool {
@@ -41,7 +47,6 @@ pub struct Script {
 
 impl Script {
     pub fn new(scenario: &Scenario, client: usize, count: u32) -> Self {
-        let mut inputs = Vec::new();
         let mut samples = Vec::new();
         let mut target = scenario.players[client].delay;
         for n in 0..count {
@@ -59,129 +64,165 @@ impl Script {
                 }
             } else {
                 Controls {
-                    number: n + 1,
-                    ..Controls::default()
+                    number: [20000, 40000, 0, 60000][client] + 2 * n + 1,
+                    shot: Some(n),
+                    held: n.is_multiple_of(2),
                 }
             };
 
+            samples.push(Sample {
+                target,
+                controls,
+                assigned_until: 0,
+            });
+        }
+        let mut script = Self {
+            samples,
+            inputs: Vec::new(),
+        };
+        script.plan();
+        script
+    }
+
+    pub fn plan(&mut self) {
+        self.inputs.clear();
+        for (n, sample) in self.samples.iter_mut().enumerate() {
+            let controls = &sample.controls;
             // A sample can move earlier only by giving up its place entirely.
             // Never lose a change of direction or a single press of fire.
-            let desired = (n + target) as usize;
-            let held = inputs.last().is_some_and(|last: &Controls| last.held);
+            let desired = n + sample.target as usize;
+            let held = self.inputs.last().is_some_and(|last: &Controls| last.held);
             let redundant =
                 controls.held == held && controls.shot.is_none() && controls.number == 0;
-            if desired >= inputs.len() || !redundant {
-                while inputs.len() < desired {
-                    inputs.push(Controls {
+            if desired >= self.inputs.len() || !redundant {
+                while self.inputs.len() < desired {
+                    self.inputs.push(Controls {
                         held,
                         ..Controls::default()
                     });
                 }
-                inputs.push(controls.clone());
+                self.inputs.push(controls.clone());
             }
-            samples.push(Sample {
-                target,
-                controls,
-                assigned_until: inputs.len() as u32,
-            });
+            sample.assigned_until = self.inputs.len() as u32;
         }
-        Self { samples, inputs }
     }
 }
 
+/// Each input before `until` is in the script. A closed stream is complete.
+/// `Network`, the application inbox and `Rollback` can each see a different prefix.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct World {
-    pub checksum: u128,
-    pub shots: u32,
+pub struct Stream {
+    pub until: u32,
+    pub closed: bool,
 }
 
-impl World {
-    pub fn play(mut self, inputs: &TickInputs<Controls>) -> Self {
-        let mut value = 0u128;
-        for player in &inputs.clients {
-            let input = &player.input;
-            value = value * 1000
-                + u128::from(input.number)
-                + u128::from(input.held) * 2
-                + u128::from(input.shot.is_some());
-            self.shots += u32::from(input.shot.is_some());
-        }
-        self.checksum = self.checksum.wrapping_mul(31).wrapping_add(value);
-        self
-    }
+pub type View = [Stream; 4];
+
+pub fn known(view: &View, count: usize) -> u32 {
+    view[..count]
+        .iter()
+        .filter(|s| !s.closed)
+        .map(|s| s.until)
+        .min()
+        .unwrap()
 }
 
 pub struct Reference {
     pub scripts: Vec<Script>,
-    pub inputs: Vec<TickInputs<Controls>>,
-    pub states: Vec<World>,
-    /// Commands keep the sample number that created them, even after delay.
-    pub shots: Vec<(u64, u32)>,
+    /// Only the authority's irrevocable decisions enter the reference game.
+    pub ends: [Option<u32>; 4],
 }
 
 impl Reference {
-    pub fn new(scenario: &Scenario, count: u32, departure: Option<u32>) -> Self {
-        let scripts: Vec<_> = (0..scenario.players.len())
-            .map(|i| Script::new(scenario, i, count))
-            .collect();
-        let mut states = vec![World::default()];
-        let mut inputs = Vec::new();
-        let mut expected = World::default();
-        let mut shots = Vec::new();
-        for n in 0..count {
-            let mut tick = TickInputs {
-                clients: Vec::new(),
-                membership_changes: Vec::new(),
-            };
-            for i in [1, 0, 2].into_iter().take(scripts.len()) {
-                if i == 2 && departure.is_some_and(|end| n >= end) {
-                    if departure == Some(n) {
-                        tick.membership_changes.push(MembershipChange::Left(IDS[i]));
-                    }
-                    continue;
-                }
-                if let Some(shot) = scripts[i].inputs[n as usize].shot {
-                    shots.push((IDS[i].0, shot));
-                }
-                tick.clients.push(ClientInput {
-                    client: IDS[i],
-                    input: scripts[i].inputs[n as usize].clone(),
-                });
-            }
-
-            let value = if scenario.changing() {
-                let mut total = 0;
-                for (weight, entry) in [1, 1000, 1_000_000]
-                    .into_iter()
-                    .zip(tick.clients.iter().rev())
-                {
-                    total += weight
-                        * match (entry.input.held, entry.input.shot) {
-                            (false, None) => 0,
-                            (false, Some(_)) => 1,
-                            (true, None) => 2,
-                            (true, Some(_)) => 3,
-                        };
-                    if entry.input.shot.is_some() {
-                        expected.shots += 1;
-                    }
-                }
-                total
-            } else {
-                // The two players count from one after their initial delays.
-                // Calculate their result directly, without consulting the script.
-                1000 * u128::from((n + 1).saturating_sub(scenario.players[1].delay))
-                    + u128::from((n + 1).saturating_sub(scenario.players[0].delay))
-            };
-            expected.checksum = expected.checksum.wrapping_mul(31).wrapping_add(value);
-            inputs.push(tick);
-            states.push(expected);
-        }
+    pub fn new(settings: &Scenario) -> Self {
         Self {
-            scripts,
-            inputs,
-            states,
-            shots,
+            scripts: (0..settings.players.len())
+                .map(|i| Script::new(settings, i, 1024))
+                .collect(),
+            ends: [None; 4],
         }
     }
+
+    pub fn actual(&self, n: u32) -> TickInputs<Controls> {
+        let mut clients = Vec::new();
+        let mut membership_changes = Vec::new();
+        for (i, script) in self.scripts.iter().enumerate() {
+            match self.ends[i] {
+                Some(end) if end == n => membership_changes.push(MembershipChange::Left(IDS[i])),
+                Some(end) if end < n => (),
+                _ => clients.push(ClientInput {
+                    client: IDS[i],
+                    input: script.inputs[n as usize].clone(),
+                }),
+            }
+        }
+        clients.sort_by_key(|entry| entry.client);
+        membership_changes.sort_by_key(|MembershipChange::Left(id)| *id);
+        TickInputs {
+            clients,
+            membership_changes,
+        }
+    }
+
+    pub fn forecast(&self, view: &View, n: u32) -> TickInputs<Controls> {
+        let mut clients = Vec::new();
+        let mut membership_changes = Vec::new();
+        for i in [3, 1, 0, 2] {
+            if i >= self.scripts.len() {
+                continue;
+            }
+            let Stream { until, closed } = view[i];
+            if closed && until <= n {
+                if n == until {
+                    membership_changes.push(MembershipChange::Left(IDS[i]));
+                }
+                continue;
+            }
+
+            let inputs = &self.scripts[i].inputs;
+            let input = if n < until {
+                inputs[n as usize].clone()
+            } else {
+                match inputs[..until as usize].last() {
+                    Some(actual) => Controls {
+                        number: actual.number + 1,
+                        held: actual.held,
+                        shot: None,
+                    },
+                    None => Controls::default(),
+                }
+            };
+            clients.push(ClientInput {
+                client: IDS[i],
+                input,
+            });
+        }
+        TickInputs {
+            clients,
+            membership_changes,
+        }
+    }
+}
+
+pub type Shot = (ClientId, u32);
+
+/// Include the identity of every shooter and the order of simultaneous departures.
+pub fn play(mut state: u128, frame: &TickInputs<Controls>) -> u128 {
+    let mut add = |word: u64| {
+        state = state
+            .wrapping_mul(0x100000001b3)
+            .wrapping_add(u128::from(word));
+    };
+    add(frame.membership_changes.len() as u64);
+    for MembershipChange::Left(id) in &frame.membership_changes {
+        add(id.0);
+    }
+    add(frame.clients.len() as u64);
+    for entry in &frame.clients {
+        add(entry.client.0);
+        add(entry.input.number.into());
+        add(entry.input.held.into());
+        add(entry.input.shot.map_or(0, |n| u64::from(n) + 1));
+    }
+    state
 }

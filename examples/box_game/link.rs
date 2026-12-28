@@ -1,6 +1,6 @@
 //! UDP carries gameplay. TCP establishes a fresh session
 //! token and carries the session's reliable messages after startup.
-use ggrsx::{ClientId, Input, Session};
+use ggrsx::{ClientId, Input, Network};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -80,7 +80,7 @@ impl Channel {
     }
 }
 
-/// The ports double as client IDs. All windows know the full roster, but
+/// The ports double as client IDs. All clients know the full roster, but
 /// guests only open a TCP connection to the lowest port, the authority.
 pub struct Link {
     socket: UdpSocket,
@@ -92,13 +92,11 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn bind() -> Result<Self> {
-        let mut roster = std::env::args()
-            .skip(1)
-            .map(|s| s.parse::<u16>().map(|port| ClientId(port.into())))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+    pub fn bind(mut roster: Vec<ClientId>) -> Result<Self> {
         if !(2..=3).contains(&roster.len()) {
-            return Err("Usage: box_game LOCAL_PORT PEER_PORT [OTHER_PEER_PORT]".into());
+            return Err(
+                "Usage: box_game [--headless] LOCAL_PORT PEER_PORT [OTHER_PEER_PORT]".into(),
+            );
         }
         let local = roster[0];
         roster.sort_unstable();
@@ -118,7 +116,7 @@ impl Link {
         })
     }
 
-    pub async fn connect(&mut self) -> Result<()> {
+    pub async fn connect(&mut self, wait: impl AsyncFn()) -> Result<()> {
         if self.local == self.authority {
             let listener = TcpListener::bind(address(self.local))?;
             listener.set_nonblocking(true)?;
@@ -126,21 +124,21 @@ impl Link {
                 let stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        super::waiting().await;
+                        wait().await;
                         continue;
                     }
                     Err(e) => return Err(e.into()),
                 };
 
                 let mut channel = Channel::new(stream)?;
-                let hello = read_setup(&mut channel).await?;
+                let hello = read_setup(&mut channel, &wait).await?;
                 let (id, roster) = postcard::take_from_bytes::<ClientId>(&hello)?;
                 if roster != postcard::to_allocvec(&self.roster)?
                     || id == self.local
                     || !self.roster.contains(&id)
                     || self.channels.contains_key(&id)
                 {
-                    return Err("The windows disagree on which ports are playing".into());
+                    return Err("The clients disagree on which ports are playing".into());
                 }
                 self.channels.insert(id, channel);
             }
@@ -149,7 +147,7 @@ impl Link {
             let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             self.token = token.to_le_bytes();
             for channel in self.channels.values_mut() {
-                send_setup(channel, &self.token).await?;
+                send_setup(channel, &self.token, &wait).await?;
             }
         } else {
             let mut retry = Instant::now();
@@ -171,13 +169,16 @@ impl Link {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                super::waiting().await;
+                wait().await;
             };
 
             let mut channel = Channel::new(stream)?;
             let hello = postcard::to_allocvec(&(self.local, &self.roster))?;
-            send_setup(&mut channel, &hello).await?;
-            self.token = read_setup(&mut channel).await?.as_slice().try_into()?;
+            send_setup(&mut channel, &hello, &wait).await?;
+            self.token = read_setup(&mut channel, &wait)
+                .await?
+                .as_slice()
+                .try_into()?;
             self.channels.insert(self.authority, channel);
         }
         Ok(())
@@ -193,7 +194,21 @@ impl Link {
         }
     }
 
-    pub fn poll<I: Input>(&mut self, now: Duration, session: &mut Session<I>) -> Result<()> {
+    pub fn poll<I: Input>(&mut self, now: Duration, network: &mut Network<I>) -> Result<()> {
+        self.channels.retain(|&id, channel| {
+            for _ in 0..32 {
+                match channel.read() {
+                    Ok(Some(bytes)) => network.receive_reliable(id, &bytes),
+                    Ok(None) => break,
+                    Err(_) => {
+                        network.connection_lost(id);
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
         // Return to rendering even if unrelated packets keep arriving.
         let mut buffer = [0; 65_536];
         for _ in 0..256 {
@@ -203,40 +218,29 @@ impl Link {
                 Err(e) => return Err(e.into()),
             };
             if source.ip() == Ipv4Addr::LOCALHOST && n >= 8 && buffer[..8] == self.token {
-                session.receive_datagram(now, ClientId(source.port().into()), &buffer[8..n]);
+                network.receive_datagram(now, ClientId(source.port().into()), &buffer[8..n]);
             }
         }
 
-        self.channels.retain(|&id, channel| {
-            for _ in 0..32 {
-                match channel.read() {
-                    Ok(Some(bytes)) => session.receive_reliable(id, &bytes),
-                    Ok(None) => break,
-                    Err(_) => {
-                        session.connection_lost(id);
-                        return false;
-                    }
-                }
-            }
-            true
-        });
         Ok(())
     }
 
-    pub fn flush<I: Input>(&mut self, session: &mut Session<I>) -> bool {
+    pub fn flush<I: Input>(&mut self, network: &mut Network<I>) -> bool {
         let mut drained = true;
         self.channels.retain(|&id, channel| {
             for _ in 0..32 {
                 match channel.flush() {
                     Ok(true) => {
-                        let Some(bytes) = session.pop_reliable(id) else {
-                            return true;
+                        let Some(bytes) = network.pop_reliable(id) else {
+                            // A kick disables gameplay immediately. Give the
+                            // final TCP frame to the socket before closing.
+                            return network.network_stats(id).is_some();
                         };
                         channel.queue(&bytes);
                     }
                     Ok(false) => break,
                     Err(_) => {
-                        session.connection_lost(id);
+                        network.connection_lost(id);
                         return false;
                     }
                 }
@@ -246,26 +250,22 @@ impl Link {
         });
         drained
     }
-
-    pub fn close(&mut self, id: ClientId) {
-        self.channels.remove(&id);
-    }
 }
 
-async fn send_setup(channel: &mut Channel, bytes: &[u8]) -> io::Result<()> {
+async fn send_setup(channel: &mut Channel, bytes: &[u8], wait: &impl AsyncFn()) -> io::Result<()> {
     channel.queue(bytes);
     while !channel.flush()? {
-        super::waiting().await;
+        wait().await;
     }
     Ok(())
 }
 
-async fn read_setup(channel: &mut Channel) -> io::Result<Vec<u8>> {
+async fn read_setup(channel: &mut Channel, wait: &impl AsyncFn()) -> io::Result<Vec<u8>> {
     loop {
         if let Some(bytes) = channel.read()? {
             return Ok(bytes);
         }
-        super::waiting().await;
+        wait().await;
     }
 }
 

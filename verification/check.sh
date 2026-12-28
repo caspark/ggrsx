@@ -5,43 +5,54 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export LEAN_PATH="$work"
 
+case "${1:-short}" in
+    short) export GGRSX_DEPTH=1; paths=14996; graph='2934 game states, 11389 transitions, 3550 final corrections' ;;
+    long) export GGRSX_DEPTH=2; paths=573727; graph='108240 game states, 542534 transitions, 31136 final corrections' ;;
+    *) echo 'usage: bash verification/check.sh [short|long]' >&2; exit 1 ;;
+esac
 lean --version | grep -F 'version 4.35.0,'
-lean -DwarningAsError=true -o "$work/Model.olean" Model.lean | tee "$work/proofs"
-for theorem in preserves runSafe stableHistory; do
-    grep -Fxq "'View.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" "$work/proofs"
+for module in Model Window Recovery Trace Split Directed; do
+    lean -DwarningAsError=true -o "$work/$module.olean" "$module.lean" | tee -a "$work/proofs"
 done
-lean -DwarningAsError=true -o "$work/Trace.olean" Trace.lean
-lean -DwarningAsError=true -o "$work/Window.olean" Window.lean | tee "$work/window"
-for theorem in valid retained; do
-    grep -Fxq "'Window.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" "$work/window"
+for theorem in View.preserves View.runSafe View.stableHistory View.agrees View.agreement \
+    Window.decodeSuffix Window.initial Window.preserves Window.retained Window.unacked \
+    Recovery.initial Recovery.preserves Recovery.complete Recovery.outstanding; do
+    grep -Fxq -e "'$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" \
+        -e "'$theorem' depends on axioms: [propext, Quot.sound]" \
+        -e "'$theorem' depends on axioms: [propext]" "$work/proofs" || {
+        echo "Missing proof or unexpected dependency: $theorem" >&2; exit 1;
+    }
 done
-grep -Fxq "'Window.decodeSuffix' depends on axioms: [propext, Quot.sound]" "$work/window"
-lean -DwarningAsError=true -o "$work/Recovery.olean" Recovery.lean
-lean -DwarningAsError=true -o "$work/Plans.olean" Plans.lean | tee "$work/plans"
-grep -Fxq "'Plan.stable' depends on axioms: [propext, Classical.choice, Quot.sound]" "$work/plans"
-lean -DwarningAsError=true --run Search.lean "$work/traces" | tee "$work/search"
+lean -DwarningAsError=true --run Search.lean "$work/traces" "$GGRSX_DEPTH" | tee "$work/search"
 for checked in \
-    'valid and invalid press and departure controls' \
-    'all voting edges and three witnesses' \
-    'all recovery edges and six witnesses' \
-    'all game edges, service continuations and seven witnesses'; do
-    grep -Fxq "Checked $checked" "$work/search" || { echo "Missing: $checked" >&2; exit 1; }
+    'Checked press and departure controls' \
+    'removal: 1236 states, 2363 edges' \
+    'blocked report: FIFO deadlock: loseB D/C.stop B/C.stop' \
+    'blocked report: 1126 states, 2083 edges' \
+    'rejected late input after removal at zero' \
+    'pair: 585 states, 768 edges' \
+    'discard held ACK: 735 states, 956 edges' \
+    'worker P=0: 182 states, 454 edges' \
+    'worker P=1: 410 states, 1098 edges' \
+    'worker P=8: 690 states, 1926 edges' \
+    "$graph" 'Checked game edges and service continuations' 'Checked directed schedules'; do
+    grep -Fxq "$checked" "$work/search" || { echo "Missing: $checked" >&2; exit 1; }
 done
 
 cd ..
 export GGRSX_TRACES="$work/traces"
 cargo nextest run --test model --no-capture 2>&1 | tee "$work/results"
-grep -Fq 'Compared 335137 distinct paths (335118 distinct scripts)' "$work/results"
+grep -Fq "Compared $paths distinct paths" "$work/results"
 
-# A's first step guesses both missing presses. Claim that A confirmed it.
-# A compiler failure or missing test must not count as a rejected observation.
-printf '%s\n' 'a 0:1200:0:0/1/0:1/1/0:2/8/0 ask:0:1 view:0 | 1:0:1:0:0:0:0=1,1=0,2=0,;:' > "$work/traces"
+# Claim that a prediction is final. An unrelated failure (including the
+# manifest check on this deliberately short file) must not count as rejection.
+printf '%s\n' 'wrong 0:1200:0:0/1/0:1/1/0 ask:0:1 view:0 | 1 1:0:1:0:0:1,:0=1,1=0,;:' > "$work/traces"
 if cargo nextest run --test model --no-capture > "$work/negative" 2>&1; then
     echo 'Accepted premature confirmation' >&2
     exit 1
 fi
-if ! grep -Fq 'unexpected observations on path a at action 2 (view:0)' "$work/negative"; then
+if ! grep -Fq 'unexpected observations on path wrong at action 2 (view:0)' "$work/negative"; then
     tail -50 "$work/negative" >&2
     exit 1
 fi
-echo 'Rejected premature confirmation on path a'
+echo 'Rejected premature confirmation'

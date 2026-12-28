@@ -1,67 +1,112 @@
-use super::{scenario::Scenario, simulate};
-use ggrsx::{AdvanceError, ClientId, Input, Options, Session, SessionFailure, Tick};
+use super::{
+    Transport,
+    link::Message,
+    mesh::Mesh,
+    model::Controls,
+    scenario::{IDS, Scenario},
+    simulate,
+};
+use ggrsx::{
+    AdvanceError, ClientId, Input, NetworkUpdate, Options, Rollback, SessionFailure, Tick,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[test]
-fn a_full_resend_window_recovers_in_mixed_lockstep() {
-    let mut scenario = Scenario::seeded(12, 2);
-    scenario.players[0].delay = 127;
-    scenario.players[0].prediction = 127;
-    scenario.players[1].delay = 0;
-    scenario.players[1].prediction = 0;
-    scenario.start_ms = 0;
-    scenario.limit = 64;
-
-    let coverage = simulate(&scenario);
-    assert_eq!(coverage.backlog, 128);
-    assert!(coverage.blocked > 0 && coverage.retries > 0 && coverage.split_packets > 0);
+fn mixed_lockstep_recovers_after_filling_more_than_a_packet() {
+    let mut settings = Scenario::seeded(12, 2);
+    settings.players[0].delay = 127;
+    settings.players[0].prediction = 127;
+    settings.players[1].delay = 0;
+    settings.players[1].prediction = 0;
+    settings.start_ms = 0;
+    settings.limit = 64;
+    let result = simulate(settings).0;
+    assert!(result.backlog >= 128 && result.retries > 0 && result.split_packets > 0);
 }
 
 #[test]
-fn the_sender_stalls_until_receipts_can_get_back() {
-    let mut scenario = Scenario::seeded(7, 2);
-    scenario.start_ms = 0;
-    scenario.heal_ms = 4200;
-    scenario.loss_percent = 0;
-    scenario.jitter_ms = 0;
-    for player in &mut scenario.players {
-        player.delay = 0;
-        player.prediction = 127;
-        player.worker_ms = 0;
-        player.period_ms = 14;
-    }
-
-    // B has sent enough future inputs that A runs out of resend space
-    // before it reaches its prediction limit. B cannot reply for 2,100 ms,
-    // long enough for A to fill all 128 slots and try again.
-    scenario.players[0].delay = 8;
-    scenario.players[1].delay = 16;
-    let result = simulate(&scenario);
-    assert!(result.stalled_then_acked, "{result:?}");
-}
-
-#[test]
-fn a_partition_forces_the_longest_possible_correction() {
-    let mut scenario = Scenario::seeded(7, 2);
-    scenario.start_ms = 0;
-    scenario.heal_ms = 2900;
-    scenario.loss_percent = 100;
-    scenario.interval = 1;
-    for player in &mut scenario.players {
-        player.delay = 0;
-        player.prediction = 127;
-        player.worker_ms = 0;
-    }
-
-    // Neither machine has heard from the other when it reaches the last
-    // prediction slot. Healing must restore snapshot zero and replace all 127
-    // guesses without disconnecting either player.
-    let result = simulate(&scenario);
+fn maximum_distance_rollback_after_a_partition() {
+    let mut settings = Scenario::fixed(2, 127);
+    settings.heal_ms = 3000;
+    settings.loss_percent = 100;
+    settings.interval = 1;
+    let result = simulate(settings).0;
     assert_eq!(result.prediction, 127);
     assert_eq!(result.rollback, 127);
     assert_eq!(result.backlog, 128);
     assert_eq!(result.departures, 0);
+}
+
+#[test]
+fn a_held_successor_preserves_its_own_receipt() {
+    // A delay fill splits across several packets. Send a new copy of
+    // the second packet, then an old copy with an obsolete receipt.
+    let mut settings = Scenario::fixed(2, 0);
+    settings.players[1].delay = 127;
+    let mut mesh = Mesh::new(settings);
+    let first = mesh.turn(0).remove(0);
+    let original = mesh.turn(1);
+    mesh.receive(&first);
+    mesh.turn(1);
+    let sent = mesh.turn(1);
+    let Message::Inputs { start, end, ack: 0 } = original[1].message else {
+        panic!("expected second range")
+    };
+    assert!(start > 0 && end <= 128);
+    let newer = sent.iter().find(|packet|matches!(packet.message, Message::Inputs {start:s, end:e, ack:1} if (s,e)==(start,end))).unwrap();
+    mesh.receive(newer);
+    mesh.receive(&original[1]);
+    assert_eq!(mesh.nodes[0].incoming[1].ack, 0);
+    assert_eq!(mesh.nodes[0].incoming[1].until, 0);
+    mesh.receive(&original[0]);
+    assert_eq!(mesh.nodes[0].incoming[1].ack, 1);
+    assert_eq!(mesh.nodes[0].incoming[1].until, end);
+    Transport::default().heal(&mut mesh);
+}
+
+#[test]
+fn a_full_window_can_be_sent_again_without_an_ack_gate() {
+    let mut settings = Scenario::fixed(2, 127);
+    for player in &mut settings.players {
+        player.delay = 127;
+    }
+    let mut mesh = Mesh::new(settings);
+    // B gets no A inputs. Its last legal submission supplies A with 255.
+    for _ in 0..128 {
+        for packet in mesh.turn(1) {
+            mesh.receive(&packet);
+        }
+    }
+    assert_eq!(mesh.nodes[0].incoming[1].until, 255);
+    for _ in 0..383 {
+        mesh.turn(0);
+    }
+    assert_eq!(mesh.nodes[0].game.completed, 382);
+    assert_eq!(mesh.nodes[0].game.assigned(), 510);
+    assert_eq!(
+        mesh.nodes[0]
+            .net
+            .network_stats(IDS[1])
+            .unwrap()
+            .unacked_inputs,
+        510
+    );
+    assert!(mesh.nodes[0].game.rollback.waiting_for_input(IDS[1]));
+    mesh.timer(0);
+    let retry = mesh.packets(0);
+    let mut next = 0;
+    for packet in retry {
+        if let Message::Inputs { start, end, .. } = packet.message {
+            assert_eq!(start, next);
+            next = end;
+        }
+        mesh.receive(&packet);
+    }
+    assert_eq!(next, 510);
+    assert_eq!(mesh.nodes[1].incoming[0].until, 510);
+    assert_eq!(mesh.nodes[1].incoming[0].ack, 255);
+    Transport::default().heal(&mut mesh);
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,199 +127,232 @@ impl Input for Payload {
 }
 
 #[test]
-fn the_largest_single_input_survives_loss_and_retry() {
+fn the_largest_record_survives_retry_and_reliable_forwarding() {
     let options = Options {
         target_bytes: 64,
-        max_bytes: 65_535,
+        max_bytes: 65535,
         ..Options::default()
     };
-    let a = ClientId(1);
-    let b = ClientId(2);
-    let mut sender = Session::new(a, a, [b], options).unwrap();
-    let mut receiver = Session::new(b, a, [a], options).unwrap();
-
-    // For this pattern the vector length contains a single 0xff. It splits
-    // the literals into two runs, so their tags need four bytes in total.
-    // The vector and record lengths take three bytes each, and the sender
-    // reserves 26 bytes for the reliable recovery message.
-    let sample = Payload(vec![0x55; 65_535 - 36]);
-    sender.advance_tick(|| sample.clone()).unwrap();
+    let [a, b, _, _] = IDS;
+    let c = ClientId(u64::MAX);
+    let (_, mut host) = Rollback::<Payload>::online(a, a, [b, c], options).unwrap();
+    let (_, mut donor) = Rollback::<Payload>::online(b, a, [a, c], options).unwrap();
+    let (mut rollback, mut sender) = Rollback::online(c, a, [a, b], options).unwrap();
+    // Reserve the largest Data tag, source and tick (16 bytes). The vector
+    // and record lengths use three bytes each, the literal runs four more.
+    let sample = Payload(vec![0x55; 65535 - 26]);
+    let issued = rollback.advance_tick([], || sample.clone()).unwrap();
+    sender.apply(issued.assignments.unwrap());
     let lost = sender.pop_datagram().unwrap();
-
-    // An ordinary input header takes only three bytes here.
-    assert_eq!(lost.bytes.len(), options.max_bytes - 26 + 3);
-    assert!(sender.pop_datagram().is_none());
-
+    assert_eq!(lost.bytes.len(), 65535 - 16 + 3);
+    assert!(sender.pop_datagram().is_some() && sender.pop_datagram().is_none());
     sender.handle_timeout(Duration::ZERO);
     while let Some(packet) = sender.pop_datagram() {
-        receiver.receive_datagram(Duration::ZERO, a, &packet.bytes);
+        if packet.destination == b {
+            donor.receive_datagram(Duration::ZERO, c, &packet.bytes);
+        }
     }
-
-    let batch = receiver.advance_tick(Payload::default).unwrap().unwrap();
-    assert_eq!(batch.steps[0].inputs.clients[0].input, sample);
-    while let Some(packet) = receiver.pop_datagram() {
-        sender.receive_datagram(Duration::from_millis(1), b, &packet.bytes);
+    assert_eq!(donor.network_stats(c).unwrap().received_until, Tick(1));
+    while let Some(packet) = donor.pop_datagram() {
+        if packet.destination == c {
+            sender.receive_datagram(Duration::from_millis(1), b, &packet.bytes);
+        }
     }
     assert_eq!(sender.network_stats(b).unwrap().unacked_inputs, 0);
+    host.connection_lost(c);
+    donor.receive_reliable(a, &host.pop_reliable(b).unwrap());
+    let data = donor.pop_reliable(a).unwrap();
+    assert_eq!(data.len(), 65535 - 16 + 12);
+    assert_eq!(&data[12..], &lost.bytes[3..]);
+    host.receive_reliable(b, &data);
+    host.receive_reliable(b, &donor.pop_reliable(a).unwrap());
+    let updates: Vec<_> = host.drain_updates().collect();
+    assert!(
+        matches!(&updates[..], [NetworkUpdate::Inputs {client,start:Tick(0),values},NetworkUpdate::Left {client:lost,end:Tick(1)}]
+        if *client == c && *lost == c && values == std::slice::from_ref(&sample))
+    );
 
-    let mut too_large = Session::new(a, a, [b], options).unwrap();
+    let (mut failed, _) = Rollback::online(c, a, [a, b], options).unwrap();
+    failed.set_target_input_delay(3).unwrap();
     let mut over = sample;
     over.0.push(0x55);
+    let expected = AdvanceError::SessionFailed(SessionFailure::InputTooLarge);
+    assert_eq!(failed.advance_tick([], || over).unwrap_err(), expected);
+    assert_eq!(failed.local_input(Tick::ZERO), None);
+    assert_eq!(failed.next_tick(), Tick::ZERO);
     assert_eq!(
-        too_large.advance_tick(|| over).unwrap_err(),
-        AdvanceError::SessionFailed(SessionFailure::InputTooLarge)
+        failed.advance_tick([], || unreachable!()).unwrap_err(),
+        expected
     );
-    assert_eq!(too_large.local_input(Tick::ZERO), None);
-    assert!(too_large.pop_datagram().is_none());
 }
 
 #[test]
-fn early_checksum_waits_for_the_corrected_snapshot() {
-    use super::model::Controls;
-    use ggrsx::Event;
-    use std::num::NonZeroU32;
-
-    for corrected in [22, 33] {
-        let options = Options {
-            max_prediction: 1,
-            checksum_interval: NonZeroU32::new(1),
-            ..Options::default()
-        };
-        let a = ClientId(1);
-        let b = ClientId(2);
-        let mut local = Session::new(a, a, [b], options).unwrap();
-        let mut peer = Session::new(b, a, [a], options).unwrap();
-
-        // A guessed B's first input and computed checksum 11. B has both
-        // real inputs and computed 22. Let B's checksum overtake its input.
-        local.advance_tick(Controls::default).unwrap().unwrap();
-        local.submit_checksum(Tick(1), 11);
-        peer.receive_datagram(Duration::ZERO, a, &local.pop_datagram().unwrap().bytes);
-        peer.advance_tick(|| Controls {
-            number: 1,
-            ..Controls::default()
-        })
-        .unwrap()
+fn timer_releases_a_held_receipt_only_after_decoding() {
+    let [a, b, _, _] = IDS;
+    let options = Options {
+        target_bytes: 64,
+        ..Options::default()
+    };
+    let (mut ra, mut na) = Rollback::<Payload>::online(a, a, [b], options).unwrap();
+    let (mut rb, mut nb) = Rollback::<Payload>::online(b, a, [a], options).unwrap();
+    let sample = Payload(vec![0; 4 * 1024 * 1024 + 1]);
+    let first = rb.advance_tick([], || sample.clone()).unwrap();
+    nb.apply(first.assignments.unwrap());
+    let gap = nb.pop_datagram().unwrap();
+    nb.apply(rb.take_progress().unwrap().unwrap());
+    na.apply(
+        ra.advance_tick([], Payload::default)
+            .unwrap()
+            .assignments
+            .unwrap(),
+    );
+    nb.receive_datagram(Duration::ZERO, a, &na.pop_datagram().unwrap().bytes);
+    let next = rb
+        .advance_tick(nb.drain_updates(), || sample.clone())
         .unwrap();
-        peer.submit_checksum(Tick(1), 22);
-        peer.advance_tick(Controls::default).unwrap().unwrap();
-
-        let inputs =
-            std::iter::from_fn(|| peer.pop_datagram().map(|p| p.bytes)).collect::<Vec<_>>();
-        local.receive_reliable(b, &peer.pop_reliable(a).unwrap());
-        assert!(peer.pop_reliable(a).is_none());
-        assert!(local.advance_tick(Controls::default).unwrap().is_none());
-        assert_eq!(local.confirmed_until(), Tick::ZERO);
-        assert!(local.pop_event().unwrap().is_none());
-
-        for bytes in inputs {
-            local.receive_datagram(Duration::from_millis(1), b, &bytes);
+    nb.apply(next.assignments.unwrap());
+    let mut held = false;
+    while let Some(packet) = nb.pop_datagram() {
+        if packet.bytes.starts_with(&[0, 1, 1]) {
+            na.receive_datagram(Duration::ZERO, b, &packet.bytes);
+            held = true;
         }
-
-        let correction = local.advance_tick(Controls::default).unwrap().unwrap();
-        assert_eq!(correction.start, Tick::ZERO);
-        assert!(local.confirmed_until() >= Tick(1));
-        assert!(local.pop_event().unwrap().is_none());
-
-        for step in correction.steps {
-            local.submit_checksum(step.snapshot_tick, corrected);
-        }
-        local.advance_tick(Controls::default).unwrap();
-        if corrected != 22 {
-            let Some(Event::Desync {
-                tick,
-                first,
-                second,
-            }) = local.pop_event().unwrap()
-            else {
-                panic!("expected a mismatch after the corrected checksum was submitted");
-            };
-            assert_eq!((tick, first, second), (Tick(1), (b, 22), (a, 33)));
-        }
-        assert!(local.pop_event().unwrap().is_none());
     }
+    assert!(held);
+    assert_eq!(na.network_stats(b).unwrap().acked_until, Tick(0));
+    na.receive_datagram(Duration::ZERO, b, &gap.bytes);
+    let stats = na.network_stats(b).unwrap();
+    assert_eq!(
+        (stats.received_until, stats.acked_until),
+        (Tick(1), Tick(0))
+    );
+    let due = na.next_timeout().unwrap();
+    na.handle_timeout(due);
+    let stats = na.network_stats(b).unwrap();
+    assert_eq!(
+        (stats.received_until, stats.acked_until),
+        (Tick(2), Tick(1))
+    );
+    let mut values = Vec::new();
+    for update in na.drain_updates() {
+        let NetworkUpdate::Inputs { values: run, .. } = update else {
+            panic!()
+        };
+        values.extend(run);
+    }
+    assert_eq!(values, [sample.clone(), sample]);
 }
 
 #[test]
-fn an_unwritable_control_connection_does_not_slow_confirmation() {
-    // Run the same 120 ms round trip twice. Keep the application from taking
-    // reliable messages for longer than the session can retain every checksum.
-    let live = play_with_backpressure(false);
-    let stalled = play_with_backpressure(true);
-    assert_eq!(live, stalled);
-    assert!(live.last().unwrap().0 > Tick(400));
+fn a_malformed_suffix_cannot_ack_or_poison_the_valid_retry() {
+    let [a, b, _, _] = IDS;
+    let options = Options::default();
+    let (mut ra, mut na) = Rollback::<Controls>::online(a, a, [b], options).unwrap();
+    let (mut rb, mut nb) = Rollback::<Controls>::online(b, a, [a], options).unwrap();
+    na.apply(
+        ra.advance_tick([], Controls::default)
+            .unwrap()
+            .assignments
+            .unwrap(),
+    );
+    nb.receive_datagram(Duration::ZERO, a, &na.pop_datagram().unwrap().bytes);
+    rb.set_target_input_delay(4).unwrap();
+    let issued = rb
+        .advance_tick(nb.drain_updates(), Controls::default)
+        .unwrap();
+    nb.apply(issued.assignments.unwrap());
+    let valid = std::iter::from_fn(|| nb.pop_datagram())
+        .find(|p| p.bytes.starts_with(&[0, 0, 1]))
+        .unwrap();
+    let mut broken = valid.bytes.clone();
+    broken.pop();
+    assert!(!na.receive_datagram(Duration::ZERO, b, &broken));
+    let before = na.network_stats(b).unwrap();
+    assert_eq!(
+        (
+            before.last_received,
+            before.received_until,
+            before.acked_until
+        ),
+        (None, Tick(0), Tick(0))
+    );
+    assert!(na.drain_updates().next().is_none());
+    assert!(na.receive_datagram(Duration::ZERO, b, &valid.bytes));
+    let after = na.network_stats(b).unwrap();
+    assert_eq!(
+        (after.received_until, after.acked_until),
+        (Tick(5), Tick(1))
+    );
 }
 
-fn play_with_backpressure(stalled: bool) -> Vec<(Tick, Tick)> {
-    use super::model::Controls;
-    use std::{collections::VecDeque, num::NonZeroU32};
-    let ids = [ClientId(8), ClientId(4)];
-    let mut sessions = [0, 1].map(|i| {
-        Session::new(
-            ids[i],
-            ids[0],
-            [ids[1 - i]],
-            Options {
-                checksum_interval: Some(NonZeroU32::MIN),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    });
-    let mut packets = VecDeque::new();
-    let mut progress = Vec::new();
-    let mut resumed = false;
-    for frame in 0..550u32 {
-        let now = Duration::from_millis(u64::from(frame) * 15);
-        while packets.front().is_some_and(|(due, _, _, _)| *due <= frame) {
-            let (_, i, reliable, bytes): (u32, usize, bool, Vec<u8>) = packets.pop_front().unwrap();
-            if reliable {
-                sessions[1 - i].receive_reliable(ids[i], &bytes);
-            } else {
-                sessions[1 - i].receive_datagram(now, ids[i], &bytes);
-            }
-        }
-        for (i, session) in sessions.iter_mut().enumerate() {
-            session.handle_timeout(now);
-            if frame == 120 || frame == 360 {
-                session
-                    .set_target_input_delay(if frame == 120 { 12 } else { 0 })
-                    .unwrap();
-            }
-            if let Some(batch) = session.advance_tick(Controls::default).unwrap() {
-                for step in batch.steps {
-                    // One intentional error after healing must still reach the
-                    // authority. Earlier matching checksums must not trigger it.
-                    let mismatch = step.snapshot_tick == Tick(500) && i == 1;
-                    session.submit_checksum(step.snapshot_tick, u128::from(mismatch));
-                }
-            }
-            while let Some(packet) = session.pop_datagram() {
-                packets.push_back((frame + 4, i, false, packet.bytes));
-            }
-            if !stalled || frame >= 420 {
-                while let Some(bytes) = session.pop_reliable(ids[1 - i]) {
-                    packets.push_back((frame + 4, i, true, bytes));
-                }
-            }
-            while let Some(event) = session.pop_event().unwrap() {
-                let ggrsx::Event::Desync {
-                    tick,
-                    first,
-                    second,
-                } = event
-                else {
-                    panic!("unexpected notice {event:?}");
-                };
-                assert!(!resumed);
-                assert_eq!(tick, Tick(500));
-                assert_eq!(first.1 + second.1, 1);
-                assert_ne!(first.0, second.0);
-                resumed = true;
-            }
-        }
-        progress.push((sessions[0].confirmed_until(), sessions[1].confirmed_until()));
+#[test]
+fn correction_only_retry_incorporates_every_run_before_one_decision() {
+    let mut settings = Scenario::fixed(3, 8);
+    settings.interval = 1;
+    settings.players[0].replay = 12;
+    settings.players[0].verify = true;
+    let mut mesh = Mesh::new(settings);
+    for _ in 0..9 {
+        mesh.turn(0);
     }
-    assert!(resumed);
-    progress
+    assert_eq!(mesh.nodes[0].game.sampled, 9);
+    assert_eq!(mesh.nodes[0].game.completed, 8);
+    for _ in 0..4 {
+        for packet in mesh.turn(1) {
+            if packet.dest == 0 {
+                mesh.receive(&packet);
+            }
+        }
+    }
+    mesh.issue(0);
+    assert!(mesh.nodes[0].game.work.is_some());
+    assert!(mesh.nodes[0].game.outbox.is_empty());
+    assert_eq!(mesh.nodes[0].game.rollback.next_tick(), Tick(8));
+    assert_eq!(mesh.coverage.corrections_only, 1);
+    assert_eq!(mesh.coverage.rollback, 8);
+    assert_eq!(mesh.coverage.coalesced, 1);
+    // Another batch of facts arrives before this correction finishes.
+    for packet in mesh.turn(2) {
+        if packet.dest == 0 {
+            mesh.receive(&packet);
+        }
+    }
+    mesh.finish(0);
+    assert_eq!(mesh.nodes[0].game.settled, 0);
+    assert!(mesh.nodes[0].game.outbox.is_empty());
+    assert_eq!(mesh.coverage.invalidated, 1);
+    mesh.turn(0);
+    assert_eq!(mesh.nodes[0].game.sampled, 9);
+    assert_eq!(mesh.nodes[0].game.completed, 9);
+    assert_eq!(mesh.nodes[0].game.settled, 1);
+    Transport::default().heal(&mut mesh);
+}
+
+#[test]
+fn a_reduction_can_consume_a_sample_on_the_first_stall() {
+    let mut settings = Scenario::fixed(2, 1);
+    settings.players[0].delay = 3;
+    let mut mesh = Mesh::new(settings);
+    let script = &mut mesh.reference.scripts[0];
+    script.samples[1].controls = Controls {
+        held: true,
+        ..Default::default()
+    };
+    for sample in &mut script.samples[1..] {
+        sample.target = 0;
+    }
+    script.plan();
+    mesh.turn(0);
+    assert_eq!(mesh.nodes[0].assigned, 4);
+    for _ in 0..4 {
+        mesh.turn(0);
+        assert_eq!(mesh.nodes[0].game.completed, 1);
+        assert_eq!(mesh.nodes[0].game.sampled, 2);
+        assert_eq!(mesh.nodes[0].assigned, 4);
+        assert_eq!(mesh.nodes[0].game.rollback.effective_input_delay(), 2);
+    }
+    assert_eq!(mesh.coverage.skips, 1);
+    Transport::default().heal(&mut mesh);
+    assert!(mesh.coverage.protected > 0);
+    assert!(mesh.nodes[1].game.shots.contains(&(IDS[0], 2)));
 }

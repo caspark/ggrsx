@@ -24,13 +24,33 @@ impl Input for Pad {
 
 const IDS: [ClientId; 2] = [ClientId(71), ClientId(2)];
 
-fn pair(options: Options) -> [Session<Pad>; 2] {
-    std::array::from_fn(|i| Session::new(IDS[i], IDS[0], [IDS[1 - i]], options).unwrap())
+fn pair(options: Options) -> [(Rollback<Pad>, Network<Pad>); 2] {
+    std::array::from_fn(|i| Rollback::online(IDS[i], IDS[0], [IDS[1 - i]], options).unwrap())
+}
+
+fn attempt(
+    r: &mut Rollback<Pad>,
+    n: &mut Network<Pad>,
+    collect: impl FnOnce() -> Pad,
+) -> Option<SimulationBatch<Pad>> {
+    let attempt = r.advance_tick(n.drain_updates(), collect).unwrap();
+    if let Some(update) = attempt.assignments {
+        n.apply(update);
+    }
+    if attempt
+        .batch
+        .as_ref()
+        .is_none_or(|batch| batch.steps.iter().all(|step| !step.needs_checksum))
+        && let Some(progress) = r.take_progress().unwrap()
+    {
+        n.apply(progress);
+    }
+    attempt.batch
 }
 
 #[test]
 fn only_accepted_datagrams_count_as_contact() {
-    let [mut a, mut b] = pair(Options::default());
+    let [(_, mut a), (_, mut b)] = pair(Options::default());
     let start = Duration::from_secs(300);
 
     a.handle_timeout(start);
@@ -84,18 +104,25 @@ fn only_accepted_datagrams_count_as_contact() {
 
 #[test]
 fn a_reliable_leave_is_not_gameplay_contact() {
-    let [mut host, mut guest] = pair(Options::default());
+    let [(_, mut host), (_, mut guest)] = pair(Options::default());
     guest.leave();
     host.receive_reliable(IDS[1], &guest.pop_reliable(IDS[0]).unwrap());
 
-    assert!(host.pop_event().unwrap().is_none());
-    assert_eq!(host.network_stats(IDS[1]).unwrap().last_received, None);
+    assert!(
+        matches!(host.pop_event().unwrap(), Some(Event::Disconnected { client, reason: Departure::Left }) if client == IDS[1])
+    );
+    assert!(host.network_stats(IDS[1]).is_none());
+    assert!(
+        matches!(host.drain_updates().next(), Some(NetworkUpdate::Left { client, end: Tick(0) }) if client == IDS[1])
+    );
+    guest.connection_lost(IDS[0]);
+    assert!(guest.pop_event().unwrap().is_none());
 }
 
 #[test]
 fn repeated_inputs_and_receipts_count_as_contact_without_advancing() {
-    let [mut a, mut b] = pair(Options::default());
-    a.advance_tick(|| Pad(7)).unwrap().unwrap();
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options::default());
+    attempt(&mut ra, &mut a, || Pad(7)).unwrap();
     let input = a.pop_datagram().unwrap();
 
     for millis in [3, 3, 5] {
@@ -110,18 +137,18 @@ fn repeated_inputs_and_receipts_count_as_contact_without_advancing() {
     }
 
     // Give B more than one local input so only A limits the known prefix.
-    b.set_target_input_delay(2).unwrap();
-    b.advance_tick(Pad::default).unwrap().unwrap();
-    assert_eq!(b.inputs_known_until(), Tick(1));
+    rb.set_target_input_delay(2).unwrap();
+    attempt(&mut rb, &mut b, Pad::default).unwrap();
+    assert_eq!(rb.inputs_known_until(), Tick(1));
 }
 
 #[test]
 fn probes_and_retries_continue_during_a_lockstep_wait() {
-    let [mut a, mut b] = pair(Options {
+    let [(mut ra, mut a), (_, mut b)] = pair(Options {
         max_prediction: 0,
         ..Default::default()
     });
-    assert!(a.advance_tick(Pad::default).unwrap().is_none());
+    assert!(attempt(&mut ra, &mut a, Pad::default).is_none());
     a.handle_timeout(Duration::ZERO);
     let ping = a.pop_datagram().unwrap();
     let inputs = a.pop_datagram().unwrap();
@@ -151,10 +178,10 @@ fn probes_and_retries_continue_during_a_lockstep_wait() {
         Some(Duration::from_secs(5))
     );
     assert!(a.receive_datagram(Duration::from_secs(5), IDS[1], &second_pong.bytes));
-    assert!(a.network_stats(IDS[1]).unwrap().waiting_for_input);
+    assert!(ra.waiting_for_input(IDS[1]));
 }
 
-fn deliver(from: &mut Session<Pad>, id: ClientId, to: &mut Session<Pad>) {
+fn deliver(from: &mut Network<Pad>, id: ClientId, to: &mut Network<Pad>) {
     while let Some(packet) = from.pop_datagram() {
         to.receive_datagram(Duration::ZERO, id, &packet.bytes);
     }
@@ -163,131 +190,124 @@ fn deliver(from: &mut Session<Pad>, id: ClientId, to: &mut Session<Pad>) {
 #[test]
 fn exact_prediction_limit_before_and_after_confirmation() {
     for max_prediction in [0, 1, 8] {
-        let [mut a, mut b] = pair(Options {
+        let [(mut ra, mut a), (mut rb, mut b)] = pair(Options {
             max_prediction,
             ..Default::default()
         });
         for tip in 0..max_prediction {
-            assert!(!a.network_stats(IDS[1]).unwrap().waiting_for_input);
-            let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+            assert!(!ra.waiting_for_input(IDS[1]));
+            let batch = attempt(&mut ra, &mut a, Pad::default).unwrap();
 
             assert_eq!(batch.start, Tick(tip));
             assert_eq!(batch.steps[0].inputs.clients[0].input, Pad::default());
-            assert_eq!(a.confirmed_until(), Tick::ZERO);
+            assert_eq!(ra.confirmed_until(), Tick::ZERO);
         }
 
-        assert!(a.network_stats(IDS[1]).unwrap().waiting_for_input);
-        assert!(a.advance_tick(Pad::default).unwrap().is_none());
-        assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
+        assert!(ra.waiting_for_input(IDS[1]));
+        assert!(attempt(&mut ra, &mut a, Pad::default).is_none());
+        assert!(attempt(&mut ra, &mut a, || unreachable!()).is_none());
 
-        b.advance_tick(|| Pad(8)).unwrap();
+        attempt(&mut rb, &mut b, || Pad(8));
         deliver(&mut b, IDS[1], &mut a);
-        assert!(!a.network_stats(IDS[1]).unwrap().waiting_for_input);
-        let batch = a.advance_tick(|| unreachable!()).unwrap().unwrap();
+        assert!(ra.waiting_for_input(IDS[1]));
+        let batch = attempt(&mut ra, &mut a, || unreachable!()).unwrap();
 
         assert_eq!(batch.start, Tick(0));
         assert_eq!(batch.steps[0].inputs.clients[0].input, Pad(8));
-        assert_eq!(a.confirmed_until(), Tick(1));
-        assert_eq!(a.next_tick(), Tick(max_prediction + 1));
-        assert!(a.advance_tick(Pad::default).unwrap().is_none());
+        assert_eq!(ra.confirmed_until(), Tick(1));
+        assert_eq!(ra.next_tick(), Tick(max_prediction + 1));
+        assert!(attempt(&mut ra, &mut a, Pad::default).is_none());
     }
 }
 
 #[test]
-fn one_receipt_makes_room_for_padding_but_does_not_supply_an_input() {
-    let [mut a, mut b] = pair(Options {
+fn padding_needs_no_receipt_and_a_receipt_cannot_unlock_prediction() {
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options {
         max_prediction: 1,
         ..Default::default()
     });
-    a.advance_tick(Pad::default).unwrap().unwrap();
+    attempt(&mut ra, &mut a, Pad::default).unwrap();
     let first = a.pop_datagram().unwrap();
-    b.advance_tick(|| Pad(7)).unwrap().unwrap();
+    attempt(&mut rb, &mut b, || Pad(7)).unwrap();
     let remote = b.pop_datagram().unwrap();
 
-    // Tick 128 would be the 129th outstanding input, even though only
-    // tick zero has been assigned so far.
-    a.set_target_input_delay(127).unwrap();
-    let stats = a.network_stats(IDS[1]).unwrap();
-    assert_eq!(stats.unacked_inputs, 1);
-    assert!(stats.waiting_for_input && stats.waiting_for_ack);
-    assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
+    ra.set_target_input_delay(127).unwrap();
+    assert!(attempt(&mut ra, &mut a, || Pad(4)).is_none());
+    assert_eq!(ra.local_input(Tick(128)), Some(&Pad(4)));
+    assert_eq!(a.network_stats(IDS[1]).unwrap().unacked_inputs, 129);
+    assert!(ra.waiting_for_input(IDS[1]));
 
     assert!(b.receive_datagram(Duration::ZERO, IDS[0], &first.bytes));
     deliver(&mut b, IDS[1], &mut a);
-    let stats = a.network_stats(IDS[1]).unwrap();
-    assert!(stats.waiting_for_input && !stats.waiting_for_ack);
-
-    assert!(a.advance_tick(|| Pad(4)).unwrap().is_none());
-    assert_eq!(a.local_input(Tick(128)), Some(&Pad(4)));
     assert_eq!(a.network_stats(IDS[1]).unwrap().unacked_inputs, 128);
-    assert!(!a.network_stats(IDS[1]).unwrap().waiting_for_ack);
+    assert!(attempt(&mut ra, &mut a, || unreachable!()).is_none());
 
     assert!(a.receive_datagram(Duration::ZERO, IDS[1], &remote.bytes));
-    let batch = a.advance_tick(|| unreachable!()).unwrap().unwrap();
+    let batch = attempt(&mut ra, &mut a, || unreachable!()).unwrap();
     assert_eq!(batch.start, Tick::ZERO);
-    assert_eq!(a.next_tick(), Tick(2));
-
-    a.set_target_input_delay(0).unwrap();
-    assert!(a.network_stats(IDS[1]).unwrap().waiting_for_ack);
+    assert_eq!(ra.next_tick(), Tick(2));
 }
 
 #[test]
-fn raising_delay_after_sampling_only_blocks_the_next_fresh_sample() {
-    let [mut a, mut b] = pair(Options {
+fn raising_delay_after_sampling_affects_only_the_next_fresh_sample() {
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options {
         max_prediction: 1,
         ..Default::default()
     });
-    a.advance_tick(Pad::default).unwrap().unwrap();
-    assert!(a.advance_tick(|| Pad(9)).unwrap().is_none());
-    a.set_target_input_delay(127).unwrap();
-    let stats = a.network_stats(IDS[1]).unwrap();
-    assert!(stats.waiting_for_input && !stats.waiting_for_ack);
-
-    // B has never seen A's inputs. Supply enough for A to reach tick 2
-    // with prediction still available, so only the receipt can block it.
-    b.set_target_input_delay(1).unwrap();
-    b.advance_tick(Pad::default).unwrap().unwrap();
+    attempt(&mut ra, &mut a, Pad::default).unwrap();
+    assert!(attempt(&mut ra, &mut a, || Pad(9)).is_none());
+    ra.set_target_input_delay(127).unwrap();
+    rb.set_target_input_delay(1).unwrap();
+    attempt(&mut rb, &mut b, Pad::default).unwrap();
     deliver(&mut b, IDS[1], &mut a);
-    let stats = a.network_stats(IDS[1]).unwrap();
-    assert_eq!(stats.unacked_inputs, 2);
-    assert!(!stats.waiting_for_input && !stats.waiting_for_ack);
 
-    a.advance_tick(|| unreachable!()).unwrap().unwrap();
-    assert_eq!(a.next_tick(), Tick(2));
-    assert_eq!(a.local_input(Tick(1)), Some(&Pad(9)));
-
-    let stats = a.network_stats(IDS[1]).unwrap();
-    assert!(!stats.waiting_for_input && stats.waiting_for_ack);
-    assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
+    attempt(&mut ra, &mut a, || unreachable!()).unwrap();
+    assert_eq!(ra.local_input(Tick(1)), Some(&Pad(9)));
+    assert_eq!(a.network_stats(IDS[1]).unwrap().unacked_inputs, 2);
+    attempt(&mut ra, &mut a, || Pad(10)).unwrap();
+    assert_eq!(ra.local_input(Tick(129)), Some(&Pad(10)));
+    assert_eq!(a.network_stats(IDS[1]).unwrap().unacked_inputs, 130);
 }
 
 #[test]
-fn a_departing_guest_needs_no_space_after_assigning_its_final_input() {
-    let [mut host, mut guest] = pair(Options::default());
-    guest.set_target_input_delay(127).unwrap();
-    guest.advance_tick(Pad::default).unwrap().unwrap();
-    assert!(guest.network_stats(IDS[0]).unwrap().waiting_for_ack);
-
+fn kick_seals_both_directions_before_any_new_tick() {
+    let [(mut ra, mut host), (mut rb, mut guest)] = pair(Options::default());
+    rb.set_target_input_delay(127).unwrap();
+    attempt(&mut rb, &mut guest, Pad::default).unwrap();
+    let late = guest.pop_datagram().unwrap();
+    attempt(&mut ra, &mut host, Pad::default).unwrap();
+    host.handle_timeout(Duration::ZERO);
     host.kick(IDS[1]).unwrap();
-    host.advance_tick(Pad::default).unwrap().unwrap();
-    deliver(&mut host, IDS[0], &mut guest);
-    let stats = guest.network_stats(IDS[0]).unwrap();
-    assert_eq!(stats.unacked_inputs, 128);
-    assert!(!stats.waiting_for_ack);
-    guest.advance_tick(|| unreachable!()).unwrap().unwrap();
-    assert_eq!(guest.next_tick(), Tick(2));
-}
 
-#[test]
-fn a_kick_cannot_be_repeated_after_link_loss_or_session_failure() {
-    let [mut host, _] = pair(Options::default());
-    host.kick(IDS[1]).unwrap();
-    host.connection_lost(IDS[1]);
-    assert!(host.recovering());
+    assert!(host.pop_datagram().is_none());
+    assert!(host.next_timeout().is_none());
+    assert!(!host.receive_datagram(Duration::ZERO, IDS[1], &late.bytes));
     assert_eq!(host.kick(IDS[1]), Err(KickError::NotActiveGuest(IDS[1])));
+    assert!(matches!(
+        host.pop_event().unwrap(),
+        Some(Event::Disconnected {
+            reason: Departure::Kicked,
+            ..
+        })
+    ));
+    guest.receive_reliable(IDS[0], &host.pop_reliable(IDS[1]).unwrap());
+    guest.connection_lost(IDS[0]);
+    assert!(matches!(guest.pop_event().unwrap(), Some(Event::Kicked)));
+    assert!(guest.next_timeout().is_none());
+    assert!(guest.pop_datagram().is_none());
 
-    let [mut host, _] = pair(Options::default());
-    host.kick(IDS[1]).unwrap();
+    host.connection_lost(IDS[1]);
+    assert!(host.pop_event().unwrap().is_none());
+    let batch = attempt(&mut ra, &mut host, Pad::default).unwrap();
+    assert_eq!(
+        batch.steps[0].inputs.membership_changes,
+        [MembershipChange::Left(IDS[1])]
+    );
+}
+
+#[test]
+fn failure_preempts_kicks_timers_and_late_updates() {
+    let [(_, mut host), (mut rb, mut guest)] = pair(Options::default());
     host.receive_reliable(IDS[1], &[]);
     assert_eq!(
         host.kick(IDS[1]),
@@ -295,32 +315,15 @@ fn a_kick_cannot_be_repeated_after_link_loss_or_session_failure() {
             IDS[1]
         )))
     );
-}
 
-#[test]
-fn recovery_and_failure_suppress_both_waits() {
-    let [mut host, mut guest] = pair(Options {
-        max_prediction: 1,
-        ..Default::default()
-    });
-    host.handle_timeout(Duration::ZERO);
-    let in_flight = host.pop_datagram().unwrap();
-
-    for (session, id) in [(&mut host, IDS[1]), (&mut guest, IDS[0])] {
-        session.set_target_input_delay(127).unwrap();
-        session.advance_tick(Pad::default).unwrap().unwrap();
-        let stats = session.network_stats(id).unwrap();
-        assert!(stats.waiting_for_input && stats.waiting_for_ack);
-
-        session.connection_lost(id);
-        let stats = session.network_stats(id).unwrap();
-        assert!(!stats.waiting_for_input && !stats.waiting_for_ack);
-        assert_eq!(session.next_timeout(), None);
-    }
-
-    assert!(host.recovering());
-    assert!(!guest.receive_datagram(Duration::from_millis(1), IDS[0], &in_flight.bytes));
-    assert_eq!(guest.network_stats(IDS[0]).unwrap().last_received, None);
+    let late = rb.advance_tick([], Pad::default).unwrap();
+    guest.connection_lost(IDS[0]);
+    guest.apply(late.assignments.unwrap());
+    guest.apply(rb.take_progress().unwrap().unwrap());
+    guest.leave();
+    assert!(guest.pop_datagram().is_none());
+    assert!(guest.pop_reliable(IDS[0]).is_none());
+    assert!(guest.next_timeout().is_none());
     assert_eq!(
         guest.pop_event().unwrap_err(),
         SessionFailure::AuthorityLost
@@ -330,27 +333,23 @@ fn recovery_and_failure_suppress_both_waits() {
 #[test]
 #[should_panic(expected = "checksum for snapshot 1")]
 fn a_checksum_cannot_be_submitted_twice_for_one_batch() {
-    let mut s = Session::new(
+    let mut s = Rollback::offline(
         IDS[0],
-        IDS[0],
-        [],
         Options {
             checksum_interval: std::num::NonZeroU32::new(1),
             ..Default::default()
         },
     )
     .unwrap();
-    s.advance_tick(Pad::default).unwrap();
+    let _ = s.advance_tick([], Pad::default).unwrap();
     s.submit_checksum(Tick(1), 7);
     s.submit_checksum(Tick(1), 7);
 }
 
 #[test]
 fn distance_one_compares_replayed_result_and_requires_submission() {
-    let mut s = Session::new(
+    let mut s = Rollback::offline(
         IDS[0],
-        IDS[0],
-        [],
         Options {
             sync_test: SyncTest::Replay {
                 distance: NonZeroU16::MIN,
@@ -361,72 +360,66 @@ fn distance_one_compares_replayed_result_and_requires_submission() {
         },
     )
     .unwrap();
-    s.advance_tick(Pad::default).unwrap();
+    let _ = s.advance_tick([], Pad::default).unwrap();
 
     assert!(matches!(
-        s.advance_tick(|| unreachable!()),
+        s.advance_tick([], || unreachable!()),
         Err(AdvanceError::MissingChecksum(Tick(1)))
     ));
-    assert!(s.pop_event().unwrap().is_none());
     s.submit_checksum(Tick(1), 7);
 
-    let batch = s.advance_tick(Pad::default).unwrap().unwrap();
+    let batch = s.advance_tick([], Pad::default).unwrap().batch.unwrap();
 
     assert_eq!(batch.start, Tick(0));
-    s.submit_checksum(Tick(1), 8);
-    assert!(matches!(s.pop_event().unwrap(), Some(Event::Desync {
+    assert!(matches!(s.submit_checksum(Tick(1), 8), Some(Desync {
         tick: Tick(1), first: (id, 7), second: (other, 8)
     }) if id == IDS[0] && other == id));
     s.submit_checksum(Tick(2), 9);
-    assert!(s.advance_tick(Pad::default).unwrap().is_some());
+    assert!(s.advance_tick([], Pad::default).unwrap().batch.is_some());
     assert_eq!(s.confirmed_until(), Tick(2));
 }
 
 #[test]
 fn lockstep_peers_detect_different_results() {
-    let [mut a, mut b] = pair(Options {
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options {
         max_prediction: 0,
         checksum_interval: Some(NonZeroU32::MIN),
         ..Default::default()
     });
-
-    assert!(a.advance_tick(Pad::default).unwrap().is_none());
+    assert!(attempt(&mut ra, &mut a, Pad::default).is_none());
     deliver(&mut a, IDS[0], &mut b);
-    b.advance_tick(Pad::default).unwrap().unwrap();
+    attempt(&mut rb, &mut b, Pad::default).unwrap();
     deliver(&mut b, IDS[1], &mut a);
-    a.advance_tick(|| unreachable!()).unwrap().unwrap();
-    a.submit_checksum(Tick(1), 42);
-    b.submit_checksum(Tick(1), 99);
-    a.advance_tick(Pad::default).unwrap();
-    deliver(&mut a, IDS[0], &mut b);
+    attempt(&mut ra, &mut a, || unreachable!()).unwrap();
+    ra.submit_checksum(Tick(1), 42);
+    rb.submit_checksum(Tick(1), 99);
+    a.apply(ra.take_progress().unwrap().unwrap());
+    b.apply(rb.take_progress().unwrap().unwrap());
 
     assert!(b.pop_event().unwrap().is_none());
-    b.advance_tick(Pad::default).unwrap();
-
     let bytes = b.pop_reliable(IDS[0]).unwrap();
     a.receive_reliable(IDS[1], &bytes);
     assert!(
-        matches!(a.pop_event().unwrap(), Some(Event::Desync {tick: Tick(1),first:(x,42),second:(y,99)}) if [x,y]==IDS)
+        matches!(a.pop_event().unwrap(), Some(Event::Desync(Desync { tick: Tick(1), first: (x, 42), second: (y, 99) })) if [x, y] == IDS)
     );
 }
 
 #[test]
 fn replay_uses_departure_tick_instead_of_current_membership() {
-    let [mut a, mut b] = pair(Options {
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options {
         sync_test: SyncTest::Replay {
             distance: NonZeroU16::new(3).unwrap(),
             verify: false,
         },
         ..Default::default()
     });
-    b.advance_tick(Pad::default).unwrap();
+    attempt(&mut rb, &mut b, Pad::default);
     deliver(&mut b, IDS[1], &mut a);
     for _ in 0..3 {
-        a.advance_tick(Pad::default).unwrap();
+        attempt(&mut ra, &mut a, Pad::default);
     }
     a.connection_lost(IDS[1]);
-    assert!(a.advance_tick(|| unreachable!()).unwrap().is_none());
-    let batch = a.advance_tick(Pad::default).unwrap().unwrap();
+    let batch = attempt(&mut ra, &mut a, Pad::default).unwrap();
 
     assert_eq!(batch.start, Tick(0));
     assert_eq!(batch.steps[0].inputs.clients.len(), 2);
@@ -446,13 +439,13 @@ fn ticks_never_wrap() {
 
 #[test]
 fn pacing_is_independent_of_submission_delay() {
-    let [mut a, mut b] = pair(Options::default());
-    b.set_target_input_delay(30).unwrap();
+    let [(mut ra, mut a), (mut rb, mut b)] = pair(Options::default());
+    rb.set_target_input_delay(30).unwrap();
 
     for step in 0..120 {
         let now = Duration::from_millis(step * 16);
-        for s in [&mut a, &mut b] {
-            s.advance_tick(Pad::default).unwrap().unwrap();
+        for (r, s) in [(&mut ra, &mut a), (&mut rb, &mut b)] {
+            attempt(r, s, Pad::default).unwrap();
             s.handle_timeout(now);
         }
         while let Some(d) = a.pop_datagram() {

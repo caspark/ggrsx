@@ -2,12 +2,15 @@
 //! See examples/README.md for the launch commands.
 mod link;
 
-use ggrsx::{ClientId, Event, Input, Options, Session, SimulationBatch, Tick, TickInputs};
+use ggrsx::{
+    ClientId, Event, Input, Network, Options, Rollback, SimulationBatch, Tick, TickInputs,
+};
 use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -33,7 +36,15 @@ impl Input for Controls {
     }
 }
 
-fn controls() -> Controls {
+fn controls(headless: bool, tick: Tick) -> Controls {
+    if headless {
+        // Change direction every second and a half to exercise prediction.
+        return Controls {
+            x: if tick.0 % 180 < 90 { 1 } else { -1 },
+            y: 0,
+        };
+    }
+
     Controls {
         x: is_key_down(KeyCode::D) as i8 - is_key_down(KeyCode::A) as i8,
         y: is_key_down(KeyCode::S) as i8 - is_key_down(KeyCode::W) as i8,
@@ -83,7 +94,7 @@ struct Timeline(BTreeMap<Tick, World>);
 impl Timeline {
     fn execute(
         &mut self,
-        session: &mut Session<Controls>,
+        rollback: &mut Rollback<Controls>,
         batch: SimulationBatch<Controls>,
     ) -> Result<()> {
         // If input 5 was wrong, start from snapshot 5 and replace snapshots
@@ -97,13 +108,16 @@ impl Timeline {
 
         for step in batch.steps {
             world.step(step.inputs);
-            if step.needs_checksum {
-                session.submit_checksum(step.snapshot_tick, world.checksum());
+            if step.needs_checksum
+                && let Some(mismatch) =
+                    rollback.submit_checksum(step.snapshot_tick, world.checksum())
+            {
+                return Err(format!("Replay disagrees at snapshot {}", mismatch.tick).into());
             }
             self.0.insert(step.snapshot_tick, world.clone());
         }
 
-        while self.0.len() > session.required_snapshot_count() {
+        while self.0.len() > rollback.required_snapshot_count() {
             self.0.pop_first();
         }
         Ok(())
@@ -124,16 +138,47 @@ fn draw(world: &World, local: ClientId, status: &str) {
     draw_text(status, 16., 28., 22., WHITE);
 }
 
-async fn waiting() {
-    clear_background(BLACK);
-    draw_text("Waiting for the other players...", 16., 32., 26., WHITE);
-    next_frame().await;
+async fn finish_frame(headless: bool) {
+    if headless {
+        // Poll sockets between ticks without spinning or using a window clock.
+        std::thread::sleep(Duration::from_millis(4));
+    } else {
+        next_frame().await;
+    }
 }
 
-async fn play() -> Result<()> {
-    let mut link = Link::bind()?;
+fn playing(network: &mut Network<Controls>) -> Result<bool> {
+    while let Some(event) = network.pop_event()? {
+        match event {
+            Event::Disconnected { client, reason } => {
+                eprintln!("Client {} disconnected: {reason:?}", client.0)
+            }
+            Event::Kicked => {
+                eprintln!("The host removed this client");
+                return Ok(false);
+            }
+            Event::SessionEnded => {
+                eprintln!("The host ended the game");
+                return Ok(false);
+            }
+            Event::Desync(mismatch) => {
+                return Err(format!("Worlds disagree at snapshot {}", mismatch.tick).into());
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn play(mut link: Link, headless: bool) -> Result<()> {
     eprintln!("Waiting on port {}", link.local.0);
-    link.connect().await?;
+    link.connect(async || {
+        if !headless {
+            clear_background(BLACK);
+            draw_text("Waiting for the other players...", 16., 32., 26., WHITE);
+        }
+        finish_frame(headless).await;
+    })
+    .await?;
 
     // Start the clock only after all players are ready.
     let options = Options {
@@ -141,97 +186,93 @@ async fn play() -> Result<()> {
         max_bytes: link::MAX_GAME_BYTES,
         ..Default::default()
     };
-    let mut session = Session::new(
+    let (mut rollback, mut network) = Rollback::online(
         link.local,
         link.authority,
         link.roster.iter().copied().filter(|&id| id != link.local),
         options,
     )?;
-    session.set_target_input_delay(3)?;
+    rollback.set_target_input_delay(3)?;
     let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(&link.roster))]));
     let origin = Instant::now();
     let mut due = origin;
     let mut next_report = Tick(120);
-    let mut leaving = false;
 
     loop {
         let now = origin.elapsed();
-        link.poll(now, &mut session)?;
-        session.handle_timeout(now);
-        if is_key_pressed(KeyCode::L) {
-            session.leave();
-            leaving = true;
+        link.poll(now, &mut network)?;
+        network.handle_timeout(now);
+        if !playing(&mut network)? {
+            break;
         }
-        if link.local == link.authority && is_key_pressed(KeyCode::K) {
-            for &guest in link.roster.iter().rev() {
-                if session.kick(guest).is_ok() {
-                    eprintln!("Requested removal of {}", guest.0);
+
+        if !headless && is_key_pressed(KeyCode::L) {
+            network.leave();
+            playing(&mut network)?;
+            break;
+        }
+        if !headless
+            && link.local == link.authority
+            && is_key_pressed(KeyCode::K)
+            && let Some(&guest) = link
+                .roster
+                .iter()
+                .rev()
+                .find(|&&id| network.network_stats(id).is_some())
+        {
+            network.kick(guest)?;
+        }
+        link.flush(&mut network);
+        if !playing(&mut network)? {
+            break;
+        }
+
+        let tip = rollback.next_tick();
+        let tick_due = Instant::now() >= due;
+        let batch = if tick_due {
+            let ggrsx::Advance { assignments, batch } =
+                rollback.advance_tick(network.drain_updates(), || controls(headless, tip))?;
+            if let Some(assignments) = assignments {
+                network.apply(assignments);
+                if !playing(&mut network)? {
                     break;
                 }
             }
+            batch
+        } else {
+            None
+        };
+
+        // Flush probes and retries on every frame. Send fresh inputs before
+        // starting a potentially expensive replay, even on the first stall.
+        while let Some(packet) = network.pop_datagram() {
+            link.send_game(packet.destination, &packet.bytes)?;
         }
 
-        while let Some(event) = session.pop_event()? {
-            match event {
-                Event::Released { client, reason } => {
-                    eprintln!("Client {} released: {reason:?}", client.0);
-
-                    // On the host the last frame may still be queued. The
-                    // released guest closes TCP after reading that frame.
-                    if client == link.local {
-                        return Ok(());
-                    }
-                }
-                Event::SessionEnded => {
-                    eprintln!("The host ended the game");
-                    while !link.flush(&mut session) {
-                        link.poll(origin.elapsed(), &mut session)?;
-                        next_frame().await;
-                    }
-                    return Ok(());
-                }
-                Event::Disconnected(id) => {
-                    eprintln!(
-                        "Client {} disconnected at local tick {}",
-                        id.0,
-                        session.next_tick()
-                    );
-                    link.close(id);
-                }
-                // This game chooses to stop rather than display divergent worlds.
-                Event::Desync { tick, .. } => {
-                    return Err(format!("Worlds disagree at tick {tick}").into());
-                }
+        if tick_due {
+            if let Some(batch) = batch {
+                timeline.execute(&mut rollback, batch)?;
             }
-        }
-
-        if Instant::now() >= due {
-            let tip = session.next_tick();
-
-            // Timeline::execute submits every requested checksum before returning.
-            // If one is missing, retrying here would just repeat the error.
-            if let Some(batch) = session.advance_tick(controls)? {
-                timeline.execute(&mut session, batch)?;
+            if let Some(progress) = rollback.take_progress()? {
+                network.apply(progress);
+                if !playing(&mut network)? {
+                    break;
+                }
             }
 
             // Only a new tick moves the clock forward. After a stall, start
             // from the current time rather than rushing through missed ticks.
             // If we are ahead of the other game, wait a little longer.
-            let lead = session.tick_advantage();
+            let lead = network.tick_advantage();
             let slowdown = if lead >= 2. { lead / 60. } else { 0. };
-            due = if session.next_tick() > tip {
+            due = if rollback.next_tick() > tip {
                 (due + Duration::from_secs_f64((1. + slowdown) / 60.)).max(Instant::now())
             } else {
                 Instant::now()
             };
         }
 
-        link.flush(&mut session);
-        while let Some(packet) = session.pop_datagram() {
-            link.send_game(packet.destination, &packet.bytes)?;
-        }
-
-        let confirmed = session.confirmed_until();
+        let confirmed = rollback.confirmed_until();
         if confirmed >= next_report {
             if let Some(world) = timeline.0.get(&next_report) {
                 eprintln!("Confirmed {next_report}: {:x}", world.checksum());
@@ -239,32 +280,38 @@ async fn play() -> Result<()> {
             next_report = next_report.checked_add(120)?;
         }
 
-        let status = if session.recovering() {
-            "Recovering missing inputs...".to_string()
-        } else if leaving {
-            "Leaving after everyone has your inputs...".to_string()
-        } else if let Some(peer) = link.roster.iter().find(|&&id| {
-            session.network_stats(id).is_some_and(|stats| {
-                now.saturating_sub(stats.last_received.unwrap_or_default())
-                    >= Duration::from_secs(2)
-            })
-        }) {
-            format!("No gameplay packets from {} for at least 2 seconds", peer.0)
-        } else {
-            format!(
-                "WASD: move   L: leave   Tick {}   Confirmed {}",
-                session.next_tick(),
-                confirmed
-            )
-        };
-        draw(&timeline.0[&session.next_tick()], link.local, &status);
-        next_frame().await;
+        if !headless {
+            let status = if let Some(peer) = link.roster.iter().find(|&&id| {
+                network.network_stats(id).is_some_and(|stats| {
+                    now.saturating_sub(stats.last_received.unwrap_or_default())
+                        >= Duration::from_secs(2)
+                })
+            }) {
+                format!("No gameplay packets from {} for at least 2 seconds", peer.0)
+            } else {
+                format!(
+                    "WASD: move   L: leave   Tick {}   Confirmed {}",
+                    rollback.next_tick(),
+                    confirmed
+                )
+            };
+            draw(&timeline.0[&rollback.next_tick()], link.local, &status);
+        }
+        finish_frame(headless).await;
     }
+
+    // No further simulation is needed. Keep yielding while a partial TCP
+    // write finishes, but do not hang on a peer that stopped reading.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !link.flush(&mut network) && Instant::now() < deadline {
+        link.poll(origin.elapsed(), &mut network)?;
+        finish_frame(headless).await;
+    }
+    Ok(())
 }
 
-#[macroquad::main("ggrsx boxes")]
-async fn main() {
-    if let Err(error) = play().await {
+async fn interactive(link: Link) {
+    if let Err(error) = play(link, false).await {
         eprintln!("{error}");
         while !is_key_pressed(KeyCode::Escape) {
             clear_background(BLACK);
@@ -273,4 +320,30 @@ async fn main() {
             next_frame().await;
         }
     }
+}
+
+fn main() -> Result<()> {
+    let mut headless = false;
+    let mut roster = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--headless" {
+            headless = true;
+        } else {
+            roster.push(ClientId(arg.parse::<u16>()?.into()));
+        }
+    }
+
+    let link = Link::bind(roster)?;
+    if headless {
+        // All headless waits sleep on this thread, so the game runs to
+        // completion without a graphics event loop or async executor.
+        let mut game = std::pin::pin!(play(link, true));
+        return match game.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err("Headless game unexpectedly yielded".into()),
+        };
+    }
+
+    macroquad::Window::new("ggrsx boxes", interactive(link));
+    Ok(())
 }

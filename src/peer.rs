@@ -1,6 +1,6 @@
 use crate::{
     Tick,
-    wire::{self, WINDOW},
+    wire::{self, LEAD},
 };
 use std::{collections::VecDeque, time::Duration};
 
@@ -26,10 +26,10 @@ pub struct NetworkStats {
     pub unacked_inputs: u32,
     /// Arrival time of the last accepted gameplay datagram, or `None` before the first.
     pub last_received: Option<Duration>,
-    /// We need another input from this peer to advance the next tick.
-    pub waiting_for_input: bool,
-    /// We need this peer's receipt to make room for the next local sample.
-    pub waiting_for_ack: bool,
+    /// The first remote input we have not accepted yet.
+    pub received_until: Tick,
+    /// The peer has acknowledged our inputs before this tick.
+    pub acked_until: Tick,
 }
 
 /// Each remote machine has its own progress in both directions. For example,
@@ -54,7 +54,7 @@ pub(super) struct Peer {
     /// Each unanswered probe records our send time and simulation tick so we can
     /// match the peer’s reply.
     pub probes: VecDeque<(Duration, Tick)>,
-    /// We compute outstanding inputs and waits when the game asks.
+    /// The latest valid measurements. We fill in stream counts on request.
     pub stats: NetworkStats,
 }
 
@@ -77,7 +77,7 @@ impl Peer {
         let Some(index) = self.probes.iter().position(|&p| p == (sent, start)) else {
             return false;
         };
-        if rtt > MAX_RTT || remote.0.abs_diff(end.0) > 2 * WINDOW {
+        if rtt > MAX_RTT || remote.0.abs_diff(end.0) > 2 * LEAD {
             return false;
         }
 

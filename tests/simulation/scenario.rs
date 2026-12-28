@@ -4,12 +4,10 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 // The first machine has the larger ID on purpose. A game that simulates in
 // connection order rather than ID order should fail even with two players.
-pub const IDS: [ClientId; 3] = [ClientId(71), ClientId(2), ClientId(999)];
+pub const IDS: [ClientId; 4] = [ClientId(71), ClientId(2), ClientId(999), ClientId(0)];
 
-#[derive(Clone, Copy, Debug)]
-pub enum Loss {
-    Drained,
-    DuringFaults(u64),
+pub fn index(id: ClientId) -> usize {
+    IDS.iter().position(|&peer| peer == id).unwrap()
 }
 
 /// Give each link its own stream of choices. Dropping a packet on A → B
@@ -55,8 +53,7 @@ pub struct Scenario {
     pub seed: u64,
     pub players: Vec<Player>,
     pub interval: u32,
-    /// Lose the third machine during faults, or after a fixed number of samples.
-    pub departure: Option<Loss>,
+    pub losses: Vec<(u64, usize)>,
     pub target: usize,
     pub limit: usize,
     pub start_ms: u64,
@@ -88,7 +85,7 @@ impl Scenario {
             seed,
             players,
             interval: 4,
-            departure: None,
+            losses: vec![],
             target: 64,
             limit: 1200,
             start_ms: 500,
@@ -97,6 +94,22 @@ impl Scenario {
             jitter_ms: 10 + (bits >> 16) % 110,
             changes: (0..8).map(|n| (choice(seed, 20 + n) % 20) as u8).collect(),
         }
+    }
+
+    pub fn fixed(count: usize, prediction: u32) -> Self {
+        let mut settings = Self::seeded(0, count);
+        settings.changes.clear();
+        settings.interval = 0;
+        settings.start_ms = 0;
+        settings.heal_ms = 0;
+        for player in &mut settings.players {
+            player.prediction = prediction;
+            player.delay = 0;
+            player.replay = 0;
+            player.worker_ms = 0;
+            player.poll_ms = 1;
+        }
+        settings
     }
 
     pub fn draw(tc: &TestCase, count: usize) -> Self {
@@ -115,6 +128,13 @@ impl Scenario {
             gs::integers::<usize>().min_value(64).max_value(1200),
         );
 
+        scenario.limit = tc.draw_named(
+            "packet limit",
+            gs::integers::<usize>()
+                .min_value(scenario.target)
+                .max_value(65535),
+        );
+
         // If everyone buffers dozens of ticks, the game can finish without
         // ever correcting a prediction. Also draw games in which the whole
         // group plays with just a few ticks of delay.
@@ -131,7 +151,7 @@ impl Scenario {
             p.poll_ms = tc.draw_named("poll ms", gs::integers::<u64>().min_value(1).max_value(20));
             p.worker_ms = tc.draw_named("worker ms", gs::integers::<u64>().max_value(45));
         }
-        if count == 3 {
+        if count >= 3 {
             scenario.changes = tc.draw_named(
                 "delay changes",
                 gs::vecs(gs::integers::<u8>().max_value(limit as u8))
@@ -143,6 +163,6 @@ impl Scenario {
     }
 
     pub fn changing(&self) -> bool {
-        self.players.len() == 3
+        !self.changes.is_empty() && self.players.len() >= 3
     }
 }
