@@ -619,6 +619,228 @@ fn control(from: &mut Network<Byte>, to: &mut Network<Byte>) -> Vec<u8> {
 }
 
 #[test]
+fn a_voluntary_end_precedes_reports_but_missing_inputs_precede_the_end() {
+    let mut host = mesh(A);
+    let mut b = mesh(B);
+    let mut c = mesh(C);
+    let (mut rollback, mut d) = Rollback::online(D, A, [A, B, C], Options::default()).unwrap();
+    rollback.set_target_input_delay(2).unwrap();
+    let attempt = rollback.advance_tick([], || Byte(7)).unwrap();
+    d.apply(attempt.assignments.unwrap());
+    while let Some(packet) = d.pop_datagram() {
+        match packet.destination {
+            A => assert!(host.receive_datagram(Duration::ZERO, D, &packet.bytes)),
+            B => assert!(b.receive_datagram(Duration::ZERO, D, &packet.bytes)),
+            C => (),
+            _ => unreachable!(),
+        }
+    }
+    for n in [&mut host, &mut b] {
+        assert_eq!(received(n), [Byte(0), Byte(0), Byte(7)]);
+    }
+
+    // No receipt or simulation progress has reached D's network.
+    d.leave();
+    assert_eq!(control(&mut d, &mut host), [5, 3]);
+    assert!(matches!(
+        host.updates.as_slice(),
+        [NetworkUpdate::Left {
+            client: D,
+            end: Tick(3)
+        }]
+    ));
+    assert_eq!(control(&mut host, &mut b), [0, D.0 as u8, 3, 0, 1]);
+    assert!(matches!(
+        b.updates.as_slice(),
+        [NetworkUpdate::Left {
+            client: D,
+            end: Tick(3)
+        }]
+    ));
+    control(&mut host, &mut c);
+    assert!(c.updates.is_empty());
+    assert!(!c.receive_datagram(Duration::ZERO, D, &inputs(0, 0, &[0, 0, 7])));
+
+    assert_eq!(
+        control(&mut c, &mut host),
+        Message::Report(D, Tick(0)).bytes()
+    );
+    assert!(host.pop_reliable(C).is_none());
+    assert_eq!(
+        control(&mut b, &mut host),
+        Message::Report(D, Tick(3)).bytes()
+    );
+    for _ in 0..3 {
+        control(&mut host, &mut c);
+    }
+    assert_eq!(received(&mut c), [Byte(0), Byte(0), Byte(7)]);
+    for guest in [&mut b, &mut c] {
+        assert_eq!(
+            control(&mut host, guest),
+            Message::Commit(D, Tick(3)).bytes()
+        );
+    }
+    for n in [&mut host, &mut b, &mut c] {
+        assert!(matches!(
+            n.updates.as_slice(),
+            [NetworkUpdate::Left {
+                client: D,
+                end: Tick(3)
+            }]
+        ));
+    }
+}
+
+#[test]
+fn losing_a_blocked_reporter_finishes_recovery_without_repeating_the_end() {
+    let mut host = mesh(A);
+    let mut b = mesh(B);
+    let mut d = mesh(D);
+    d.leave();
+    control(&mut d, &mut host);
+    control(&mut host, &mut b);
+    control(&mut b, &mut host);
+    assert!(host.pop_reliable(B).is_none());
+
+    host.connection_lost(C);
+    assert_eq!(
+        control(&mut host, &mut b),
+        Message::Stop(C, Tick(0), Departure::Lost, false).bytes()
+    );
+    assert_eq!(
+        control(&mut host, &mut b),
+        Message::Commit(D, Tick(0)).bytes()
+    );
+    for n in [&host, &b] {
+        assert!(matches!(
+            n.updates.as_slice(),
+            [NetworkUpdate::Left {
+                client: D,
+                end: Tick(0)
+            }]
+        ));
+    }
+}
+
+#[test]
+fn mismatched_leave_counts_use_the_longest_recovered_prefix() {
+    for declared in [0, 2, u32::MAX] {
+        let mut host = mesh(A);
+        let mut b = mesh(B);
+        assert!(host.receive_datagram(Duration::ZERO, D, &inputs(0, 0, &[1])));
+        assert!(b.receive_datagram(Duration::ZERO, D, &inputs(0, 0, &[1, 3])));
+        host.receive_reliable(D, &Message::Leave(Tick(declared)).bytes());
+        assert_eq!(
+            control(&mut host, &mut b),
+            Message::Stop(D, Tick(1), Departure::Left, false).bytes()
+        );
+        assert_eq!(received(&mut host), [Byte(1)]);
+        assert_eq!(received(&mut b), [Byte(1), Byte(2)]);
+
+        control(&mut b, &mut host);
+        control(&mut b, &mut host);
+        assert_eq!(received(&mut host), [Byte(2)]);
+        host.connection_lost(C);
+        assert_eq!(
+            control(&mut host, &mut b),
+            Message::Stop(C, Tick(0), Departure::Lost, false).bytes()
+        );
+        assert_eq!(
+            control(&mut host, &mut b),
+            Message::Commit(D, Tick(2)).bytes()
+        );
+        for n in [&host, &b] {
+            assert!(matches!(
+                n.updates.as_slice(),
+                [NetworkUpdate::Left {
+                    client: D,
+                    end: Tick(2)
+                }]
+            ));
+        }
+    }
+}
+
+#[test]
+fn only_a_voluntary_stop_can_announce_a_final_end() {
+    for reason in [Departure::Kicked, Departure::Lost] {
+        let mut guest = mesh(B);
+        guest.receive_reliable(A, &Message::Stop(D, Tick(0), reason, true).bytes());
+        assert_eq!(
+            guest.pop_event().unwrap_err(),
+            SessionFailure::InvalidControl(A)
+        );
+        assert!(guest.updates.is_empty());
+    }
+}
+
+#[test]
+fn a_final_end_cannot_shorten_a_prefix_or_change_at_commit() {
+    let mut guest = mesh(B);
+    assert!(guest.receive_datagram(Duration::ZERO, D, &inputs(0, 0, &[1])));
+    guest.receive_reliable(A, &Message::Stop(D, Tick(0), Departure::Left, true).bytes());
+    assert_eq!(
+        guest.pop_event().unwrap_err(),
+        SessionFailure::InconsistentRecovery
+    );
+    assert!(matches!(
+        guest.updates.as_slice(),
+        [NetworkUpdate::Inputs { .. }]
+    ));
+
+    for end in [0, 2] {
+        for caught_up in [false, true] {
+            let mut guest = mesh(B);
+            if caught_up {
+                assert!(guest.receive_datagram(Duration::ZERO, D, &inputs(0, 0, &[1])));
+            }
+            guest.receive_reliable(A, &Message::Stop(D, Tick(1), Departure::Left, true).bytes());
+            guest.pop_reliable(A).unwrap();
+            guest.receive_reliable(A, &Message::Commit(D, Tick(end)).bytes());
+            assert_eq!(
+                guest.pop_event().unwrap_err(),
+                SessionFailure::InconsistentRecovery
+            );
+        }
+    }
+}
+
+#[test]
+fn valid_repairs_past_a_final_end_contradict_it_in_either_direction() {
+    for malformed in [false, true] {
+        let mut host = mesh(A);
+        let mut guest = mesh(B);
+        let mut d = mesh(D);
+        d.leave();
+        control(&mut d, &mut host);
+        control(&mut host, &mut guest);
+        guest.pop_reliable(A).unwrap();
+
+        let mut data = Message::Data(D, Tick(0)).bytes();
+        data.extend_from_slice(&inputs(0, 0, &[1])[3..]);
+        if malformed {
+            data.push(0);
+        }
+        for (n, sender) in [(&mut host, B), (&mut guest, A)] {
+            n.receive_reliable(sender, &data);
+            let expected = if malformed {
+                SessionFailure::InvalidControl(sender)
+            } else {
+                SessionFailure::InconsistentRecovery
+            };
+            assert_eq!(n.pop_event().unwrap_err(), expected);
+            assert!(matches!(
+                n.updates.as_slice(),
+                [NetworkUpdate::Left {
+                    client: D,
+                    end: Tick(0)
+                }]
+            ));
+        }
+    }
+}
+
+#[test]
 fn overlapping_uploads_survive_loss_before_the_report() {
     for copied in 0..=5 {
         let mut host = mesh(A);
@@ -658,7 +880,7 @@ fn overlapping_uploads_survive_loss_before_the_report() {
         // The second Stop can precede the first Commit. No repeated Stop for D.
         assert_eq!(
             control(&mut host, &mut c),
-            Message::Stop(B, Tick(0), Departure::Lost).bytes()
+            Message::Stop(B, Tick(0), Departure::Lost, false).bytes()
         );
         control(&mut c, &mut host);
         for index in 3..copied {
@@ -725,7 +947,7 @@ fn a_committed_download_survives_the_donors_departure() {
     );
     assert_eq!(
         control(&mut host, &mut c),
-        Message::Stop(B, Tick(0), Departure::Lost).bytes()
+        Message::Stop(B, Tick(0), Departure::Lost, false).bytes()
     );
 }
 
@@ -772,13 +994,16 @@ fn upload_and_download_require_their_own_ordered_predecessors() {
     );
 
     for (message, send_report) in [
-        (Message::Stop(D, Tick(0), Departure::Kicked), false),
+        (Message::Stop(D, Tick(0), Departure::Kicked, false), false),
         (Message::Commit(D, Tick(0)), false),
         (Message::Commit(D, Tick(1)), true),
         (Message::Commit(D, Tick(0)), true),
     ] {
         let mut guest = mesh(B);
-        guest.receive_reliable(A, &Message::Stop(D, Tick(1), Departure::Lost).bytes());
+        guest.receive_reliable(
+            A,
+            &Message::Stop(D, Tick(1), Departure::Lost, false).bytes(),
+        );
         if send_report {
             guest.pop_reliable(A).unwrap();
         }
@@ -923,7 +1148,10 @@ fn checksum_backlogs_count_reports_not_ticks_and_membership_goes_first() {
         guest.observe_checksum(B, Tick(tick * 1000), tick.into());
         host.observe_checksum(C, Tick(tick * 1000), tick.into());
     }
-    guest.receive_reliable(A, &Message::Stop(C, Tick(0), Departure::Left).bytes());
+    guest.receive_reliable(
+        A,
+        &Message::Stop(C, Tick(0), Departure::Left, false).bytes(),
+    );
     assert_eq!(
         guest.pop_reliable(A).unwrap(),
         Message::Report(C, Tick(0)).bytes()

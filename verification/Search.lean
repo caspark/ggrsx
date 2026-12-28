@@ -1,4 +1,5 @@
 import Directed
+import Departure
 import Model
 import Trace
 import Split
@@ -21,7 +22,7 @@ inductive Message where
   deriving BEq, Hashable, Inhabited
 
 def Message.header : Message → String
-  | .stop n => s!"stop:2:{n}:2"
+  | .stop n => s!"stop:2:{n}:2:false"
   | .data n => s!"data:2:{n}"
   | .report n => s!"report:2:{n}"
   | .commit n => s!"commit:2:{n}"
@@ -262,4 +263,5 @@ def main (args : List String) : IO Unit := do
     explore out depth.toNat!
     crossedLoss out
     Directed.all out
+    Departure.all out
     IO.println "Checked directed schedules"

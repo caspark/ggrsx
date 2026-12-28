@@ -13,12 +13,12 @@ use std::{
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
-    Stop(ClientId, Tick, Departure),
+    Stop(ClientId, Tick, Departure, bool),
     Data(ClientId, Tick),
     Report(ClientId, Tick),
     Commit(ClientId, Tick),
     Checksum(Tick, u128),
-    Leave,
+    Leave(Tick),
     Kicked,
     End,
 }
@@ -44,13 +44,22 @@ struct Removal {
     /// What the authority had when it sent Stop. An upload can advance the
     /// decoder, but the next guest still starts at this original boundary.
     initial: Tick,
+    is_final: bool,
     rx: Receiver,
     uploads: BTreeMap<ClientId, Upload>,
+}
+
+enum Decision {
+    Pending,
+    /// Stop gave us the end, but we still need inputs before we can publish it.
+    AwaitingRepair,
+    Published,
 }
 
 struct Download {
     rx: Receiver,
     initial: Tick,
+    decision: Decision,
     limit: Tick,
     reported: bool,
 }
@@ -84,7 +93,7 @@ impl Control {
     pub fn pop(&mut self, id: ClientId) -> Option<Vec<u8>> {
         let item = self.queues.get_mut(&id)?.pop_front()?;
         match item.message {
-            Message::Stop(source, initial, _) => {
+            Message::Stop(source, initial, ..) => {
                 let removal = self.removals.get_mut(&source)?;
                 removal.uploads.insert(id, Upload::Receiving(initial));
             }
@@ -127,6 +136,7 @@ impl Control {
         source: ClientId,
         rx: Receiver,
         reason: Departure,
+        is_final: bool,
         survivors: impl Iterator<Item = ClientId>,
         updates: &mut Vec<NetworkUpdate<I>>,
     ) -> Result<(), SessionFailure> {
@@ -140,15 +150,23 @@ impl Control {
             removal.uploads.remove(&source);
         }
 
+        if is_final {
+            updates.push(NetworkUpdate::Left {
+                client: source,
+                end: rx.until,
+            });
+        }
+
         let mut uploads = BTreeMap::new();
         for id in survivors {
-            self.send(id, Message::Stop(source, rx.until, reason));
+            self.send(id, Message::Stop(source, rx.until, reason, is_final));
             uploads.insert(id, Upload::Queued);
         }
         self.removals.insert(
             source,
             Removal {
                 initial: rx.until,
+                is_final,
                 rx,
                 uploads,
             },
@@ -163,31 +181,37 @@ impl Control {
         tick: Tick,
         record: &[u8],
         updates: &mut Vec<NetworkUpdate<I>>,
-    ) -> Option<()> {
-        let removal = self.removals.get_mut(&source)?;
-        let Upload::Receiving(cursor) = removal.uploads.get_mut(&id)? else {
-            return None;
+    ) -> Result<(), SessionFailure> {
+        let invalid = SessionFailure::InvalidControl(id);
+        let removal = self.removals.get_mut(&source).ok_or(invalid)?;
+        let Some(Upload::Receiving(cursor)) = removal.uploads.get_mut(&id) else {
+            return Err(invalid);
         };
         if *cursor != tick || tick - removal.initial >= i64::from(HISTORY) {
-            return None;
+            return Err(invalid);
         }
 
         if tick < removal.rx.until {
             // Another guest already supplied this delta. Check the whole frame
             // against the accepted bytes without decoding from an old basis.
-            if removal.rx.recent.get(&tick)?.as_ref() != record {
-                return None;
+            if removal.rx.recent.get(&tick).map(AsRef::as_ref) != Some(record) {
+                return Err(invalid);
             }
         } else {
-            let value = removal.rx.repair(tick, record)?;
+            let value = removal.rx.repair(
+                id,
+                tick,
+                record,
+                removal.is_final.then_some(removal.initial),
+            )?;
             updates.push(NetworkUpdate::Inputs {
                 client: source,
                 start: tick,
                 values: vec![value],
             });
         }
-        *cursor = tick.checked_add(1).ok()?;
-        Some(())
+        *cursor = tick.checked_add(1).map_err(|_| invalid)?;
+        Ok(())
     }
 
     pub fn report(&mut self, id: ClientId, source: ClientId, until: Tick) -> Option<()> {
@@ -228,21 +252,39 @@ impl Control {
                 self.transfer(id, source, until, &removal.rx)?;
                 self.send(id, Message::Commit(source, end));
             }
-            updates.push(NetworkUpdate::Left {
-                client: source,
-                end,
-            });
+            if !removal.is_final {
+                updates.push(NetworkUpdate::Left {
+                    client: source,
+                    end,
+                });
+            }
         }
         Ok(())
     }
 
-    pub fn stop(
+    pub fn stop<I>(
         &mut self,
         authority: ClientId,
         source: ClientId,
         initial: Tick,
+        is_final: bool,
         mut rx: Receiver,
+        updates: &mut Vec<NetworkUpdate<I>>,
     ) -> Result<(), SessionFailure> {
+        let decision = if !is_final {
+            Decision::Pending
+        } else if rx.until > initial {
+            return Err(SessionFailure::InconsistentRecovery);
+        } else if rx.until < initial {
+            Decision::AwaitingRepair
+        } else {
+            updates.push(NetworkUpdate::Left {
+                client: source,
+                end: initial,
+            });
+            Decision::Published
+        };
+
         self.transfer(authority, source, initial, &rx)?;
         self.send(authority, Message::Report(source, rx.until));
         let limit = rx.until.min(initial).window_end(HISTORY);
@@ -252,6 +294,7 @@ impl Control {
             Download {
                 rx,
                 initial,
+                decision,
                 limit,
                 reported: false,
             },
@@ -259,25 +302,52 @@ impl Control {
         Ok(())
     }
 
-    pub fn download<I: Input>(&mut self, source: ClientId, tick: Tick, record: &[u8]) -> Option<I> {
-        let download = self.downloads.get_mut(&source)?;
+    pub fn download<I: Input>(
+        &mut self,
+        authority: ClientId,
+        source: ClientId,
+        tick: Tick,
+        record: &[u8],
+    ) -> Result<I, SessionFailure> {
+        let invalid = SessionFailure::InvalidControl(authority);
+        let download = self.downloads.get_mut(&source).ok_or(invalid)?;
         if !download.reported || tick >= download.limit {
-            return None;
+            return Err(invalid);
         }
-        let value = download.rx.repair(tick, record)?;
+        let final_end = match download.decision {
+            Decision::Pending => None,
+            Decision::AwaitingRepair | Decision::Published => Some(download.initial),
+        };
+        let value = download.rx.repair(authority, tick, record, final_end)?;
         // This guest has already supplied its report. Only the authority
         // needs to forward records it receives during repair.
         download.rx.recent.clear();
-        Some(value)
+        Ok(value)
     }
 
-    pub fn commit(&mut self, source: ClientId, end: Tick) -> Option<()> {
-        let download = self.downloads.get(&source)?;
-        if !download.reported || end < download.initial || end != download.rx.until {
-            return None;
+    pub fn commit<I>(
+        &mut self,
+        authority: ClientId,
+        client: ClientId,
+        end: Tick,
+        updates: &mut Vec<NetworkUpdate<I>>,
+    ) -> Result<(), SessionFailure> {
+        let invalid = SessionFailure::InvalidControl(authority);
+        let download = self.downloads.get(&client).ok_or(invalid)?;
+        if !download.reported {
+            return Err(invalid);
+        }
+        if !matches!(download.decision, Decision::Pending) && end != download.initial {
+            return Err(SessionFailure::InconsistentRecovery);
+        }
+        if end < download.initial || end != download.rx.until {
+            return Err(invalid);
         }
 
-        self.downloads.remove(&source);
-        Some(())
+        if !matches!(download.decision, Decision::Published) {
+            updates.push(NetworkUpdate::Left { client, end });
+        }
+        self.downloads.remove(&client);
+        Ok(())
     }
 }

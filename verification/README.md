@@ -13,13 +13,14 @@ Only Lean's standard library is needed. From the repository root:
 
 ```sh
 bash verification/check.sh        # CI, one simulated tick per survivor
-bash verification/check.sh long   # two ticks, about 690 MiB of temporary traces
+bash verification/check.sh long   # two ticks, about 700 MiB of temporary traces
 ```
 
 Both commands check theorem dependencies, finite searches, directed cases,
-Rust correspondence and rejection of a false confirmation. A failed step,
-missing witness or incomplete file fails the check. Without the script,
-`cargo nextest run --test model` runs small examples only. On failure rerun
+and Rust correspondence. The driver must reject a false confirmation and
+a missing early departure. A failed step, missing witness or incomplete
+file fails the check. Without the script, `cargo nextest run --test model`
+runs small examples only. On failure rerun
 the same campaign. The interpreter identifies the row and action number.
 To inspect a row, copy `$work/traces` in `check.sh` before its temporary
 directory is removed.
@@ -40,7 +41,12 @@ directory is removed.
   decreases a natural-number cost and cannot shorten the prefix. This
   models one source after sealing, with intact records, not the transport.
   `outstanding` relates a stale actual prefix and prediction bound to the
-  earliest retained snapshot.
+  earliest retained snapshot. For a voluntary departure, assume every
+  guest's sealed prefix came from assignments already applied to the
+  sender's network worker. If the declared applied count matches the host's
+  count, `voluntary` establishes that this count covers every guest, and
+  `irrevocable` preserves that exact host count across every recovery step.
+  This argument does not cover false declarations.
 * [Window.lean](Window.lean): while two peers require each other's inputs,
   let each lead be prediction limit + delay cap + 1 (the first stalled
   sample). Starting empty, `preserves` maintains the inequalities for
@@ -72,8 +78,8 @@ extra request before merging paths, without exploring its successors.
 
 | Campaign | Live states | Edges | Extra corrections | Directed rows |
 | --- | ---: | ---: | ---: | ---: |
-| short | 2,934 | 11,389 | 3,550 | 57 |
-| long | 108,240 | 542,534 | 31,136 | 57 |
+| short | 2,934 | 11,389 | 3,550 | 79 |
+| long | 108,240 | 542,534 | 31,136 | 79 |
 
 From each live state a separate Lean-only continuation finishes workers,
 services channels and attempts ticks for up to twelve rounds. It must commit
@@ -89,10 +95,17 @@ or loss commits the end immediately and queues repairs before the commit
 notice. Both Stops can arrive before C sends either report. D can end at
 3 and B at 1 even though C installs D's decision first.
 
-Every edge increases a rank. Every unfinished state permits control service
-without another loss or gameplay packet. The check needs eventual service
-of live links; delivery combines writer acceptance and receipt. As a negative
-control, make D's report wait for B's. After `loseB D/C.stop B/C.stop`,
+A second search explores 360 states starting at a matching Leave. D applied
+exactly two inputs. A and B have both. C may receive zero, one or both
+before Stop. A must publish once immediately. Guests must publish once at
+Stop if caught up, otherwise at Commit. The check tracks Commit delivery
+separately, including cases where B drops out after publishing but before
+reporting.
+
+In both searches every edge increases a rank. Every unfinished state permits
+control service without another loss or gameplay packet. The check needs
+eventual service of live links; delivery combines writer acceptance and
+receipt. As a negative control, make D's report wait for B's. After `loseB D/C.stop B/C.stop`,
 C's second report cannot bypass the first. The check requires a deadlock
 there in the mutant and an enabled delivery in the real model.
 
@@ -123,6 +136,31 @@ before the newly enabled download. The traces pin that writer convention;
 other enqueue orders can also be safe. `@delay-repair` raises delay from
 zero to two after button 11. Recovery must decode 7, 7, 22 from that basis.
 
+[Departure.lean](Departure.lean) pairs lockstep runs with identical packet
+service and a blocked Report. Two assignments reach A. Applying the third
+at D before Leave changes the wire declaration from 2 to 3 even though it
+never travels in a packet. With a match A completes three ticks before the
+report; otherwise it stops at two. A caught-up guest does the same. A guest
+with neither input stalls at zero and needs repairs and Commit in both
+runs. These are tick attempts, not latency measurements. In `@two-leaves`
+two matching requests arrive before either Stop goes out. The host and
+surviving guest must each publish both ends immediately on learning them,
+then finish both exchanges without publishing either end again.
+
+Separate `inject:sender:recipient:bytes...` actions deliver raw reliable
+frames, including intentionally contradictory controls. A smaller or much
+larger claim still lets a longer donor extend the host's prefix. A longer
+guest prefix at a final Stop, extra data in either direction or a conflicting
+Commit must instead yield `InconsistentRecovery`. The same injected data
+also has to decode successfully during ordinary recovery. Final Stops for
+kicks and losses must give `InvalidControl`.
+
+In `@lagged-0` through `@lagged-2`, a guest missing input zero learns a
+final end of one. A matching Commit without the input is `InvalidControl`.
+One repair followed by Commit succeeds. A second consecutive repair before
+Commit is `InconsistentRecovery`. With an ordinary Stop, `@ordinary-extension`
+accepts both records and commits at two.
+
 Each row is `label setup actions | observations`. Setup names authority,
 target bytes, checksum interval and `id/prediction/replay` per client.
 [The interpreter](../tests/model.rs) executes only the left side on real
@@ -142,7 +180,7 @@ held burst. `take` checks a control header and queues its bytes; `receive`
 delivers the FIFO head. One model step can require several calls. Stats,
 events, timers and empty queues are observed separately.
 
-The script expects 14,996 or 573,727 distinct schedules. The Rust test pins
+The script expects 15,018 or 573,749 distinct schedules. The Rust test pins
 the sorted multiset of token fingerprints, including observations but not
 labels, whitespace or row order. Review changed obligations before updating
 it. This detects accidental substitutions, not intentional forgery. The

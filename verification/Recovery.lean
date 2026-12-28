@@ -73,6 +73,30 @@ theorem complete {n : Nat} {gs : List Guest} (h : covered n gs)
   intro g hg
   simpa [Guest.covered, done g hg] using h g hg
 
+/-- Only a voluntary request carries a declaration. A mismatch changes
+    neither the host's sealed count nor the ordinary upload protocol. -/
+def finalAt (h : Nat) (claim : Option Nat) := claim == some h
+
+/-- For a cooperating sender every accepted prefix came from assignments
+    already applied at departure, including packets delivered before Stop.
+    The queued assignments need not have reached the network worker. -/
+def fixed (h n : Nat) (gs : List Guest) := n = h ∧ ∀ g ∈ gs, g.count ≤ h
+
+theorem voluntary (h applied : Nat) (rs : List Nat)
+    (sent : ∀ r ∈ rs, r ≤ applied) (early : finalAt h (some applied)) :
+    fixed h h (rs.map (fun r => ⟨r, h, false⟩)) := by
+  simp [finalAt] at early
+  refine ⟨rfl, ?_⟩
+  intro g hg
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hg
+  exact early ▸ sent r hr
+
+/-- The ordinary protocol, including any number of losses, cannot move
+    a published end. Even a duplicate upload cannot extend it. -/
+theorem irrevocable {h n n' : Nat} {gs gs' : List Guest}
+    (s : Step n gs n' gs') (before : fixed h n gs) : fixed h n' gs' := by
+  cases s <;> simp [fixed, or_imp, forall_and] at * <;> grind
+
 /-- At commitment the reported count bounds confirmed history, even if the
     game consumed a stale view. Predicting the client past removal cannot
     require an earlier restore than the retained prediction window. -/
@@ -83,6 +107,8 @@ theorem outstanding (r e known settled tip p : Nat) (report : r ≤ e)
 #print axioms initial
 #print axioms preserves
 #print axioms complete
+#print axioms voluntary
+#print axioms irrevocable
 #print axioms outstanding
 
 end Recovery

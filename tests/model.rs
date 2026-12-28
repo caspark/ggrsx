@@ -188,18 +188,21 @@ fn events(network: &mut Network<Button>, authority: ClientId) -> String {
             }
             Ok(Some(Event::SessionEnded)) => result.push_str("end,"),
             Ok(Some(Event::Kicked)) => result.push_str("kicked,"),
-            Err(SessionFailure::AuthorityLost) => {
-                assert_eq!(
-                    network.pop_event().unwrap_err(),
-                    SessionFailure::AuthorityLost
-                );
+            Err(error) => {
+                assert_eq!(network.pop_event().unwrap_err(), error);
                 assert!(network.pop_datagram().is_none());
                 assert!(network.pop_reliable(authority).is_none());
                 assert!(network.next_timeout().is_none());
-                result.push_str("failed,");
+                match error {
+                    SessionFailure::AuthorityLost => result.push_str("failed,"),
+                    SessionFailure::InconsistentRecovery => result.push_str("inconsistent,"),
+                    SessionFailure::InvalidControl(id) => {
+                        write!(result, "invalid{},", id.0).unwrap()
+                    }
+                    _ => panic!("unexpected failure: {error:?}"),
+                }
                 return result;
             }
-            Err(error) => panic!("unexpected failure: {error:?}"),
         }
     }
 }
@@ -238,8 +241,8 @@ fn describe(bytes: &[u8]) -> String {
     let (kind, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
     match kind {
         0 => {
-            let (id, count, reason) = exact::<(u64, u32, u32)>(body);
-            format!("stop:{id}:{count}:{reason}")
+            let (id, count, reason, is_final) = exact::<(u64, u32, u32, bool)>(body);
+            format!("stop:{id}:{count}:{reason}:{is_final}")
         }
         1 => {
             let ((id, tick), record) = postcard::take_from_bytes::<(u64, u32)>(body).unwrap();
@@ -255,7 +258,7 @@ fn describe(bytes: &[u8]) -> String {
             let (tick, value) = exact::<(u32, u128)>(body);
             format!("checksum:{tick}:{value}")
         }
-        5 if body.is_empty() => "leave".into(),
+        5 => format!("leave:{}", exact::<u32>(body)),
         6 if body.is_empty() => "kicked".into(),
         7 if body.is_empty() => "end".into(),
         _ => panic!("unexpected control kind {kind}"),
@@ -475,6 +478,14 @@ impl Harness {
                 observation = Some(describe(&bytes));
                 self.reliable.entry((id, to)).or_default().push_back(bytes);
             }
+            "inject" => {
+                let to = client(args.next().unwrap());
+                let bytes: Vec<u8> = args.by_ref().map(|byte| byte.parse().unwrap()).collect();
+                self.networks
+                    .get_mut(&to)
+                    .unwrap()
+                    .receive_reliable(id, &bytes);
+            }
             "receive" => {
                 let to = client(args.next().unwrap());
                 let bytes = self
@@ -581,7 +592,7 @@ fn compare_histories() {
              lost:0:2 events:0 packet:2:1 drain:1 take:0:1 receive:0:1 events:1
              take:1:0 receive:1:0 drain:0 take:1:0 receive:1:0 drain:0
              take:0:1 receive:0:1 drain:1 ask:0:1 apply:0 view:0",
-            "1 1 events:Lost2, facts:2/0=1, stop:2:0:2 events:Lost2, data:2:0 facts:2/0=1,
+            "1 1 events:Lost2, facts:2/0=1, stop:2:0:2:false events:Lost2, data:2:0 facts:2/0=1,
              report:2:1 facts:L2/1, commit:2:1 facts:L2/1, 1 1:0:0:0:0:1,:0=1,1=0,2=1,;:",
         );
         return;
@@ -601,8 +612,8 @@ fn compare_histories() {
     obligations.sort_unstable();
     let manifest = fingerprint(obligations.into_iter().flat_map(u128::to_le_bytes));
     let expected = match env::var("GGRSX_DEPTH").unwrap().as_str() {
-        "1" => (14_996, 14_996, 0x6ef064dff8a9b4d60a97f7e0ed853663_u128),
-        "2" => (573_727, 573_727, 0xc06cfb8dcc901116a820ef693f757d5e_u128),
+        "1" => (15_018, 15_018, 0xf0f1935213e02376333a811ad1d7ee88_u128),
+        "2" => (573_749, 573_749, 0x824091f0e7547dfe2eecb351e30540d6_u128),
         _ => panic!("unknown campaign"),
     };
     assert_eq!(

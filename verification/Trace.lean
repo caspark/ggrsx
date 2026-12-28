@@ -34,6 +34,7 @@ def view (sampled known confirmed : Nat) (pending : Option Nat) (completed : Nat
    histories, independently of any incremental rollback bookkeeping. -/
 structure Game where
   inputs : Array Nat := #[]
+  applied : Nat := 0
   sampled : Nat := 0
   delay : Nat := 0
   received : Std.HashMap Nat Nat := {}
@@ -94,6 +95,10 @@ def game (i : Nat) : Run Game := return (← get).game i
 def update (i : Nat) (f : Game → Game) : Run Unit :=
   modify fun w => { w with games := w.games.insert i (f (w.game i)) }
 
+def applyOutbox (i : Nat) : Run Unit := do
+  act s!"apply:{i}"
+  update i fun g => { g with applied := g.inputs.size }
+
 def events (i : Nat) (expected := "") := observe s!"events:{i}" ("events:" ++ expected)
 
 def delay (i ticks : Nat) : Run Unit := do
@@ -118,7 +123,7 @@ def ask (i value : Nat) (handoff := true) (inspectBatch := true) : Run Unit := d
     let pad := if old.inputs.isEmpty then 0 else 7
     let inputs := (old.inputs ++ Array.replicate (tip + old.delay - old.inputs.size) pad).push value
     update i fun g => { g with inputs, sampled := tip+1, received := g.received.insert i inputs.size }
-  if handoff then act s!"apply:{i}"
+  if handoff then applyOutbox i
 
   let w ← get
   let g := w.game i
@@ -149,7 +154,7 @@ def finish (i : Nat) (checksum := 0) (handoff := true) (more : List Nat := []) :
   let results := (g.requested.zip values).foldl (fun acc (tick, value) => acc.insert tick value) g.results
   let args := String.join (more.map fun n => s!":{n}")
   observe s!"finish:{i}:{checksum}{args}" (toString progress.toNat)
-  if handoff then act s!"apply:{i}"
+  if handoff then applyOutbox i
   let published := min g.settled (g.history.length - w.replay i)
   update i fun v => { v with completed := g.history.length, published, results, finalReports := g.settled }
 
@@ -162,7 +167,7 @@ def advance (i value : Nat) (inspectBatch := true) (checksum := 0) : Run Unit :=
 def accept (i source n : Nat) : Run Unit := do
   let g ← game i
   let sender ← game source
-  unless g.count source ≤ n && n ≤ sender.inputs.size && !g.ends.contains source do
+  unless g.count source ≤ n && n ≤ sender.applied && !g.ends.contains source do
     throw (IO.userError "invalid accepted prefix")
   let facts := String.join ((List.range' (g.count source) (n - g.count source)).map fun k =>
     s!"{source}/{k}={sender.inputs[k]!},")
@@ -178,7 +183,7 @@ def install (i source endTick : Nat) : Run Unit := do
 def send (i : Nat) (deliver : List Nat) (hold : List Nat := []) : Run Unit := do
   let routes := (deliver.map fun j => s!":>{j}") ++ (hold.map fun j => s!":+{j}")
   act (s!"send:{i}" ++ String.join routes)
-  for j in deliver do accept j i (← game i).inputs.size
+  for j in deliver do accept j i (← game i).applied
 
 def transfer (i j : Nat) (header : String) : Run Unit := do
   observe s!"take:{i}:{j}" header
@@ -205,13 +210,15 @@ structure Exchange where
 
 /-- The host advertises its count when the route closed, even if another
     donor uploads before this Stop reaches the guest. -/
-def notify (source guest hostCount : Nat) (reason := "Lost") : Run Exchange := do
+def notify (source guest hostCount : Nat) (reason := "Lost") (early := false) : Run Exchange := do
   let tag := if reason == "Lost" then 2 else if reason == "Kicked" then 1 else 0
-  transfer 0 guest s!"stop:{source}:{hostCount}:{tag}"
+  transfer 0 guest s!"stop:{source}:{hostCount}:{tag}:{early}"
   events guest s!"{reason}{source},"
   observe s!"stats:{guest}:{source}" "closed"
-  observe s!"drain:{guest}" "facts:"
-  return ⟨source, guest, hostCount, (← game guest).count source⟩
+  let count := (← game guest).count source
+  if early && count == hostCount then install guest source hostCount
+  else observe s!"drain:{guest}" "facts:"
+  return ⟨source, guest, hostCount, count⟩
 
 def data (i j source k : Nat) : Run Unit := do
   transfer i j s!"data:{source}:{k}"
@@ -226,13 +233,19 @@ def Exchange.report (x : Exchange) : Run Unit := do
   unless (← game 0).count x.source ≥ x.guestCount do throw (IO.userError "premature report")
   transfer x.guest 0 s!"report:{x.source}:{x.guestCount}"
 
+def commit (i source e : Nat) : Run Unit := do
+  if let some previous := (← game i).ends[source]? then
+    unless previous == e do throw (IO.userError "changed a published end")
+    observe s!"drain:{i}" "facts:"
+  else install i source e
+
 def decide (source : Nat) : Run Unit := do
-  install 0 source ((← game 0).count source)
+  commit 0 source ((← game 0).count source)
 
 def Exchange.download (x : Exchange) : Run Unit := do
   let e := (← game 0).ends[x.source]!
   for k in [x.guestCount:e] do data 0 x.guest x.source k
   transfer 0 x.guest s!"commit:{x.source}:{e}"
-  install x.guest x.source e
+  commit x.guest x.source e
 
 end Trace

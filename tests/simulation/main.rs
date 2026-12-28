@@ -6,6 +6,7 @@ mod client;
 mod coverage;
 mod departures;
 mod edges;
+mod leave;
 mod link;
 mod mesh;
 mod model;
@@ -297,7 +298,8 @@ impl Transport {
                         && node.reports.is_empty()
                         && mesh.nodes.iter().enumerate().all(|(i, peer)| {
                             if !peer.active {
-                                node.closed[i]
+                                // Even an early publisher must finish the FIFO exchange.
+                                node.closed[i] && (id == 0 || node.committed(i))
                             } else {
                                 i == id
                                     || (node.incoming[i].ack == node.assigned

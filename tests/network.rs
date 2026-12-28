@@ -113,10 +113,72 @@ fn a_reliable_leave_is_not_gameplay_contact() {
     );
     assert!(host.network_stats(IDS[1]).is_none());
     assert!(
-        matches!(host.drain_updates().next(), Some(NetworkUpdate::Left { client, end: Tick(0) }) if client == IDS[1])
+        matches!(host.drain_updates().collect::<Vec<_>>().as_slice(), [NetworkUpdate::Left { client, end: Tick(0) }] if *client == IDS[1])
     );
     guest.connection_lost(IDS[0]);
     assert!(guest.pop_event().unwrap().is_none());
+}
+
+#[test]
+fn a_known_end_releases_lockstep_while_the_report_is_blocked() {
+    let [a, b] = IDS;
+    let d = ClientId(3);
+    let options = Options {
+        max_prediction: 0,
+        ..Default::default()
+    };
+    for unsent in [false, true] {
+        let (mut ra, mut host) = Rollback::online(a, a, [b, d], options).unwrap();
+        let (mut rb, mut guest) = Rollback::online(b, a, [a, d], options).unwrap();
+        let (mut rd, mut leaving) = Rollback::online(d, a, [a, b], options).unwrap();
+        assert!(attempt(&mut ra, &mut host, Pad::default).is_none());
+        assert!(attempt(&mut rb, &mut guest, Pad::default).is_none());
+        while let Some(packet) = host.pop_datagram() {
+            if packet.destination == b {
+                assert!(guest.receive_datagram(Duration::ZERO, a, &packet.bytes));
+            }
+        }
+        while let Some(packet) = guest.pop_datagram() {
+            if packet.destination == a {
+                assert!(host.receive_datagram(Duration::ZERO, b, &packet.bytes));
+            }
+        }
+
+        // Both survivors have zero inputs from D. Only the second run has
+        // an assignment that reached D's network before departure.
+        let last = rd.advance_tick([], || Pad(7)).unwrap().assignments.unwrap();
+        if unsent {
+            leaving.apply(last);
+            leaving.leave();
+        } else {
+            leaving.leave();
+            leaving.apply(last);
+        }
+        assert!(leaving.pop_datagram().is_none());
+        host.receive_reliable(d, &leaving.pop_reliable(a).unwrap());
+        guest.receive_reliable(a, &host.pop_reliable(b).unwrap());
+
+        for (r, n) in [(&mut ra, &mut host), (&mut rb, &mut guest)] {
+            let batch = attempt(r, n, || unreachable!());
+            assert_eq!(batch.is_some(), !unsent);
+            assert_eq!(r.confirmed_until(), Tick(u32::from(!unsent)));
+        }
+
+        host.receive_reliable(b, &guest.pop_reliable(a).unwrap());
+        guest.receive_reliable(a, &host.pop_reliable(b).unwrap());
+        for (r, n) in [(&mut ra, &mut host), (&mut rb, &mut guest)] {
+            n.pop_event().unwrap();
+            if unsent {
+                let batch = attempt(r, n, || unreachable!()).unwrap();
+                assert_eq!(
+                    batch.steps[0].inputs.membership_changes,
+                    [MembershipChange::Left(d)]
+                );
+            }
+            assert_eq!(r.confirmed_until(), Tick(1));
+            assert!(n.drain_updates().next().is_none());
+        }
+    }
 }
 
 #[test]

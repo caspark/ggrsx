@@ -120,12 +120,12 @@ impl Prefix {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Control {
-    Stop(usize, u32, Departure),
+    Stop(usize, u32, Departure, bool),
     Data(usize, u32),
     Report(usize, u32),
     Commit(usize, u32),
     Checksum(u32, u128),
-    Leave,
+    Leave(u32),
     Kicked,
     End,
 }
@@ -140,16 +140,18 @@ impl Control {
                     postcard::take_from_bytes::<(ClientId, u32)>(body).unwrap();
                 let i = index(id);
                 match tag {
-                    0 => Self::Stop(
-                        i,
-                        tick,
-                        match tail {
-                            [0] => Departure::Left,
-                            [1] => Departure::Kicked,
-                            [2] => Departure::Lost,
+                    0 => {
+                        let ((reason, known), rest) =
+                            postcard::take_from_bytes::<(u32, bool)>(tail).unwrap();
+                        assert!(rest.is_empty());
+                        let reason = match reason {
+                            0 => Departure::Left,
+                            1 => Departure::Kicked,
+                            2 => Departure::Lost,
                             _ => panic!("unexpected Stop reason"),
-                        },
-                    ),
+                        };
+                        Self::Stop(i, tick, reason, known)
+                    }
                     1 => {
                         assert_eq!(tail, originals[i][tick as usize], "repair changed a record");
                         Self::Data(i, tick)
@@ -164,7 +166,11 @@ impl Control {
                 assert!(rest.is_empty());
                 Self::Checksum(pair.0, pair.1)
             }
-            5 if body.is_empty() => Self::Leave,
+            5 => {
+                let (end, rest) = postcard::take_from_bytes(body).unwrap();
+                assert!(rest.is_empty());
+                Self::Leave(end)
+            }
             6 if body.is_empty() => Self::Kicked,
             7 if body.is_empty() => Self::End,
             _ => panic!("unexpected control {bytes:?}"),

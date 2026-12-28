@@ -2,7 +2,7 @@
 //! inputs. To recover an input, the receiver needs the bytes from the previous
 //! tick. For tick zero both sides start with an empty byte string.
 
-use crate::{Input, SessionFailure, Tick};
+use crate::{ClientId, Input, SessionFailure, Tick};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -368,18 +368,31 @@ impl Receiver {
     }
 
     /// Ordered recovery messages each carry exactly one framed record.
-    pub fn repair<I: Input>(&mut self, tick: Tick, data: &[u8]) -> Option<I> {
-        let (_, []) = record(data)? else {
-            return None;
+    pub fn repair<I: Input>(
+        &mut self,
+        sender: ClientId,
+        tick: Tick,
+        data: &[u8],
+        final_end: Option<Tick>,
+    ) -> Result<I, SessionFailure> {
+        let invalid = SessionFailure::InvalidControl(sender);
+        let Some((encoded, [])) = record(data) else {
+            return Err(invalid);
         };
-        if tick != self.until {
-            return None;
+        if data.len() > MAX_RECORD || tick != self.until {
+            return Err(invalid);
         }
 
-        let mut values = Vec::new();
-        let mut remaining = MAX_DECODED;
-        self.apply(tick, data, &mut remaining, &mut values)?;
-        values.pop()
+        let next = tick.checked_add(1).map_err(|_| invalid)?;
+        let (value, bytes) = decode_input(&self.base, encoded, MAX_DECODED).ok_or(invalid)?;
+        // Only a valid next input contradicts the announced end. Check before
+        // moving the decoder or retaining a record for another survivor.
+        if final_end.is_some_and(|end| tick >= end) {
+            return Err(SessionFailure::InconsistentRecovery);
+        }
+
+        self.remember(next, bytes, [(tick, Arc::from(data))]);
+        Ok(value)
     }
 
     fn apply<I: Input>(
@@ -401,11 +414,9 @@ impl Receiver {
             }
             if tick >= self.until {
                 records.push((tick, Arc::from(&data[..size])));
-                let bytes = decode(last.as_deref().unwrap_or(&self.base), encoded, *remaining)?;
+                let (value, bytes) =
+                    decode_input(last.as_deref().unwrap_or(&self.base), encoded, *remaining)?;
                 *remaining -= bytes.len();
-                let (value, []) = postcard::take_from_bytes::<I>(&bytes).ok()? else {
-                    return None;
-                };
                 decoded.push(value);
                 last = Some(bytes);
             }
@@ -414,16 +425,33 @@ impl Receiver {
         }
 
         if let Some(bytes) = last {
-            self.base = bytes;
-            self.until = tick;
-            self.recent.extend(records);
-            while self.recent.len() > HISTORY as usize {
-                self.recent.pop_first();
-            }
+            self.remember(tick, bytes, records);
             accepted.extend(decoded);
         }
         Some(())
     }
+
+    fn remember(
+        &mut self,
+        until: Tick,
+        base: Vec<u8>,
+        records: impl IntoIterator<Item = (Tick, Arc<[u8]>)>,
+    ) {
+        self.base = base;
+        self.until = until;
+        self.recent.extend(records);
+        while self.recent.len() > HISTORY as usize {
+            self.recent.pop_first();
+        }
+    }
+}
+
+fn decode_input<I: Input>(base: &[u8], encoded: &[u8], limit: usize) -> Option<(I, Vec<u8>)> {
+    let bytes = decode(base, encoded, limit)?;
+    let (value, []) = postcard::take_from_bytes::<I>(&bytes).ok()? else {
+        return None;
+    };
+    Some((value, bytes))
 }
 
 fn record(data: &[u8]) -> Option<(&[u8], &[u8])> {

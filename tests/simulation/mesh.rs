@@ -15,6 +15,7 @@ use std::{collections::VecDeque, time::Duration};
 pub struct Seal {
     pub prefix: u32,
     reason: Departure,
+    early: bool,
 }
 
 /// One transfer for each (guest, departing source). Count the records taken
@@ -63,10 +64,20 @@ impl Node {
         Duration::from_millis(time + self.offset)
     }
 
-    fn seal(&mut self, source: usize, reason: Departure) {
+    pub fn committed(&self, source: usize) -> bool {
+        self.transfers[source].committed
+    }
+
+    fn seal(&mut self, source: usize, reason: Departure, declared: Option<u32>) {
         assert!(self.sealed[source].is_none());
         let prefix = self.incoming[source].until;
-        self.sealed[source] = Some(Seal { prefix, reason });
+        let early = declared == Some(prefix);
+        self.closed[source] = early;
+        self.sealed[source] = Some(Seal {
+            prefix,
+            reason,
+            early,
+        });
         self.notices.push((source, reason));
     }
 
@@ -397,24 +408,39 @@ impl Mesh {
             Departure::Left => {
                 self.nodes[source].net.leave();
                 let bytes = self.nodes[source].net.pop_reliable(IDS[0]).unwrap();
-                assert_eq!(Control::read(&bytes, &self.originals), Control::Leave);
                 self.receive_leave(source, &bytes);
                 return;
             }
         }
         self.nodes[source].active = false;
-        self.nodes[0].seal(source, reason);
+        self.nodes[0].seal(source, reason, None);
         self.decide();
         self.check(0);
     }
 
     pub fn receive_leave(&mut self, source: usize, bytes: &[u8]) {
-        assert_eq!(bytes, [5]);
+        self.receive_claim(source, bytes, self.nodes[source].assigned);
+    }
+
+    pub fn receive_claim(&mut self, source: usize, bytes: &[u8], declared: u32) {
+        assert_eq!(
+            Control::read(bytes, &self.originals),
+            Control::Leave(declared)
+        );
         self.nodes[0].net.receive_reliable(IDS[source], bytes);
         self.nodes[source].active = false;
-        self.nodes[0].seal(source, Departure::Left);
+        self.nodes[0].seal(source, Departure::Left, Some(declared));
+        if self.nodes[0].closed[source] {
+            self.reference.ends[source] = Some(declared);
+        }
         self.decide();
         self.check(0);
+    }
+
+    fn all_reported(&self, source: usize) -> bool {
+        self.nodes[1..]
+            .iter()
+            .all(|guest| !guest.active || guest.transfers[source].delivered)
     }
 
     fn decide(&mut self) {
@@ -422,10 +448,7 @@ impl Mesh {
             if self.nodes[source].active || self.reference.ends[source].is_some() {
                 continue;
             }
-            if self.nodes[1..]
-                .iter()
-                .all(|guest| !guest.active || guest.transfers[source].delivered)
-            {
+            if self.all_reported(source) {
                 let end = self.nodes[0].incoming[source].until;
                 for guest in &self.nodes[1..] {
                     if guest.active {
@@ -446,16 +469,19 @@ impl Mesh {
         assert_eq!(from.min(to), 0);
         let control = Control::read(&bytes, &self.originals);
         match control {
-            Control::Stop(i, h, reason) => {
+            Control::Stop(i, h, reason, known) => {
                 assert_eq!(from, 0);
                 let seal = self.nodes[0].sealed[i].unwrap();
-                assert_eq!((h, reason), (seal.prefix, seal.reason));
+                assert_eq!((h, reason, known), (seal.prefix, seal.reason, seal.early));
                 let transfer = &mut self.nodes[guest].transfers[i];
                 assert!(!transfer.stopped);
                 transfer.stopped = true;
                 transfer.upload = h;
             }
             Control::Data(i, tick) => {
+                if from == 0 {
+                    assert!(self.all_reported(i));
+                }
                 let r = self.nodes[guest].sealed[i].unwrap().prefix;
                 let transfer = &mut self.nodes[guest].transfers[i];
                 if from == 0 {
@@ -481,6 +507,7 @@ impl Mesh {
             }
             Control::Commit(i, end) => {
                 assert_eq!(from, 0);
+                assert!(self.all_reported(i));
                 assert_eq!(self.reference.ends[i], Some(end));
                 let transfer = &mut self.nodes[guest].transfers[i];
                 assert!(transfer.delivered && !transfer.committed);
@@ -508,9 +535,12 @@ impl Mesh {
     pub fn deliver(&mut self, from: usize, to: usize, bytes: &[u8]) -> Control {
         let control = Control::read(bytes, &self.originals);
         match control {
-            Control::Stop(i, _, reason) => {
+            Control::Stop(i, h, reason, known) => {
                 self.coverage.busy_stop |= self.nodes[to].game.work.is_some();
-                self.nodes[to].seal(i, reason);
+                if known {
+                    assert!(self.nodes[to].incoming[i].until <= h);
+                }
+                self.nodes[to].seal(i, reason, known.then_some(h));
             }
             Control::Data(i, tick) => {
                 self.coverage.transferred += 1;

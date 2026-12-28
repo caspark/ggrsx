@@ -161,7 +161,7 @@ def stale : Run Unit := do
   x.upload
   finish 0 0 false
   observe "stats:0:1" "1:0:0"
-  act "apply:0"
+  applyOutbox 0
   observe "stats:0:1" "1:0:1"
   send 0 [1]
   x.report
@@ -415,7 +415,7 @@ def exitGuest (kick : Bool) : Run Unit := do
     events 2 "kicked,"
   else
     act "leave:2 leave:2"
-    transfer 2 0 "leave"
+    transfer 2 0 "leave:1"
     events 0 "Left2,"
     events 2
   act "late:2:0 lost:0:2 packet:2:1"
@@ -511,7 +511,8 @@ def probes : Run Unit := do
   finish 0 0 false
   act "timer:0:2000"
   observe "probe:0:1" "0,"
-  act "apply:0 timer:0:3000"
+  applyOutbox 0
+  act "timer:0:3000"
   observe "probe:0:1" "1,"
   observe "stats:0:1" "0:0:8"
 

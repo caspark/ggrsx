@@ -421,14 +421,18 @@ impl<I: Input> Network<I> {
         Some(peer.rx)
     }
 
-    fn remove(&mut self, client: ClientId, reason: Departure) -> bool {
+    fn remove(&mut self, client: ClientId, reason: Departure, declared: Option<Tick>) -> bool {
         let Some(rx) = self.seal(client, reason) else {
             return false;
         };
+        // A mismatch tells us nothing about what other survivors have.
+        // Recover their inputs as usual, without waiting for a claimed suffix.
+        let is_final = reason == Departure::Left && declared == Some(rx.until);
         if let Err(cause) = self.control.remove(
             client,
             rx,
             reason,
+            is_final,
             self.peers.keys().copied(),
             &mut self.updates,
         ) {
@@ -450,6 +454,10 @@ impl<I: Input> Network<I> {
     /// Stop local play immediately. A guest queues a leave request; the
     /// authority ends the game for everyone. Drain reliable output and give
     /// the transport a chance to finish writes before closing.
+    ///
+    /// The request counts all assignments already passed to [`Self::apply`],
+    /// including delayed inputs still waiting to be sent. Survivors keep only
+    /// the consecutive inputs they recover. Late local updates are ignored.
     pub fn leave(&mut self) {
         if self.ended || self.events.failure.is_some() {
             return;
@@ -460,7 +468,8 @@ impl<I: Input> Network<I> {
             }
             self.events.push_back(Event::SessionEnded);
         } else {
-            self.control.terminal(self.authority, Message::Leave);
+            self.control
+                .terminal(self.authority, Message::Leave(self.output.until));
         }
         self.end();
     }
@@ -472,7 +481,7 @@ impl<I: Input> Network<I> {
         if self.local != self.authority {
             return Err(KickError::NotAuthority);
         }
-        if !self.remove(client, Departure::Kicked) {
+        if !self.remove(client, Departure::Kicked, None) {
             return Err(KickError::NotActiveGuest(client));
         }
         self.events.check().map_err(KickError::SessionFailed)
@@ -486,7 +495,7 @@ impl<I: Input> Network<I> {
             return;
         }
         if self.local == self.authority {
-            self.remove(id, Departure::Lost);
+            self.remove(id, Departure::Lost, None);
         } else if id == self.authority {
             self.events.fail(SessionFailure::AuthorityLost);
         }
@@ -550,34 +559,37 @@ impl<I: Input> Network<I> {
             return;
         }
 
-        let valid = bytes.len() <= 65535
-            && postcard::take_from_bytes::<Message>(bytes)
-                .ok()
-                .and_then(|(message, rest)| self.process(id, message, rest))
-                .is_some();
-        if !valid {
-            self.events.fail(SessionFailure::InvalidControl(id));
+        if let Err(cause) = self.process(id, bytes) {
+            self.events.fail(cause);
         }
     }
 
-    fn process(&mut self, id: ClientId, message: Message, rest: &[u8]) -> Option<()> {
+    fn process(&mut self, id: ClientId, bytes: &[u8]) -> Result<(), SessionFailure> {
+        let invalid = SessionFailure::InvalidControl(id);
+        if bytes.len() > 65535 {
+            return Err(invalid);
+        }
+        let (message, rest) = postcard::take_from_bytes::<Message>(bytes).map_err(|_| invalid)?;
         if !rest.is_empty() && !matches!(message, Message::Data(..)) {
-            return None;
+            return Err(invalid);
         }
 
         if id == self.authority {
             match message {
-                Message::Stop(source, initial, reason) if source != id => {
-                    if self.peers.get(&source)?.rx.until.0.abs_diff(initial.0) > HISTORY {
-                        return None;
+                Message::Stop(source, initial, reason, is_final) if source != id => {
+                    let peer = self.peers.get(&source).ok_or(invalid)?;
+                    if (is_final && reason != Departure::Left)
+                        || peer.rx.until.0.abs_diff(initial.0) > HISTORY
+                    {
+                        return Err(invalid);
                     }
-                    let rx = self.seal(source, reason)?;
-                    if let Err(cause) = self.control.stop(id, source, initial, rx) {
-                        self.events.fail(cause);
-                    }
+
+                    let rx = self.seal(source, reason).ok_or(invalid)?;
+                    self.control
+                        .stop(id, source, initial, is_final, rx, &mut self.updates)?;
                 }
                 Message::Data(client, start) => {
-                    let value = self.control.download(client, start, rest)?;
+                    let value = self.control.download(id, client, start, rest)?;
                     self.updates.push(NetworkUpdate::Inputs {
                         client,
                         start,
@@ -585,8 +597,7 @@ impl<I: Input> Network<I> {
                     });
                 }
                 Message::Commit(client, end) => {
-                    self.control.commit(client, end)?;
-                    self.updates.push(NetworkUpdate::Left { client, end });
+                    self.control.commit(id, client, end, &mut self.updates)?;
                 }
                 Message::Kicked | Message::End => {
                     self.control.discard(id);
@@ -598,22 +609,20 @@ impl<I: Input> Network<I> {
                         });
                     self.end();
                 }
-                _ => return None,
+                _ => return Err(invalid),
             }
         } else {
             match message {
-                Message::Leave => {
-                    self.remove(id, Departure::Left);
+                Message::Leave(end) => {
+                    self.remove(id, Departure::Left, Some(end));
                 }
                 Message::Data(source, tick) => {
                     self.control
                         .upload(id, source, tick, rest, &mut self.updates)?
                 }
                 Message::Report(source, until) => {
-                    self.control.report(id, source, until)?;
-                    if let Err(cause) = self.control.commit_ready(&mut self.updates) {
-                        self.events.fail(cause);
-                    }
+                    self.control.report(id, source, until).ok_or(invalid)?;
+                    self.control.commit_ready(&mut self.updates)?;
                 }
                 // A guest cannot settle a snapshot without the authority's inputs.
                 Message::Checksum(tick, value)
@@ -626,10 +635,10 @@ impl<I: Input> Network<I> {
                 {
                     self.observe_checksum(id, tick, value)
                 }
-                _ => return None,
+                _ => return Err(invalid),
             }
         }
-        Some(())
+        Ok(())
     }
 }
 

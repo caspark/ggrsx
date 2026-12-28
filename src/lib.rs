@@ -64,6 +64,12 @@
 //! yet. With no more inputs from that client, [`MembershipChange::Left`]
 //! applies before input 41, including on replay. Other streams stay live.
 //!
+//! When a guest leaves voluntarily and the authority has every input the
+//! guest assigned to its network, the authority can publish [`NetworkUpdate::Left`]
+//! immediately. Guests with the same inputs can do so as soon as they hear
+//! from the authority. Keep servicing reliable links: other survivors may
+//! still need repairs before they can apply the departure.
+//!
 //! # Results and failures
 //!
 //! Guests report checksums of snapshots based on actual inputs. Deliberate

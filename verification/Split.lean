@@ -1,4 +1,4 @@
-import Std
+import Recovery
 
 /- Finite protocol experiments. Each search keeps a shortest path to every
    distinct state. The bound is on the data, not the number of schedules. -/
@@ -40,6 +40,7 @@ structure Guest where
   cursor : Nat := 0
   reported : Bool := false
   installed : Bool := false
+  publications : List Nat := []
   deriving BEq, Hashable, Repr, Inhabited
 
 def Guest.rank (g : Guest) :=
@@ -71,6 +72,8 @@ def Link.download (l : Link) (source : Source) (count endTick : Nat) : Link :=
 
 structure Removal where
   host : Nat := 0
+  announced : Option Nat := none
+  publications : List Nat := []
   decision : Option Nat := none
   c : Guest := {}
   deriving BEq, Hashable, Repr, Inhabited
@@ -88,6 +91,14 @@ structure Group where
   lostAfterFirstUpload : Bool := false
   deriving BEq, Hashable, Repr, Inhabited
 
+/-- D applied two assignments. Both A and B have them. C may still be
+    missing either or both when the Stop arrives. -/
+def voluntary : Group :=
+  let link : Link := { down := [(.d, .stop, 2)] }
+  let announced := if Recovery.finalAt 2 (some 2) then some 2 else none
+  { d := { host := 2, announced, publications := announced.toList },
+    donor := { count := 2 }, linkB := some link, linkC := link }
+
 /-- A report or loss that removes the last blocker fixes the end and queues
     every owed message before any other action can intervene. -/
 def Group.commitReady (s : Group) : Group := Id.run do
@@ -95,11 +106,13 @@ def Group.commitReady (s : Group) : Group := Id.run do
   if s.d.decision.isNone && s.d.c.reported && (s.linkB.isNone || s.donor.reported) then
     t := { t with
       d.decision := some s.d.host
+      d.publications := if s.d.announced.isSome then s.d.publications else s.d.publications ++ [s.d.host]
       linkC := t.linkC.download .d s.d.c.count s.d.host
       linkB := s.linkB.map (·.download .d s.donor.count s.d.host) }
   if s.b.decision.isNone && s.b.c.reported then
     t := { t with
       b.decision := some s.b.host
+      b.publications := s.b.publications ++ [s.b.host]
       linkC := t.linkC.download .b s.b.c.count s.b.host }
   return t
 
@@ -128,6 +141,8 @@ def service (s : Group) (donor : Bool) (l : Link) (blockHead : Bool) : Moves Gro
     | .stop =>
       if !down || g.stopped then continue
       guest := { g with stopped := true, cursor := n }
+      if removal.announced.isSome && g.count == n then
+        guest := { guest with publications := g.publications ++ [n] }
       link := link.reply source n g.count
       action := "stop"
     | .upload =>
@@ -148,6 +163,7 @@ def service (s : Group) (donor : Bool) (l : Link) (blockHead : Bool) : Moves Gro
     | .commit =>
       if !down || n != g.count || !g.reported then continue
       guest := { g with installed := true }
+      if g.publications.isEmpty then guest := { guest with publications := [n] }
       action := "install"
     let t := if donor then { s with donor := guest, linkB := some link, d.host := host }
       else if source == .d then { s with d.c := guest, d.host := host, linkC := link }
@@ -181,11 +197,24 @@ def validRemoval (r : Removal) (ready : Bool) (other : Nat) : Bool :=
   let copied := max other r.c.cursor
   r.host == copied && (!r.c.reported || r.c.count ≤ r.host) &&
     (!r.c.installed || r.decision == some r.c.count) &&
-    r.decision == (if ready then some copied else none)
+    r.decision == (if ready then some copied else none) &&
+    r.publications == (if ready then [copied] else r.announced.toList)
+
+/-- A repair that fills the last gap is not a Commit. Only a guest already
+    caught up at Stop may publish before receiving that Commit. -/
+def publicationSafe (old g : Guest) (announced : Option Nat) : Bool :=
+  let atStop := !old.stopped && g.stopped && announced == some g.count
+  let expected := if g.installed || atStop then [g.count] else old.publications
+  g.publications == expected && g.publications.all (· == g.count)
 
 def groupSafe (s t : Group) : Bool :=
   let ready := t.d.c.reported && (t.linkB.isNone || t.donor.reported)
-  (s == t || s.rank < t.rank) && validRemoval t.d ready t.donor.cursor &&
+  let initial := s.d.announced.getD 0
+  (s == t || s.rank < t.rank) && validRemoval t.d ready (max initial t.donor.cursor) &&
+    s.d.announced == t.d.announced && t.d.announced.all (· == t.d.host) &&
+    (s.d.publications.isEmpty || t.d.publications == s.d.publications) &&
+    publicationSafe s.d.c t.d.c s.d.announced && publicationSafe s.donor t.donor s.d.announced &&
+    publicationSafe s.b.c t.b.c none &&
     validRemoval t.b t.b.c.reported 1 &&
     (!t.donor.reported || t.donor.count ≤ t.d.host) &&
     (!t.donor.installed || t.d.decision == some t.donor.count) &&
@@ -319,6 +348,12 @@ def checkProjections : IO Unit := do
     ("second decided before first installed", fun s => s.b.decision.isSome && !s.d.c.installed),
     ("inverted ends", fun s => s.b.c.installed && s.b.c.count == 1 && s.d.c.count == 3),
     ("equal ends", fun s => s.b.c.installed && s.d.c.count == s.b.c.count)] true
+  search "voluntary" voluntary (groupMoves false) (fun s t => groupSafe s t && progress false t) [
+    ("both early", fun s => s.d.c.publications == [2] && !s.d.c.reported &&
+      s.donor.publications == [2] && !s.donor.reported),
+    ("await commit", fun s => s.d.c.count == 2 && s.d.c.publications.isEmpty && s.d.c.reported),
+    ("lost after early", fun s => s.donor.publications == [2] && s.linkB.isNone && !s.donor.reported),
+    ("both installed", fun s => s.linkB.isNone && s.d.c.installed && s.b.c.installed)] true
   search "blocked report" ({} : Group) (groupMoves true) groupSafe [
     ("FIFO deadlock", fun s => s.linkC.up == [(.d, .report, 0), (.b, .report, 0)] &&
       !progress true s && progress false s)] true

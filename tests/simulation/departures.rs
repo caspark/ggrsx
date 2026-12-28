@@ -121,7 +121,7 @@ fn a_busy_replay_and_a_frozen_receiver_are_not_part_of_the_quorum() {
 // The faster receiver can hold 510 more compressed inputs than the slower
 // one. Its predecessor may have been evicted. Shift the gap past tick zero
 // so the lagging decoder must use its own last accepted basis.
-fn missing_suffix(slow: usize, base: u32, missing: u32) {
+fn missing_suffix(slow: usize, base: u32, missing: u32, reason: Departure) {
     let mut settings = Scenario::fixed(3, 127);
     for player in &mut settings.players {
         player.delay = 127;
@@ -164,7 +164,7 @@ fn missing_suffix(slow: usize, base: u32, missing: u32) {
         assert_eq!(mesh.nodes[2].incoming[slow].ack, base);
         assert_eq!(mesh.coverage.backlog, 510);
     }
-    mesh.remove(2, Departure::Lost);
+    mesh.remove(2, reason);
     mesh.flush(0, 1);
     mesh.receive(&late.unwrap());
     assert_eq!(mesh.nodes[slow].incoming[2].until, base);
@@ -179,7 +179,9 @@ fn missing_suffix(slow: usize, base: u32, missing: u32) {
 fn oldest_donor_record_after_full_window_and_shift() {
     for slow in [0, 1] {
         for base in [0, 1, 127] {
-            missing_suffix(slow, base, 510);
+            for reason in [Departure::Lost, Departure::Left] {
+                missing_suffix(slow, base, 510, reason);
+            }
         }
     }
 }
@@ -189,7 +191,12 @@ fn repairs_cross_packet_and_history_boundaries(tc: TestCase) {
     let slow = usize::from(tc.draw(gs::booleans()));
     let base = tc.draw(gs::integers::<u32>().max_value(127));
     let missing = tc.draw(gs::integers::<u32>().min_value(128).max_value(510));
-    missing_suffix(slow, base, missing);
+    let reason = if tc.draw(gs::booleans()) {
+        Departure::Left
+    } else {
+        Departure::Lost
+    };
+    missing_suffix(slow, base, missing, reason);
     tc.event(if slow == 0 {
         "guest upload"
     } else {
@@ -467,7 +474,7 @@ fn first_reason_wins_even_with_a_leave_in_flight() {
             assert!(guest.pop_event().unwrap().is_none());
             assert!(guest.next_timeout().is_none());
             let bytes = guest.pop_reliable(IDS[0]).unwrap();
-            assert_eq!(bytes, [5]);
+            assert_eq!(Control::read(&bytes, &[]), Control::Leave(0));
             assert!(guest.pop_reliable(IDS[0]).is_none());
             Some(bytes)
         } else {
@@ -557,7 +564,10 @@ fn a_blocked_leave_crosses_a_second_removal(tc: TestCase) {
     assert!(mesh.nodes[guest].net.pop_event().unwrap().is_none());
     assert!(mesh.nodes[guest].net.next_timeout().is_none());
     let leave = handed_off.unwrap_or_else(|| mesh.nodes[guest].net.pop_reliable(IDS[0]).unwrap());
-    assert_eq!(leave, [5]);
+    assert_eq!(
+        Control::read(&leave, &[]),
+        Control::Leave(mesh.nodes[guest].assigned)
+    );
     assert!(mesh.nodes[guest].net.pop_reliable(IDS[0]).is_none());
     // Preserve the order of the older checksum and the terminal notice.
     if let Some(write) = pending {
@@ -566,6 +576,11 @@ fn a_blocked_leave_crosses_a_second_removal(tc: TestCase) {
     }
     mesh.receive_leave(guest, &leave);
     assert!(mesh.nodes[0].sealed[guest].is_some());
+    tc.event(if mesh.nodes[0].produced[guest].closed {
+        "authority published before report"
+    } else {
+        "leave needed ordinary recovery"
+    });
     // The scheduler must visit every outstanding arrival in order. The
     // terminal writer above may have advanced time while the game was paused.
     mesh.settings.heal_ms = mesh.time;
