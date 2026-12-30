@@ -76,7 +76,7 @@ pub enum Update<'a, I> {
     Admitted { client: ClientId, latest: Tick },
     /// Complete historical inputs up to this exclusive boundary.
     Through(Tick),
-    /// Subsequent inputs come from the playing mesh and departure repairs.
+    /// Subsequent inputs come from live delivery and departure repairs.
     Live,
 }
 

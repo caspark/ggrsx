@@ -1,6 +1,6 @@
 use super::{
     Transport,
-    link::{Control, Message},
+    link::Control,
     mesh::Mesh,
     scenario::{IDS, Scenario},
 };
@@ -16,7 +16,8 @@ fn both_unequal_delivery_orders_keep_all_six_shots() {
         for n in 0..6 {
             for i in [2, 0, 1] {
                 for packet in mesh.turn(i) {
-                    if i != 2 || packet.dest != slow || n < 2 {
+                    // Losing only the shortcut would leave the relay intact.
+                    if packet.dest != slow || packet.run(2).is_none() || n < 2 {
                         mesh.receive(&packet);
                     }
                 }
@@ -127,26 +128,28 @@ fn missing_suffix(slow: usize, base: u32, missing: u32, reason: Departure) {
         player.delay = 127;
     }
     let mut mesh = Mesh::new(settings);
-    // Start C at zero delay and fill only after reaching `base`.
+    // Beyond the opening, shortcuts repeat only two records. Grow delay
+    // one tick at a time so a guest donor can receive all 510 records
+    // while Alice hears nothing from C.
+    let ramp = 127.min(missing / 2);
     let script = &mut mesh.reference.scripts[2];
-    for sample in &mut script.samples[..base as usize] {
-        sample.target = 0;
+    for (n, sample) in script.samples.iter_mut().enumerate() {
+        sample.target = (n as u32 + 1).saturating_sub(base).min(ramp);
     }
     script.plan();
     let mut late = None;
     let mut held = false;
-    for n in 0..base + (missing - 127) {
+    for _ in 0..base + missing - ramp {
         for i in [0, 1, 2] {
             for packet in mesh.turn(i) {
-                if i == 2
-                    && packet.dest == slow
-                    && n >= base
-                    && let Message::Inputs { start, end, .. } = packet.message
+                if packet.dest == slow
+                    && let Some((start, end, _)) = packet.run(2)
+                    && end > base
                 {
                     if start > base && end <= base + 128 && !held {
                         mesh.receive(&packet);
                         held = true;
-                    } else if start == base && late.is_none() {
+                    } else if start <= base && late.is_none() {
                         late = Some(packet);
                     }
                 } else {
@@ -161,8 +164,12 @@ fn missing_suffix(slow: usize, base: u32, missing: u32, reason: Departure) {
     assert_eq!(mesh.nodes[1 - slow].incoming[2].until, end);
     if missing == 510 {
         assert_eq!(mesh.nodes[2].game.assigned(), base + 510);
-        assert_eq!(mesh.nodes[2].incoming[slow].ack, base);
-        assert_eq!(mesh.coverage.backlog, 510);
+        if slow == 0 {
+            assert_eq!(mesh.nodes[2].incoming[0].ack, base);
+            assert_eq!(mesh.coverage.backlog, 510);
+        } else {
+            assert_eq!(mesh.possession[1][2], base);
+        }
     }
     mesh.remove(2, reason);
     mesh.flush(0, 1);
@@ -334,51 +341,61 @@ fn no_restart_when_a_supplier_disappears() {
 fn crossed_suppliers_and_effective_order() {
     for prediction in [0, 8] {
         for (early, late) in [(2, 3), (3, 2)] {
-            let mut settings = Scenario::fixed(4, prediction);
-            settings.players[early].delay = 4;
-            settings.players[late].delay = 1;
-            let mut mesh = Mesh::new(settings);
-            for packet in mesh.turn(early) {
-                if packet.dest == 1 {
-                    mesh.receive(&packet);
+            // Deliver five records either as a single initial delay fill
+            // or five successive shots while the other workers are paused.
+            for samples in [1, 5] {
+                let mut settings = Scenario::fixed(4, prediction);
+                if samples == 1 {
+                    settings.players[early].delay = 4;
+                } else {
+                    settings.players[early].prediction = 8;
                 }
-            }
-            let delayed = mesh.turn(late);
-            for packet in mesh.turn(0) {
-                if packet.dest == 1 {
-                    mesh.receive(&packet);
+                settings.players[late].delay = 1;
+                let mut mesh = Mesh::new(settings);
+                for _ in 0..samples {
+                    for packet in mesh.turn(early) {
+                        if packet.dest == 1 {
+                            mesh.receive(&packet);
+                        }
+                    }
                 }
-            }
-            for packet in mesh.turn(1) {
-                if packet.dest == 0 {
-                    mesh.receive(&packet);
+                let delayed = mesh.turn(late);
+                for packet in mesh.turn(0) {
+                    if packet.dest == 1 {
+                        mesh.receive(&packet);
+                    }
                 }
-            }
-            mesh.remove(early, Departure::Left);
-            mesh.flush(0, 1);
-            let first = mesh.pop(1, 0).unwrap();
-            assert!(!mesh.nodes[1].published[early].closed);
-            assert!(mesh.nodes[1].net.network_stats(IDS[late]).is_some());
-            for packet in delayed {
-                if packet.dest == 0 {
-                    mesh.receive(&packet);
+                for packet in mesh.turn(1) {
+                    if packet.dest == 0 {
+                        mesh.receive(&packet);
+                    }
                 }
-            }
-            mesh.remove(late, Departure::Kicked);
-            mesh.flush(0, 1);
-            mesh.deliver(1, 0, &first);
-            mesh.flush(1, 0);
-            mesh.flush(0, 1);
-            assert_eq!(mesh.reference.ends[early], Some(5));
-            assert_eq!(mesh.reference.ends[late], Some(2));
-            assert_eq!(mesh.coverage.transferred, 7);
-            assert_eq!(mesh.nodes[0].game.sampled, 1);
-            Transport::default().heal(&mut mesh);
-            for node in &mesh.nodes[..2] {
-                assert!(
-                    node.game.shots.contains(&(IDS[early], 0))
-                        && node.game.shots.contains(&(IDS[late], 0))
-                );
+                mesh.remove(early, Departure::Left);
+                mesh.flush(0, 1);
+                let first = mesh.pop(1, 0).unwrap();
+                assert!(!mesh.nodes[1].published[early].closed);
+                assert!(mesh.nodes[1].net.network_stats(IDS[late]).is_some());
+                for packet in delayed {
+                    if packet.dest == 0 {
+                        mesh.receive(&packet);
+                    }
+                }
+                mesh.remove(late, Departure::Kicked);
+                mesh.flush(0, 1);
+                mesh.deliver(1, 0, &first);
+                mesh.flush(1, 0);
+                mesh.flush(0, 1);
+                assert_eq!(mesh.reference.ends[early], Some(5));
+                assert_eq!(mesh.reference.ends[late], Some(2));
+                assert_eq!(mesh.coverage.transferred, 7);
+                assert_eq!(mesh.nodes[0].game.sampled, 1);
+                Transport::default().heal(&mut mesh);
+                for node in &mesh.nodes[..2] {
+                    assert!(
+                        node.game.shots.contains(&(IDS[early], 0))
+                            && node.game.shots.contains(&(IDS[late], 0))
+                    );
+                }
             }
         }
     }

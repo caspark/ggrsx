@@ -1,66 +1,144 @@
 //! Observers for original datagrams and FIFO messages. The simulator sends
 //! production bytes. Observing headers doesn't require decoding an input.
 
-use super::scenario::{choice, index};
+use super::scenario::{IDS, choice, index};
+use super::wire::{Kind, Section, inspect};
 use ggrsx::{ClientId, Departure};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
-    Inputs { start: u32, end: u32, ack: u32 },
+    Inputs {
+        source: usize,
+        start: u32,
+        end: u32,
+        ack: u32,
+    },
+    Have {
+        source: usize,
+        until: u32,
+    },
     Receipt(u32),
-    Ping(u32),
-    Pong(u32),
+    Timing {
+        tip: u32,
+        forwarded: bool,
+    },
 }
 
 impl Message {
-    pub fn read(bytes: &[u8], records: &mut Vec<Vec<u8>>) -> Self {
-        let (kind, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
-        match kind {
-            0 => {
-                let ((start, ack), mut data) =
-                    postcard::take_from_bytes::<(u32, u32)>(body).unwrap();
-                let mut end = start;
-                while !data.is_empty() {
-                    let (size, rest) = postcard::take_from_bytes::<u32>(data).unwrap();
-                    let remaining = &rest[size as usize..];
-                    let record = &data[..data.len() - remaining.len()];
-                    if end as usize == records.len() {
-                        records.push(record.to_vec());
+    pub fn read(
+        bytes: &[u8],
+        from: usize,
+        to: usize,
+        players: usize,
+        originals: &[Vec<Vec<u8>>],
+    ) -> Vec<Self> {
+        let ids = &IDS[..players];
+        let serial = |i: usize| ids.iter().filter(|&&id| id <= ids[i]).count() as u64;
+        let owner = |s| (0..players).find(|&i| serial(i) == s).unwrap();
+        inspect(bytes, serial(from).max(serial(to)))
+            .into_iter()
+            .map(|section| match section {
+                Section::Timing { tip, via } => {
+                    if let Some(peer) = via {
+                        assert!(owner(peer) != 0 && owner(peer) != from.max(to));
                     }
-                    assert_eq!(records[end as usize], record, "changed original encoding");
-                    data = remaining;
-                    end += 1;
+                    Self::Timing {
+                        tip,
+                        forwarded: from == 0 && via.is_some(),
+                    }
                 }
-                assert!((1..=128).contains(&(end - start)));
-                Self::Inputs { start, end, ack }
-            }
-            1 => Self::Receipt(postcard::from_bytes(body).unwrap()),
-            2 => Self::Ping(postcard::from_bytes::<(Duration, u32)>(body).unwrap().1),
-            3 => Self::Pong(
-                postcard::from_bytes::<(Duration, u32, u32)>(body)
-                    .unwrap()
-                    .2,
-            ),
-            _ => panic!("unexpected datagram {kind}"),
-        }
-    }
-
-    pub fn receipt(self) -> Option<u32> {
-        match self {
-            Self::Inputs { ack, .. } | Self::Receipt(ack) => Some(ack),
-            _ => None,
-        }
+                Section::Run {
+                    kind,
+                    serial,
+                    start,
+                    count,
+                    mut frames,
+                } => {
+                    let source = owner(serial);
+                    let ack = match kind {
+                        Kind::Primary(ack) => {
+                            assert_eq!(source, from);
+                            assert!(from == 0 || to == 0);
+                            ack
+                        }
+                        Kind::Copy => {
+                            assert!(source != 0 && source != to && to != 0);
+                            assert!(from == 0 || from == source);
+                            0
+                        }
+                        Kind::Trial(_) => panic!("trial in a starting roster"),
+                    };
+                    let end = start + count;
+                    for tick in start..end {
+                        frames = frames
+                            .strip_prefix(originals[source][tick as usize].as_slice())
+                            .expect("changed original record");
+                    }
+                    assert!(frames.is_empty());
+                    Self::Inputs {
+                        source,
+                        start,
+                        end,
+                        ack,
+                    }
+                }
+                Section::Have {
+                    round: None,
+                    serial,
+                    until,
+                } => {
+                    let source = owner(serial);
+                    assert!(from == 0 || to == 0);
+                    if source == to {
+                        Self::Receipt(until)
+                    } else {
+                        Self::Have { source, until }
+                    }
+                }
+                _ => panic!("admission traffic in a starting roster"),
+            })
+            .collect()
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Packet {
+    /// The sender of the physical datagram, not necessarily the player.
     pub source: usize,
     pub dest: usize,
     pub sequence: u64,
     pub bytes: Vec<u8>,
-    pub message: Message,
+    pub messages: Vec<Message>,
+}
+
+impl Packet {
+    /// Only a mandatory pair can advance the sender's own receipt cursor.
+    pub fn receipt(&self) -> Option<u32> {
+        if self.source != 0 && self.dest != 0 {
+            return None;
+        }
+        self.messages
+            .iter()
+            .filter_map(|m| match *m {
+                Message::Inputs { source, ack, .. } if source == self.source => Some(ack),
+                Message::Receipt(ack) => Some(ack),
+                _ => None,
+            })
+            .max()
+    }
+
+    pub fn run(&self, original: usize) -> Option<(u32, u32, u32)> {
+        self.messages.iter().find_map(|m| match *m {
+            Message::Inputs {
+                source,
+                start,
+                end,
+                ack,
+            } if source == original => Some((start, end, ack)),
+            _ => None,
+        })
+    }
 }
 
 /// For each incoming direction, track the consecutive records offered and
@@ -73,9 +151,11 @@ pub struct Prefix {
 }
 
 impl Prefix {
-    pub fn receive(&mut self, assigned: u32, packet: Message) {
+    pub fn receive(&mut self, assigned: u32, packet: Message, history: u32, remaining: &mut u32) {
         match packet {
-            Message::Inputs { start, end, ack } => {
+            Message::Inputs {
+                start, end, ack, ..
+            } => {
                 assert!(ack <= assigned);
                 // Every generated record comes from an honest sender. Its
                 // assignment and the available basis must fit the pair bound.
@@ -91,7 +171,7 @@ impl Prefix {
                 } else {
                     self.ack = self.ack.max(ack);
                     self.until = self.until.max(end);
-                    self.resume(128 - (end - start));
+                    self.resume(remaining, history);
                 }
             }
             Message::Receipt(ack) => {
@@ -102,15 +182,15 @@ impl Prefix {
         }
     }
 
-    pub fn resume(&mut self, mut remaining: u32) {
+    pub fn resume(&mut self, remaining: &mut u32, history: u32) {
         // Even covered overlaps need validation before their receipt counts.
         while let Some((&(start, end), &ack)) = self.waiting.first_key_value() {
-            if start > self.until || end - start > remaining {
+            if start > self.until || end - start > *remaining {
                 break;
             }
-            remaining -= end - start;
+            *remaining -= end - start;
             self.waiting.pop_first();
-            if start + 510 >= self.until {
+            if start + history >= self.until {
                 self.ack = self.ack.max(ack);
                 self.until = self.until.max(end);
             }

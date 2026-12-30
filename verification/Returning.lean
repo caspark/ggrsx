@@ -21,10 +21,10 @@ def pair (id : Nat) (tick : Nat) (save := false) (dropGuest := false) : Run Unit
   else
     deliver id 0
     drain 0 (← inputs 0 b tick (tick+1))
-    observe "udp:0" s!"{id}:{b.serial}:a{tick+1}"
+    observe "udp:0" s!"{id}:{b.serial}:a{b.serial}/{tick+1}"
     if save then act s!"save:0:{id}:2"
     deliver 0 id
-  observe s!"udp:{id}" s!"0:{b.serial}:a{tick+1}"
+  observe s!"udp:{id}" s!"0:{b.serial}:a{a.serial}/{tick+1}"
   if save then act s!"save:{id}:0:2"
   deliver id 0
   act "quiet:0"
@@ -47,14 +47,13 @@ def returning (stage markerFirst : Bool) : Run Unit := do
   let cut := if stage then 1 else 2
   let r : Round := ⟨o,1,cut⟩
   let a ← source 0
-  r.sourceControl a
-  if stage then
-    transfer 0 7 s!"tail:{old.key}:1:."
-  else
+  if !stage then
     past o 1 [a,old]
     history o 1 [a,old]
     advance 7 91
     replayed o
+  r.sourceControl a
+  if stage then transfer 0 7 s!"tail:{old.key}:1:."
   transfer 0 7 s!"closed:{old.period}:2"
   r.armed
   r.promote (← r.direct a)
@@ -83,6 +82,7 @@ def retry : Run Unit := do
   let fresh : Round := ⟨o,2,1⟩
   fresh.sourceControl (← source 0)
   fresh.armed
+  fresh.beginTrial
   send 7 (← source 0) o.serial 1 2 0 2
   stale 0 7 1
   stale 7 0 1
@@ -95,9 +95,9 @@ end JoinTrace
 
 namespace JoinTrace
 
--- Before commitment a learner's unique copy cannot extend a departure.
--- Hold Ready in flight; A has none of B's records and there are no other
--- survivors. Only the retired period and the new round reach simulation.
+-- A missed B's first upload. Without a committed shortcut, D cannot
+-- acquire B's unique record; a probe and Alice's trial ACK don't suffice.
+-- Keep a real old round in flight across the synchronous removal.
 def disposable : Run Unit := do
   let o ← prepare 2 1 0
   restored o
@@ -105,25 +105,35 @@ def disposable : Run Unit := do
   let r : Round := ⟨o,1,0⟩
   let a ← source 0
   let b ← source 1
-  r.sourceControl a
   r.sourceControl b
-  r.arm b
+  r.sourceControl a
   r.armed
-  discard (r.direct a true)
-  discard (r.direct b)
-  observe "take:2:0" "ready:1"
-  observe "take:1:0" "vote:1:1"
+  shortcut 1 2 false
+  r.beginTrial
+  observe "batch:0" "1:2:probe:1;2:3:t1/1/0/."
+  deliver 0 1
+  observe "udp:1" "0:2:echo:1:false"
+  deliver 1 0
+  events 2
+  act "save:0:2:1"
+  deliver 0 2
+  observe "udp:2" "0:3:r1/1/1"
+  act "save:2:0:1"
+  deliver 2 0
+  act "empty:0:2"
+  events 2
+  drain 2
   act "lost:0:1"
   events 0 "Lost1,"
   drain 0 (← closed 0 b 0)
   replace {b with closed := some 0}
-  act "receive:2:0"
   r.reset
   act "retire:1"
   let fresh : Round := ⟨o,2,0⟩
   fresh.sourceControl a
   transfer 0 2 s!"closed:{b.period}:0"
   fresh.armed
+  fresh.beginTrial
   send 2 a o.serial 0 1 0 2
   stale 0 2 1
   stale 2 0 1

@@ -1,8 +1,8 @@
 # Checking rollback and network handoff
 
-A stops accepting C's gameplay packets. B receives C's press before learning
-of the stop. Can A remove C before that press? No. B uploads the missing
-record before reporting its prefix. Even if B disappears before its report,
+A stops accepting C's gameplay packets. A shortcut delivers C's press to B
+before B learns of the stop. Can A remove C before that press? No. B uploads
+the missing record before reporting its prefix. Even if B disappears before its report,
 A keeps every consecutive record already copied. A survivor may have guessed
 past the removal, but it must never undo a confirmed press or a departure.
 
@@ -18,23 +18,26 @@ bash verification/check.sh long   # two ticks, about 700 MiB of temporary traces
 
 Both commands check theorem dependencies, finite searches, directed cases,
 and Rust correspondence. The driver must reject a false confirmation,
-a missing early departure and admission with invalid timing. A failed step,
-missing witness or incomplete file fails the check. Without the script,
+a missing early departure and admission with invalid timing. It also accepts
+reordered, relabeled fanout rows but rejects a different valid script even
+when the row and script counts stay unchanged. A failed step, missing
+witness or incomplete file fails the check. Without the script,
 `cargo nextest run --test model` runs small examples only. On failure rerun
 the same campaign. The interpreter identifies the row and action number.
 To inspect a row, copy `$work/traces` (departure) or `$work/joins`
 (admission) in `check.sh` before its temporary directory is removed.
 For just the Lean admission checks, run `bash verification/admission.sh`.
 An optional output filename (absolute path) and depth `1` or `2` keep the
-admission rows for inspection.
+admission rows for inspection. A third argument saves the trial schedules.
 
 ## Admission and rejoin
 
 [Checking a join in progress](Admission.md) explains the additional proofs,
-searches and 254 short or 532 long admission schedules. They cover a learner
-that must repair another participant before its own announcement, overlapping
-admissions, stale packets in both directions and reusing an ID while the old
-period is still being resolved.
+searches, 263 short or 541 long admission schedules and 243 trial and replay
+schedules. They cover a learner that must repair another participant even
+when the only copy beat its notice of commitment, overlapping admissions,
+stale packets in both directions and reusing an ID while the old period is
+still being resolved.
 
 ## What is proved
 
@@ -71,7 +74,10 @@ period is still being resolved.
 
 The script checks transitive dependencies against `propext`,
 `Classical.choice` and `Quot.sound`. These are model proofs, not proofs of
-Rust, queue ownership or a general delivery guarantee.
+Rust, queue ownership or a general delivery guarantee. In particular the
+receipt argument for a pair applies to two-way primary links. A forwarded
+run or shortcut carries no reverse receipt. Neither `Window.unacked` nor
+`Causal.live` by itself establishes a host relay retention bound.
 
 ## Bounded exploration
 
@@ -89,8 +95,8 @@ extra request before merging paths, without exploring its successors.
 
 | Campaign | Live states | Edges | Extra corrections | Directed rows |
 | --- | ---: | ---: | ---: | ---: |
-| short | 2,934 | 11,389 | 3,550 | 79 |
-| long | 108,240 | 542,534 | 31,136 | 79 |
+| short | 2,934 | 11,389 | 3,550 | 84 |
+| long | 108,240 | 542,534 | 31,136 | 84 |
 
 From each live state a separate Lean-only continuation finishes workers,
 services channels and attempts ticks for up to twelve rounds. It must commit
@@ -128,6 +134,32 @@ extension after sealing. The separate projections are not a product search.
 
 ## Correspondence
 
+The physical topology matters. In the two-survivor search, C enables a
+one-way shortcut to B. A sees the upload, B sees the shortcut, and either
+can miss it. The transport drops omitted datagrams, including A's relays;
+it never strips records from mixed packets. A guest's receipt of a shortcut
+goes to A, not the sender. B can therefore be the only donor, but its
+receipt must not advance A's decoder.
+
+[Fanout.lean](Fanout.lean) independently explores all orders of one upload,
+its relay if accepted, loss, Stop and an optional shortcut. Each accepted
+upload owes an immediate receipt and relay without another worker step.
+There are five orders and three possible custody outcomes with the default
+star. Enabling the shortcut gives 23 orders and adds B-only custody. Each
+order checks the report, repairs, final end and continued worker agreement.
+A two-player control and a first-fill race bring the total to 30. In
+`@opening`, A acknowledges C's first 128 records before the transport polls
+C for a shortcut. B must still decode the whole pass before A's relay, and
+the relay must not publish any input twice. `capture` records every physical
+destination on a poll; `batch` also checks section headers. Both preserve
+FIFO within each link and ignore polling order across links.
+
+In a `batch` observation, `;` separates datagrams and `+` separates sections
+of one datagram. For example, `2:3:i1/0/0/.+c2/0/.` sends client 2 a single
+packet on generation 3. It carries one input each from streams 1 and 2 at
+tick 0. Each dot marks a record. `i` is the sender's own run, `c` a copy,
+`t` a trial run, `a` a receipt and `r` a trial receipt.
+
 [Trace.lean](Trace.lean) and [Directed.lean](Directed.lean) also construct
 larger games from the actual samples, per-recipient counts and immutable
 ends. Cases cover late data, stopped and busy workers, both 510-record repair
@@ -144,8 +176,16 @@ The rest of the repairs and commit are in transport or still in `Network`,
 respectively. Both must precede the new Stop. If the loss itself makes
 an earlier decision possible, this implementation queues the new Stop
 before the newly enabled download. The traces pin that writer convention;
-other enqueue orders can also be safe. `@delay-repair` raises delay from
-zero to two after button 11. Recovery must decode 7, 7, 22 from that basis.
+other enqueue orders can also be safe. After button 11, `@delay-download`
+raises delay to two and recovers 7, 7, 22 from A. `@delay-repair` raises it
+to one and recovers 7, 22 from B. A shortcut cannot carry three records.
+
+The `@window` rows reach 255 and 510 records through a full initial pass
+of 128 records split across 64-byte datagrams. The `@ramp` rows increase
+input delay by one per sample, using 96-byte targets so two distinct large
+deltas fit. `@compact` keeps a 64-byte target, using the pad value during
+the ramp. Both directions check asymmetric custody and recover all 510
+records.
 
 [Departure.lean](Departure.lean) pairs lockstep runs with identical packet
 service and a blocked Report. Two assignments reach A. Applying the third
@@ -191,7 +231,7 @@ held burst. `take` checks a control header and queues its bytes; `receive`
 delivers the FIFO head. One model step can require several calls. Stats,
 events, timers and empty queues are observed separately.
 
-The departure campaign expects 15,018 or 573,749 distinct schedules. The Rust test pins
+The departure campaign expects 15,023 or 573,754 distinct schedules. The Rust test pins
 the sorted multiset of token fingerprints, including observations but not
 labels, whitespace or row order. Review changed obligations before updating
 it. This detects accidental substitutions, not intentional forgery. The

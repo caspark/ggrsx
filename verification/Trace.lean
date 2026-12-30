@@ -80,8 +80,14 @@ abbrev Run := StateT World IO
 
 def run (out : IO.FS.Handle) (label : String) (ids : List Nat) (play : Run Unit)
     (depth : Nat → Nat := fun _ => 8) (bytes := 1200) (checks := 0)
-    (replay : Nat → Nat := fun _ => 0) : IO Unit := do
-  let script := start ids depth bytes checks replay
+    (replay : Nat → Nat := fun _ => 0) (shortcuts := true) : IO Unit := do
+  let mut script := start ids depth bytes checks replay
+  -- Directed recovery schedules can route fresh guest copies independently.
+  -- This never disables the mandatory upload or Alice's relay.
+  if shortcuts then
+    for i in ids.erase 0 do
+      for j in (ids.erase 0).erase i do
+        script := script.read s!"shortcut:{i}:{j}:true" "true"
   let (_, final) ← play.run { script, ids, depth, checks, replay }
   final.script.write out ("@" ++ label)
 

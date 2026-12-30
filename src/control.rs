@@ -29,18 +29,17 @@ pub(crate) enum Message {
     Gone(Key, Tick),
     Through(Tick, Option<u128>),
     Replayed(Tick),
-    Arm(Key, u64, Tick, Tick, bool),
     Source(Period, u64, Tick),
     Closed(Period, Tick),
     Tail(Key, Tick),
     Armed(u64, Tick),
     Ready(u64),
-    Vote(u64, Tick),
     Reset(u64),
     Released(u64),
     Won(Key, u64),
     Absent(Key),
     Cancel,
+    History,
 }
 
 impl Message {
@@ -96,9 +95,6 @@ pub(crate) struct Sealed {
 #[derive(Default)]
 pub(crate) struct Control {
     queues: BTreeMap<ClientId, VecDeque<Outgoing>>,
-    /// A fresh offer may wait behind recovery. A winning offer has already
-    /// consumed its Arm at every voter, so Won can share the recovery FIFO.
-    preparation: BTreeMap<ClientId, VecDeque<Message>>,
     /// Only the authority collects uploads.
     removals: BTreeMap<Key, Removal>,
     /// Guests keep the decoding basis for each sealed stream until commit.
@@ -111,7 +107,7 @@ impl Control {
     }
 
     pub fn queued(&self, id: ClientId) -> bool {
-        self.queues.contains_key(&id) || self.preparation.contains_key(&id)
+        self.queues.contains_key(&id)
     }
 
     pub fn links(&self) -> usize {
@@ -119,13 +115,6 @@ impl Control {
     }
 
     pub fn send(&mut self, id: ClientId, message: Message) {
-        if matches!(
-            message,
-            Message::Arm(..) | Message::Reset(_) | Message::Released(_)
-        ) {
-            self.preparation.entry(id).or_default().push_back(message);
-            return;
-        }
         self.queues.entry(id).or_default().push_back(Outgoing {
             message,
             record: None,
@@ -133,7 +122,6 @@ impl Control {
     }
 
     pub fn discard(&mut self, id: ClientId) {
-        self.preparation.remove(&id);
         self.queues.remove(&id);
     }
 
@@ -143,14 +131,7 @@ impl Control {
     }
 
     pub fn pop(&mut self, id: ClientId) -> Option<Vec<u8>> {
-        let Some(queue) = self.queues.get_mut(&id) else {
-            let queue = self.preparation.get_mut(&id)?;
-            let message = queue.pop_front()?;
-            if queue.is_empty() {
-                self.preparation.remove(&id);
-            }
-            return Some(message.bytes());
-        };
+        let queue = self.queues.get_mut(&id)?;
         let item = queue.pop_front()?;
         if queue.is_empty() {
             self.queues.remove(&id);

@@ -32,11 +32,13 @@ pending joins, can share a game. You may briefly see more than eight boxes:
 a departing player can still have controls due after another player takes
 the free connection slot.
 
-A warning appears after two seconds without accepted gameplay packets from
-a player. Silence alone never removes anyone. Close a guest window directly
-to try a connection loss. Closing the host makes the guests report loss of
-the authority. Press Escape to close an error screen. Press **L** on the
-host to end the game for everyone.
+A warning appears after two seconds without contact with a player.
+Contact includes timing messages that pass through the host. Silence
+alone never removes anyone.
+
+Close a guest window directly to try a connection loss. If you close the
+host window, the guests report loss of the authority. Press Escape to close
+an error screen. Press **L** on the host to end the game for everyone.
 
 ## Start together
 
@@ -51,6 +53,28 @@ cargo run --example box_game -- 7002 7000 7001
 
 The lowest **starting** port hosts. You can still use `--join` to enter
 later, including to return after leaving.
+
+## Optional direct copies
+
+By default, guests exchange packets only with the host. The host distributes
+the inputs. No guest needs a connection to another guest to join or play.
+
+To try a direct path, start the host on 7000 and a guest on 7001.
+In another terminal, join as 7002 with `--direct 7001`:
+
+```sh
+cargo run --example box_game -- --join 7002 7000 --direct 7001
+```
+
+Guest 7002 still sends its inputs to the host. It also sends copies by UDP
+to guest 7001. Either copy can arrive first, and ggrsx ignores duplicates.
+If 7002 leaves, 7001 can supply inputs it accepted before the host got
+them. If the direct path fails, delivery through the host continues.
+
+The option affects only the sender. Guest 7001 needs no flag to receive
+copies. You can also use `--direct` with a starting roster. Repeat it for
+each destination, up to six other guests. If a guest leaves and returns
+on the same port, the sender resumes direct copies.
 
 ## Run without windows
 
@@ -71,20 +95,27 @@ lost connection. Stop guests first to keep the game running.
 ## How it works
 
 [`link.rs`](box_game/link.rs) uses loopback ports as client IDs. Each guest
-connects to the host over TCP. The host sends a fresh game token, and every
-UDP datagram carries it. Gameplay goes directly between ports, including
-during route preparation. The token filters out earlier games; ggrsx checks
-for stale packets after a port returns within this game. This example trusts
-local processes. Neither the port nor the token authenticates a player.
+connects to the host over TCP and binds its own UDP port. The host sends a
+fresh game token over TCP. Every UDP datagram carries that token to filter
+out earlier games. Within a game, ggrsx rejects stale packets after a port
+returns. This example trusts local processes. Neither the port nor the token
+authenticates a player.
+
+`Network::pop_datagram` names the next destination. The game sends each
+packet there once. On receipt, it passes the UDP sender to
+`Network::receive_datagram`, even if the packet carries several players'
+inputs. The library handles distribution and retries. The example calls
+`Network::set_shortcut` for each requested guest port before it sends
+packets. The setting takes effect once both guests commit to the game.
 
 [`channel.rs`](box_game/channel.rs) keeps one partial TCP frame in each
 direction per connection. A kind byte and two-byte length precede each
 payload. A full control message can use all 65,535 payload bytes. The host
 sends the world in one small frame after pending control traffic. If the
 snapshot exceeds 256 bytes, the host cancels that join and play continues.
-The game limits work per connection each frame and the
-host cancels unfinished preparations after 30 seconds. A slow reader can
-delay its own messages without holding up the other sockets.
+The game limits work per connection each frame. The host cancels unfinished
+preparations after 30 seconds. A slow reader can delay its own messages
+without holding up the other sockets.
 
 [`world.rs`](box_game/world.rs) saves the world before each tick. The host
 pins an encoded copy of the confirmed snapshot selected by `Network::prepare`

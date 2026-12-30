@@ -109,11 +109,11 @@ def require (condition : Bool) (message : String) : Run Unit := do
   unless condition do throw (IO.userError message)
 
 def run (out : IO.FS.Handle) (label : String) (ids : List Nat) (play : Run Unit)
-    (checks := 0) (ticks := 1024) (prediction := 8) : IO Unit := do
+    (checks := 0) (ticks := 1024) (prediction := 8) (bytes := 1200) : IO Unit := do
   let streams := ids.zipIdx.map fun (i,n) => ({id := i, serial := n+1} : Stream)
   let slices := streams.map fun s => ({serial := s.serial, seen := 0} : Slice)
   let games := Std.HashMap.ofList (streams.map fun s => (s.id,({localKey := s.serial, slices, prediction} : Game)))
-  let setup := Trace.start ids (fun _ => prediction) 1200 checks
+  let setup := Trace.start ids (fun _ => prediction) bytes checks
   let script := {setup with commands := setup.commands ++ s!"!{ticks}"}
   let (_,w) ← play.run {script,streams,games,ids,checks,nextSerial := ids.length+1}
   w.script.write out ("+" ++ label)
@@ -288,7 +288,9 @@ def admit (o : Offer) (c : Nat) : Run Unit := do
 
 def live (i : Nat) : Run Unit := change i fun g => {g with history := none}
 
-def send (i : Nat) (s : Stream) (generation start stop ack : Nat) (round := 0) : Run Unit := do
+-- Original stream identity is independent of the physical sender. In
+-- particular Alice can pack her run and Bob's in the same trial datagram.
+def records (s : Stream) (start stop : Nat) : Run String := do
   let w ← get
   require (start < stop && stop ≤ s.applied && start ≥ s.first) "empty send"
   let mut frames := ""
@@ -296,14 +298,28 @@ def send (i : Nat) (s : Stream) (generation start stop ack : Nat) (round := 0) :
     if s.id == 0 then
       if let some p := w.marker tick then frames := frames ++ s!"M{p.key}/{p.j-tick}/{p.first-p.j}"
     frames := frames ++ "."
-  let r := if round == 0 then "" else s!"r{round}:"
-  observe s!"udp:{s.id}" s!"{i}:{generation}:{r}i{start}/{ack}/{frames}"
+  return frames
+
+def send (i : Nat) (s : Stream) (generation start stop ack : Nat) (round := 0) : Run Unit := do
+  let frames ← records s start stop
+  let header := if round == 0 then s!"i{s.serial}/{start}/{ack}/" else s!"t{round}/{s.serial}/{start}/"
+  require ((s.id == 0 || i == 0) && (round == 0 || s.id == 0)) "not a primary hop"
+  observe s!"udp:{s.id}" s!"{i}:{generation}:{header}{frames}"
+
+def shortcut (i j : Nat) (allowed := true) := observe s!"shortcut:{i}:{j}:true" (toString allowed)
+
+def copy (i : Nat) (s : Stream) (generation : Nat) : Run Unit := do
+  let start := max s.first (s.applied-2)
+  let frames ← records s start s.applied
+  observe s!"udp:{s.id}" s!"{i}:{generation}:c{s.serial}/{start}/{frames}"
 
 def deliver (i j : Nat) (contact := true) := observe s!"deliver:{i}:{j}" (toString contact)
 
 def ack (i j generation n : Nat) (round := 0) : Run Unit := do
-  let r := if round == 0 then "" else s!"r{round}:"
-  observe s!"udp:{i}" s!"{j}:{generation}:{r}a{n}"
+  require (i == 0 || j == 0) "no peer receipt hop"
+  let serial := (← source j).serial
+  let tag := if round == 0 then "a" else s!"r{round}/"
+  observe s!"udp:{i}" s!"{j}:{generation}:{tag}{serial}/{n}"
   deliver i j
 
 end JoinTrace

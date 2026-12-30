@@ -261,27 +261,51 @@ fn period(((id, serial), announcement, j, f): Period) -> String {
     format!("{id}.{serial}:{}:{j}:{f}", optional(announcement))
 }
 
-// The observer parses frame boundaries, not the compressed payload. The
-// receiving Network and the game expose the decoded values independently.
-fn frames(mut rest: &[u8]) -> String {
-    let mut result = String::new();
-    assert!(!rest.is_empty());
-    while !rest.is_empty() {
-        if rest[0] == 0 {
-            let ((_, id, serial, g, p), tail) =
-                postcard::take_from_bytes::<(u8, u64, u64, u8, u8)>(rest).unwrap();
-            write!(result, "M{id}.{serial}/{g}/{p}").unwrap();
-            rest = tail;
-        }
-        let (n, tail) = postcard::take_from_bytes::<u32>(rest).unwrap();
-        assert!(n > 0);
-        rest = &tail[n as usize..];
-        result.push('.');
-    }
-    result
+// Observe boundaries and identities, not decoded inputs. The actual network
+// decodes the unchanged bytes; drain and view check the resulting values.
+fn take<T: serde::de::DeserializeOwned>(rest: &mut &[u8]) -> T {
+    let (value, tail) = postcard::take_from_bytes(rest).unwrap();
+    *rest = tail;
+    value
 }
 
-fn admission_control(kind: u32, body: &[u8]) -> String {
+fn frame(rest: &mut &[u8], out: &mut String) {
+    let mut n: u32 = take(rest);
+    if n == 0 {
+        let (id, serial, lead, pad): (u64, u64, u8, u8) = take(rest);
+        write!(out, "M{id}.{serial}/{lead}/{pad}").unwrap();
+        n = take(rest);
+    }
+    assert!(n > 0);
+    *rest = &rest[n as usize..];
+    out.push('.');
+}
+
+fn history(kind: u32, rest: &mut &[u8]) -> String {
+    match kind {
+        11 | 17 => {
+            let ((id, serial), tick): (Key, u32) = take(rest);
+            let name = if kind == 11 { "past" } else { "tail" };
+            let mut value = format!("{name}:{id}.{serial}:{tick}:");
+            frame(rest, &mut value);
+            value
+        }
+        12 => {
+            let ((id, serial), end): (Key, u32) = take(rest);
+            format!("gone:{id}.{serial}:{end}")
+        }
+        13 => {
+            let (tick, sum): (u32, Option<u128>) = take(rest);
+            format!(
+                "through:{tick}:{}",
+                sum.map_or_else(|| "-".into(), |s| s.to_string())
+            )
+        }
+        _ => panic!("unexpected history tag {kind}"),
+    }
+}
+
+fn admission_control(kind: u32, mut body: &[u8]) -> String {
     match kind {
         8 => {
             let ((id, serial), seed, g, p, lag) = exact::<(Key, u32, u8, u8, u32)>(body);
@@ -294,85 +318,119 @@ fn admission_control(kind: u32, body: &[u8]) -> String {
             format!("basis:{}:{last}:{}", period(p), optional(base))
         }
         10 if body.is_empty() => "seeded".into(),
-        11 | 18 => {
-            let (((id, serial), tick), raw) =
-                postcard::take_from_bytes::<(Key, u32)>(body).unwrap();
-            let name = if kind == 11 { "past" } else { "tail" };
-            format!("{name}:{id}.{serial}:{tick}:{}", frames(raw))
-        }
-        12 => {
-            let ((id, serial), end) = exact::<(Key, u32)>(body);
-            format!("gone:{id}.{serial}:{end}")
-        }
-        13 => {
-            let (tick, sum) = exact::<(u32, Option<u128>)>(body);
-            format!(
-                "through:{tick}:{}",
-                sum.map_or_else(|| "-".into(), |s| s.to_string())
-            )
+        11..=13 | 17 => {
+            let value = history(kind, &mut body);
+            assert!(body.is_empty());
+            value
         }
         14 => format!("replayed:{}", exact::<u32>(body)),
         15 => {
-            let ((id, serial), round, cut, first, future) =
-                exact::<(Key, u64, u32, u32, bool)>(body);
-            format!("arm:{id}.{serial}:{round}:{cut}:{first}:{future}")
-        }
-        16 => {
             let (p, round, cut) = exact::<(Period, u64, u32)>(body);
             format!("source:{}:{round}:{cut}", period(p))
         }
-        17 => {
+        16 => {
             let (p, end) = exact::<(Period, u32)>(body);
             format!("closed:{}:{end}", period(p))
         }
-        19 | 21 => {
+        18 => {
             let (round, tick) = exact::<(u64, u32)>(body);
-            let name = if kind == 19 { "armed" } else { "vote" };
-            format!("{name}:{round}:{tick}")
+            format!("armed:{round}:{tick}")
         }
-        20 | 22 | 23 => {
+        19..=21 => {
             let name = match kind {
-                20 => "ready",
-                22 => "reset",
+                19 => "ready",
+                20 => "reset",
                 _ => "released",
             };
             format!("{name}:{}", exact::<u64>(body))
         }
-        24 => {
+        22 => {
             let ((id, serial), round) = exact::<(Key, u64)>(body);
             format!("won:{id}.{serial}:{round}")
         }
-        25 => {
+        23 => {
             let (id, serial) = exact::<Key>(body);
             format!("absent:{id}.{serial}")
         }
-        26 if body.is_empty() => "cancel".into(),
+        24 if body.is_empty() => "cancel".into(),
+        25 => {
+            assert!(body.len() < 2048);
+            let mut items = Vec::new();
+            while !body.is_empty() {
+                let tag: u32 = take(&mut body);
+                assert!((11..=13).contains(&tag));
+                items.push(history(tag, &mut body));
+            }
+            assert!((2..=32).contains(&items.len()));
+            items.join("+")
+        }
         _ => panic!("bad admission control {kind}"),
     }
 }
 
+struct Distribution {
+    generation: u64,
+    runs: Vec<u64>,
+    description: String,
+}
+
+impl Distribution {
+    fn parse(mut bytes: &[u8]) -> Self {
+        assert_eq!(take::<u8>(&mut bytes), 0);
+        let generation = take(&mut bytes);
+        let mut runs = Vec::new();
+        let mut sections = Vec::new();
+        let mut records = 0;
+        while !bytes.is_empty() {
+            let kind = take::<u8>(&mut bytes);
+            let round = matches!(kind, 2 | 4).then(|| take::<u64>(&mut bytes));
+            let (serial, tick): (u64, u32) = take(&mut bytes);
+            let mut section = match kind {
+                0 => format!("i{serial}/{tick}/{}/", take::<u32>(&mut bytes)),
+                1 => format!("c{serial}/{tick}/"),
+                2 => format!("t{}/{serial}/{tick}/", round.unwrap()),
+                3 => format!("a{serial}/{tick}"),
+                4 => format!("r{}/{serial}/{tick}", round.unwrap()),
+                _ => panic!("unknown section {kind}"),
+            };
+            if kind <= 2 {
+                runs.push(serial);
+                let count = take::<u8>(&mut bytes);
+                assert!(count > 0);
+                records += usize::from(count);
+                assert!(records <= 128);
+                for _ in 0..count {
+                    frame(&mut bytes, &mut section);
+                }
+            }
+            sections.push(section);
+        }
+        assert!((1..=128).contains(&sections.len()));
+        Self {
+            generation,
+            runs,
+            description: sections.join("+"),
+        }
+    }
+}
+
 fn datagram(to: ClientId, bytes: &[u8]) -> String {
+    if bytes[0] == 0 {
+        let d = Distribution::parse(bytes);
+        return format!("{}:{}:{}", to.0, d.generation, d.description);
+    }
     let ((generation, kind), body) = postcard::take_from_bytes::<(u64, u32)>(bytes).unwrap();
     let mut text = format!("{}:{generation}:", to.0);
-    let (kind, body) = if kind == 4 {
-        let ((round, inner), tail) = postcard::take_from_bytes::<(u64, u32)>(body).unwrap();
-        write!(text, "r{round}:").unwrap();
-        (inner, tail)
-    } else {
-        (kind, body)
-    };
     match kind {
-        0 => {
-            let ((start, ack), records) = postcard::take_from_bytes::<(u32, u32)>(body).unwrap();
-            write!(text, "i{start}/{ack}/{}", frames(records)).unwrap();
-        }
-        1 => write!(text, "a{}", exact::<u32>(body)).unwrap(),
         2 => {
             let (sent, tick) = exact::<(Duration, u32)>(body);
             write!(text, "ping{}/{tick}", sent.as_millis()).unwrap();
         }
-        5 if body.is_empty() => text.push_str("probe"),
-        6 if body.is_empty() => text.push_str("echo"),
+        5 => write!(text, "probe:{}", exact::<u64>(body)).unwrap(),
+        6 => {
+            let (round, future) = exact::<(u64, bool)>(body);
+            write!(text, "echo:{round}:{future}").unwrap();
+        }
         _ => panic!("unexpected packet {kind}"),
     }
     text
@@ -423,7 +481,7 @@ fn describe(bytes: &[u8], roster: Option<&BTreeMap<ClientId, u64>>) -> String {
         5 => format!("leave:{}", exact::<u32>(body)),
         6 if body.is_empty() => "kicked".into(),
         7 if body.is_empty() => "end".into(),
-        8..=26 if roster.is_none() => admission_control(kind, body),
+        8..=25 if roster.is_none() => admission_control(kind, body),
         _ => panic!("unexpected control kind {kind}"),
     }
 }
@@ -533,28 +591,44 @@ impl Harness {
     fn send<'a>(&mut self, from: ClientId, routes: impl Iterator<Item = &'a str>) {
         let mut bursts = BTreeMap::<_, Vec<_>>::new();
         while let Some(packet) = self.networks.get_mut(&from).unwrap().pop_datagram() {
-            let ((generation, kind), _) =
-                postcard::take_from_bytes::<(u64, u32)>(&packet.bytes).unwrap();
-            if self.options.joining.is_none() {
-                assert_eq!(
-                    generation,
-                    self.initial[&from].max(self.initial[&packet.destination])
-                );
-            }
-            assert!(kind <= 3);
+            let (generation, has_input, original) = if packet.bytes[0] == 0 {
+                let d = Distribution::parse(&packet.bytes);
+                if from != self.authority {
+                    assert!(d.runs.iter().all(|&serial| serial == self.initial[&from]));
+                }
+                (
+                    d.generation,
+                    !d.runs.is_empty(),
+                    d.runs.contains(&self.initial[&from]),
+                )
+            } else {
+                let ((generation, kind), _) =
+                    postcard::take_from_bytes::<(u64, u32)>(&packet.bytes).unwrap();
+                assert!(matches!(kind, 2 | 3));
+                (generation, false, false)
+            };
+            assert_eq!(
+                generation,
+                self.initial[&from].max(self.initial[&packet.destination])
+            );
             bursts
                 .entry(packet.destination)
                 .or_default()
-                .push((kind, packet.bytes));
+                .push((has_input, packet.bytes, original));
         }
         for route in routes {
             let (mode, id) = route.split_at(1);
             let to = client(id);
             assert!(to != from && self.games.contains_key(&to));
             let packets = bursts.remove(&to).unwrap_or_default();
-            let inputs = packets.iter().filter(|(kind, _)| *kind == 0).count();
+            // A packet containing only relayed data cannot stand in for
+            // the sender's own press. Deliver any mixed packet intact.
+            let inputs = packets.iter().filter(|(_, _, original)| *original).count();
             match mode {
-                "?" => assert_eq!(inputs, 0, "unexpected input on flush"),
+                "?" => assert!(
+                    packets.iter().all(|(data, _, _)| !data),
+                    "unexpected input on flush"
+                ),
                 "~" => assert!(inputs > 1, "missing out-of-order suffix"),
                 "+" | "=" | ">" => assert!(inputs > 0, "missing input burst {from:?} to {to:?}"),
                 _ => panic!("unknown route {route}"),
@@ -564,18 +638,12 @@ impl Harness {
                 if mode == "=" {
                     held.clear();
                 }
-                held.push_back(
-                    packets
-                        .into_iter()
-                        .filter(|p| p.0 == 0)
-                        .map(|p| p.1)
-                        .collect(),
-                );
+                held.push_back(packets.into_iter().filter(|p| p.0).map(|p| p.1).collect());
                 continue;
             }
             let mut skip_first = mode == "~";
-            for (kind, bytes) in packets {
-                if mode == "~" && kind != 0 {
+            for (data, bytes, _) in packets {
+                if mode == "~" && !data {
                     continue;
                 }
                 if skip_first {
@@ -600,6 +668,17 @@ impl Harness {
     ) -> Option<Option<String>> {
         let mut arg = || args.next().expect("missing argument");
         let result = match op {
+            "shortcut" => {
+                let peer = client(arg());
+                let enabled = arg().parse().unwrap();
+                Some(
+                    self.networks
+                        .get_mut(&id)
+                        .unwrap()
+                        .set_shortcut(peer, enabled)
+                        .to_string(),
+                )
+            }
             "join" => {
                 let options = Options {
                     max_prediction: arg().parse().unwrap(),
@@ -703,6 +782,38 @@ impl Harness {
                     )
                 },
             )),
+            // Observe the complete physical poll, keeping each link in FIFO
+            // order. Only the destination list is sorted, never the bytes.
+            "capture" | "batch" => {
+                let mut hops = Vec::new();
+                while let Some(packet) = self.networks.get_mut(&id).unwrap().pop_datagram() {
+                    assert_ne!(packet.destination, id);
+                    assert!(!packet.bytes.is_empty());
+                    let header =
+                        (op == "batch").then(|| datagram(packet.destination, &packet.bytes));
+                    hops.push((packet.destination, header));
+                    self.mail
+                        .entry((id, packet.destination))
+                        .or_default()
+                        .push_back(packet.bytes);
+                }
+                hops.sort_by_key(|(to, _)| *to);
+                if op == "batch" {
+                    assert!(!hops.is_empty(), "empty distribution poll");
+                    Some(
+                        hops.into_iter()
+                            .map(|(_, h)| h.unwrap())
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    )
+                } else {
+                    let mut text = String::from("hops:");
+                    for (to, _) in hops {
+                        write!(text, "{},", to.0).unwrap();
+                    }
+                    Some(text)
+                }
+            }
             "udp" => {
                 let packet = self
                     .networks
@@ -756,9 +867,7 @@ impl Harness {
         let mut args = action.split(':');
         let op = args.next().unwrap();
         let id = client(args.next().unwrap());
-        if self.options.joining.is_some()
-            && let Some(result) = self.admission(op, id, &mut args)
-        {
+        if let Some(result) = self.admission(op, id, &mut args) {
             assert!(args.next().is_none(), "extra argument in {action}");
             return result;
         }
@@ -807,6 +916,14 @@ impl Harness {
                 let to = client(args.next().unwrap());
                 let mut probes = String::new();
                 while let Some(packet) = network.pop_datagram() {
+                    if packet.bytes[0] == 0 {
+                        let d = Distribution::parse(&packet.bytes);
+                        assert_eq!(
+                            d.generation,
+                            self.initial[&id].max(self.initial[&packet.destination])
+                        );
+                        continue;
+                    }
                     let ((generation, kind), body) =
                         postcard::take_from_bytes::<(u64, u32)>(&packet.bytes).unwrap();
                     assert_eq!(
@@ -958,6 +1075,56 @@ fn obligation(script: &str, expected: &str) -> u128 {
     fingerprint(tokens.flat_map(|token| token.bytes().chain([0])))
 }
 
+// Published wire examples, independent of the writer. The last two check
+// that neither a marker nor a length-delimited record eats its successor.
+#[test]
+fn packet_observer() {
+    let mut packet = vec![0, 3];
+    let mut expected = String::from("2:3:");
+    for (section, name) in [
+        (&[0, 1, 0, 0, 1, 2, 2, 4][..], "i1/0/0/."),
+        (&[1, 2, 0, 1, 2, 2, 4], "c2/0/."),
+    ] {
+        packet.extend_from_slice(section);
+        expected.push_str(name);
+        assert_eq!(datagram(ClientId(2), &packet), expected);
+        expected.push('+');
+    }
+    assert_eq!(
+        datagram(ClientId(0), &[0, 3, 4, 5, 1, 1, 4, 5, 2, 1]),
+        "0:3:r5/1/1+r5/2/1"
+    );
+    assert_eq!(
+        datagram(
+            ClientId(2),
+            &[
+                0, 3, 2, 5, 1, 0, 1, 0, 2, 3, 1, 0, 2, 2, 4, 2, 5, 2, 0, 1, 2, 2, 4
+            ]
+        ),
+        "2:3:t5/1/0/M2.3/1/0.+t5/2/0/."
+    );
+    assert_eq!(
+        describe(&[25, 11, 0, 1, 0, 2, 2, 4, 13, 1, 0], None),
+        "past:0.1:0:.+through:1:-"
+    );
+}
+
+#[test]
+fn compare_fanout() {
+    let Some(path) = env::var_os("GGRSX_FANOUT") else {
+        replay(
+            "primary",
+            "0:1200:0:0/8/0:1/8/0 ask:1:7 apply:1 capture:1 deliver:1:0 drain:0",
+            "1 hops:0, true facts:1/0=7,",
+        );
+        return;
+    };
+    compare(
+        File::open(path).unwrap(),
+        (30, 30, 0xdb68b14e74ec00da14e094742031ef66_u128),
+    );
+}
+
 #[test]
 fn compare_histories() {
     let Some(path) = env::var_os("GGRSX_TRACES") else {
@@ -968,18 +1135,18 @@ fn compare_histories() {
         );
         replay(
             "press arrives after loss",
-            "0:1200:0:0/1/0:1/1/0:2/8/0 ask:2:1 apply:2 finish:2:0 apply:2 send:2:+1
+            "0:1200:0:0/1/0:1/1/0:2/8/0 shortcut:2:1:true ask:2:1 apply:2 finish:2:0 apply:2 send:2:+1
              lost:0:2 events:0 packet:2:1 drain:1 take:0:1 receive:0:1 events:1
              take:1:0 receive:1:0 drain:0 take:1:0 receive:1:0 drain:0
              take:0:1 receive:0:1 drain:1 ask:0:1 apply:0 view:0",
-            "1 1 events:Lost2, facts:2/0=1, stop:2:0:2:false events:Lost2, data:2:0 facts:2/0=1,
+            "true 1 1 events:Lost2, facts:2/0=1, stop:2:0:2:false events:Lost2, data:2:0 facts:2/0=1,
              report:2:1 facts:L2/1, commit:2:1 facts:L2/1, 1 1:0:0:0:0:1,:0=1,1=0,2=1,;:",
         );
         return;
     };
     let expected = match env::var("GGRSX_DEPTH").unwrap().as_str() {
-        "1" => (15_018, 15_018, 0x11c49952c9781346a978668fa2209a65_u128),
-        "2" => (573_749, 573_749, 0x21e6091fefea9aee40ea7a36fa7859ef_u128),
+        "1" => (15_023, 15_023, 0xee1a3ec03b0abedc908a9275a238451b_u128),
+        "2" => (573_754, 573_754, 0x65ce558fbfb1386521755be798d6a66f_u128),
         _ => panic!("unknown campaign"),
     };
     compare(File::open(path).unwrap(), expected);
@@ -996,11 +1163,17 @@ fn compare_admissions() {
         return;
     };
     let expected = match env::var("GGRSX_DEPTH").unwrap().as_str() {
-        "1" => (254, 254, 0xf760b06e27afb8b4b0555137b890a36c_u128),
-        "2" => (532, 532, 0x8782e95bd6d3eea6f099ceb3e130c018_u128),
+        "1" => (263, 263, 0xcef5f357b507c0f80be22fbe756360a9_u128),
+        "2" => (541, 541, 0xbe7895ebfe3ac39dd00181fe6a81c0ba_u128),
         _ => panic!("unknown campaign"),
     };
     compare(File::open(path).unwrap(), expected);
+    if let Some(path) = env::var_os("GGRSX_TRIALS") {
+        compare(
+            File::open(path).unwrap(),
+            (243, 243, 0x801e52c812d45410427429e650cc0c7a_u128),
+        );
+    }
 }
 
 fn compare(file: File, expected: (usize, usize, u128)) {

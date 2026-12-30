@@ -2,6 +2,7 @@
 //! the script, including records never sent before archive or repair export.
 
 use super::game::History;
+use crate::wire::{self, Kind, Section};
 use ggrsx::ClientId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,58 +51,160 @@ pub(super) fn frame<'a>(h: &History, i: usize, n: u32, bytes: &'a [u8]) -> &'a [
     rest
 }
 
+/// A packed history write is still one transport event. Expose the logical
+/// records for independent observation, not for separate delivery.
+pub(super) fn history_items(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes[0] != 25 {
+        return vec![bytes];
+    }
+    assert!(bytes.len() <= 2048);
+    let mut data = &bytes[1..];
+    let mut items = vec![];
+    while !data.is_empty() {
+        let before = data;
+        data = match data[0] {
+            11 => {
+                let (_, mut rest) = postcard::take_from_bytes::<(Key, u32)>(&data[1..]).unwrap();
+                wire::frame(&mut rest);
+                rest
+            }
+            12 => {
+                postcard::take_from_bytes::<(Key, u32)>(&data[1..])
+                    .unwrap()
+                    .1
+            }
+            13 => {
+                postcard::take_from_bytes::<(u32, Option<u128>)>(&data[1..])
+                    .unwrap()
+                    .1
+            }
+            tag => panic!("unexpected packed control {tag}"),
+        };
+        items.push(&before[..before.len() - data.len()]);
+    }
+    assert!((2..=32).contains(&items.len()));
+    items
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Run {
+    pub source: usize,
+    pub range: std::ops::Range<u32>,
+    pub trial: Option<u64>,
+    // Actual authority records, indexed by their position on its stream.
+    openings: Vec<(u32, usize, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Packet {
     pub from: usize,
     pub to: usize,
-    pub round: Option<u64>,
-    pub tag: u32,
-    pub range: std::ops::Range<u32>,
-    pub ack: u32,
+    pub runs: Vec<Run>,
+    pub receipts: Vec<(usize, u32, Option<u64>)>,
+    pub probe: Option<u64>,
+    pub echo: Option<(u64, bool)>,
     pub bytes: Vec<u8>,
 }
 
 impl Packet {
     pub fn inspect(h: &History, from: usize, to: usize, bytes: Vec<u8>) -> Self {
-        let ((serial, mut tag), mut data) =
-            postcard::take_from_bytes::<(u64, u32)>(&bytes).unwrap();
-        assert_eq!(serial, h.players[from].serial.max(h.players[to].serial));
-        let mut round = None;
-        if tag == 4 {
-            let ((number, kind), rest) = postcard::take_from_bytes::<(u64, u32)>(data).unwrap();
-            round = Some(number);
-            tag = kind;
-            data = rest;
-        }
-        let mut range = 0..0;
-        let mut ack = 0;
-        match tag {
-            0 => {
-                let ((start, receipt), mut rest) =
-                    postcard::take_from_bytes::<(u32, u32)>(data).unwrap();
-                ack = receipt;
-                range = start..start;
-                while !rest.is_empty() {
-                    rest = frame(h, from, range.end, rest);
-                    range.end += 1;
+        let generation = h.players[from].serial.max(h.players[to].serial);
+        let owner = |serial| h.players.iter().position(|p| p.serial == serial).unwrap();
+        let mut runs = vec![];
+        let mut receipts = vec![];
+        let mut probe = None;
+        let mut echo = None;
+        for section in wire::inspect(&bytes, generation) {
+            match section {
+                Section::Run {
+                    serial,
+                    start,
+                    count,
+                    kind,
+                    mut frames,
+                } => {
+                    let source = owner(serial);
+                    assert_ne!(source, to);
+                    let trial = match kind {
+                        Kind::Primary(ack) => {
+                            assert!(from == 0 || to == 0);
+                            assert_eq!(source, from);
+                            assert!(ack <= h.players[to].assigned);
+                            None
+                        }
+                        Kind::Copy => {
+                            assert!(source != 0 && to != 0 && (from == 0 || from == source));
+                            None
+                        }
+                        Kind::Trial(round) => {
+                            assert_eq!(from, 0);
+                            Some(round)
+                        }
+                    };
+                    let range = start..start + count;
+                    let mut openings = vec![];
+                    for tick in range.clone() {
+                        if source == 0 && frames[0] == 0 {
+                            let ((_, (id, serial), lead, prefix), _) =
+                                postcard::take_from_bytes::<(u8, Key, u8, u8)>(frames).unwrap();
+                            let first = tick + u32::from(lead) + u32::from(prefix);
+                            openings.push((tick, h.key(id, serial), first));
+                        }
+                        frames = frame(h, source, tick, frames);
+                    }
+                    assert!(frames.is_empty());
+                    runs.push(Run {
+                        source,
+                        range,
+                        trial,
+                        openings,
+                    });
                 }
-                assert!((1..=128).contains(&range.len()));
+                Section::Have {
+                    serial,
+                    until,
+                    round,
+                } => {
+                    let source = owner(serial);
+                    assert!(to == 0 || (from == 0 && source == to && round.is_none()));
+                    assert_ne!(source, from);
+                    assert!(until <= h.players[source].assigned);
+                    receipts.push((source, until, round));
+                }
+                Section::Probe(number) => {
+                    assert_eq!(from, 0);
+                    probe = Some(number);
+                }
+                Section::Echo(number, future) => {
+                    assert_eq!(to, 0);
+                    echo = Some((number, future));
+                }
+                Section::Timing { .. } => assert!(from == 0 || to == 0),
             }
-            1 => ack = read(data),
-            2 | 3 => assert!(round.is_none()),
-            5 | 6 => assert!(round.is_some() && data.is_empty()),
-            _ => panic!("unknown datagram"),
         }
-        assert!(ack <= h.players[to].assigned);
         Self {
             from,
             to,
-            round,
-            tag,
-            range,
-            ack,
+            runs,
+            receipts,
+            probe,
+            echo,
             bytes,
         }
+    }
+
+    pub fn own(&self) -> Option<&Run> {
+        self.runs.iter().find(|r| r.source == self.from)
+    }
+
+    pub fn carries(&self, tick: u32) -> bool {
+        self.own().is_some_and(|r| r.range.contains(&tick))
+    }
+
+    pub fn ack(&self, source: usize) -> Option<(u32, Option<u64>)> {
+        self.receipts
+            .iter()
+            .find_map(|&(i, n, round)| (i == source).then_some((n, round)))
     }
 }
 
@@ -112,10 +215,15 @@ pub(super) struct Round {
     pub candidate: Option<usize>,
     pub cut: u32,
     pub sources: BTreeSet<usize>,
-    pub delivered: BTreeMap<usize, u32>,
+    // Bound learner receipts by what Alice alone delivered. Only receipts
+    // returned before commitment can qualify this round.
+    pub host_only: BTreeMap<usize, Incoming>,
     pub echoes: BTreeSet<usize>,
     pub receipts: BTreeMap<usize, u32>,
-    pub votes: BTreeMap<usize, u32>,
+    pub probed: BTreeSet<usize>,
+    pub future: BTreeSet<usize>,
+    pub armed_sent: bool,
+    pub armed_received: bool,
     pub ready: bool,
 }
 
@@ -128,12 +236,22 @@ impl Round {
         self.cut = cut;
     }
 
-    pub fn floor(&self, h: &History, i: usize) -> u32 {
-        let origin = self.cut.max(h.players[i].first());
-        let ack = self.receipts.get(&i).copied().unwrap_or(origin);
+    pub fn authority_floor(&self, h: &History) -> u32 {
+        // The grant includes current sources and closed tails that reach H.
+        // Acknowledging just the first input above H can miss a later marker.
+        let last = h
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                p.applied && (self.sources.contains(i) || p.end.is_some_and(|end| end >= self.cut))
+            })
+            .filter_map(|(_, p)| p.marker)
+            .fold(self.cut, u32::max);
+        let ack = self.receipts[&0];
         assert!(
-            ack > origin || self.echoes.contains(&i),
-            "missing direct evidence for {i}"
+            ack > last,
+            "authority receipt {ack} misses decision at {last}"
         );
         ack.min(self.cut + 255)
     }
@@ -146,6 +264,7 @@ pub(super) struct Incoming {
     pub offered: u32,
     pub accepted: u32,
     waiting: BTreeSet<u32>,
+    pub openings: BTreeMap<u32, (usize, u32)>,
     pub sealed: Option<u32>,
 }
 
@@ -168,9 +287,14 @@ impl Incoming {
         self.accepted = until;
     }
 
-    pub fn offer(&mut self, p: &Packet) {
+    pub fn offer(&mut self, p: &Run) {
         if self.sealed.is_some() {
             return;
+        }
+        for &(tick, source, first) in &p.openings {
+            if tick >= self.accepted {
+                self.openings.insert(tick, (source, first));
+            }
         }
         self.waiting
             .extend(p.range.clone().filter(|&n| n >= self.offered));

@@ -16,33 +16,75 @@ def Round.sourceControl (r : Round) (s : Stream) :=
 
 def Round.armed (r : Round) := transfer 0 r.offer.id s!"armed:{r.number}:{r.h}"
 
-def Round.arm (r : Round) (s : Stream) :=
-  transfer 0 s.id s!"arm:{r.offer.key}:{r.number}:{r.h}:{s.first}:{s.marker.isSome && s.first ≥ r.h}"
-
 def Round.ready (r : Round) := transfer r.offer.id 0 s!"ready:{r.number}"
 
 def Round.win (r : Round) (toGuest : Option Nat := none) : Run Unit := do
   let to := toGuest.getD r.offer.id
   observe s!"take:0:{to}" s!"won:{r.offer.key}:{r.number}"
 
+-- These schedules deliver Ready before polling the host after Armed.
+-- Trial.lean also polls earlier, while the worker is still replaying.
+def Round.beginTrial (r : Round) : Run Unit := do
+  r.ready
+  act s!"empty:0:{r.offer.id}"
+  route 0 r.offer.id "Preparing"
+
+def Round.floor (r : Round) (s : Stream) : Run Nat := do
+  let x : Cut.Source := ⟨s.first,s.applied-510,s.applied,s.marker.isSome⟩
+  let some floor := Cut.floor r.h 765 ⟨x,false,s.applied,s.applied,some s.applied⟩
+    | throw (IO.userError "missing current trial receipt")
+  return floor
+
 def Round.direct (r : Round) (s : Stream) (save := false) : Run Nat := do
+  require (s.id == 0) "only Alice distributes trials"
+  r.beginTrial
   let i := r.offer.id
   let generation := max r.offer.serial s.serial
   let start := max r.h s.first
   send i s generation start s.applied 0 r.number
   if save then act s!"save:{s.id}:{i}:1"
   deliver s.id i
-  observe s!"udp:{i}" s!"{s.id}:{generation}:r{r.number}:a{s.applied}"
+  observe s!"udp:{i}" s!"{s.id}:{generation}:r{r.number}/{s.serial}/{s.applied}"
   if save then act s!"save:{i}:{s.id}:1"
   deliver i s.id
   events i
-  let x : Cut.Source := ⟨s.first,s.applied-510,s.applied,s.marker.isSome⟩
-  let some floor := Cut.floor r.h 765 ⟨x,false,s.applied,s.applied,some s.applied⟩
-    | throw (IO.userError "missing direct evidence")
-  return floor
+  r.floor s
+
+-- One current challenge to the incumbent and one packet of original runs
+-- to the learner. Receiving only the echo cannot certify any of the runs.
+def Round.distribute (r : Round) (a b : Stream) (future := false) : Run Nat := do
+  let i := r.offer.id
+  let tag := r.offer.serial
+  let n := r.number
+  let start := max r.h b.first
+  let host ← game 0
+  require (host.slices.any (fun v => v.serial == b.serial && v.seen == max b.first b.applied)) "host lacks source"
+  require (future == (b.marker.isSome && b.first ≥ r.h && b.applied ≤ b.first)) "wrong future classification"
+  r.beginTrial
+  let x ← records a r.h a.applied
+  let mut trial := s!"t{n}/{a.serial}/{r.h}/{x}"
+  let mut receipts := s!"r{n}/{a.serial}/{a.applied}"
+  if !future then
+    let y ← records b start b.applied
+    trial := trial ++ s!"+t{n}/{b.serial}/{start}/{y}"
+    receipts := receipts ++ s!"+r{n}/{b.serial}/{b.applied}"
+  let probe := s!"{b.id}:{b.serial}:probe:{n}"
+  let packet := s!"{i}:{tag}:{trial}"
+  observe "batch:0" (if b.id < i then probe ++ ";" ++ packet else packet ++ ";" ++ probe)
+  deliver 0 b.id
+  observe s!"udp:{b.id}" s!"0:{b.serial}:echo:{n}:{future}"
+  deliver b.id 0
+  act s!"empty:0:{i}"
+  events i
+  deliver 0 i
+  drain i
+  observe s!"udp:{i}" s!"0:{tag}:{receipts}"
+  deliver i 0
+  events i
+  let bc ← if future then pure (min b.first (r.h+255)) else r.floor b
+  return min (← r.floor a) bc
 
 def Round.promote (r : Round) (c : Nat) : Run Unit := do
-  r.ready
   r.win
   admit r.offer c
 
@@ -60,16 +102,22 @@ def Round.notice (r : Round) : Run Unit := do
 
 -- The receiver's application can intentionally delay restoration past
 -- control delivery. No input is handed to Rollback until restore succeeds.
-def past (o : Offer) (tick : Nat) (streams : List Stream) (sum : Option Nat := none) : Run Unit := do
-  for s in streams do
-    transfer 0 o.id s!"past:{s.key}:{tick}:."
-  transfer 0 o.id s!"through:{tick+1}:{(sum.map toString).getD "-"}"
+def past (o : Offer) (tick : Nat) (streams : List Stream) (sum : Option Nat := none)
+    (count := 1) : Run Unit := do
+  let mut parts := []
+  for t in [tick:tick+count] do
+    for s in streams do parts := parts ++ [s!"past:{s.key}:{t}:."]
+    parts := parts ++ [s!"through:{t+1}:{(sum.map toString).getD "-"}"]
+  require (parts.length ≤ 32 && !parts.isEmpty) "outside small history envelope"
+  transfer 0 o.id (String.intercalate "+" parts)
 
-def history (o : Offer) (tick : Nat) (streams : List Stream) : Run Unit := do
+def history (o : Offer) (tick : Nat) (streams : List Stream) (count := 1) : Run Unit := do
   let mut facts := ""
-  for s in streams do facts := facts ++ (← inputs o.id s tick (tick+1))
-  change o.id fun g => {g with history := some (tick+1)}
-  drain o.id (facts ++ s!"T{tick+1},")
+  for t in [tick:tick+count] do
+    for s in streams do facts := facts ++ (← inputs o.id s t (t+1))
+    facts := facts ++ s!"T{t+1},"
+  change o.id fun g => {g with history := some (tick+count)}
+  drain o.id facts
 
 def stale (i j slot : Nat) : Run Unit := do
   observe s!"duplicate:{i}:{j}:{slot}" "false"
@@ -156,13 +204,11 @@ def catching (lead pad target ticks : Nat) (markerFirst : Bool) : Run Unit := do
   seed o
   for n in [1:ticks+2] do advance 0 (11+n)
   let a ← source 0
-  past o 1 [a]
+  past o 1 [a] none ticks
   drain o.id
   restore o
-  for n in [1:ticks+1] do
-    if n > 1 then past o n [a]
-    history o n [a]
-    advance o.id 87
+  history o 1 [a] ticks
+  for _ in [:ticks] do advance o.id 87
   replayed o
   let r : Round := ⟨o,1,ticks+1⟩
   r.sourceControl a
@@ -172,19 +218,33 @@ def catching (lead pad target ticks : Nat) (markerFirst : Bool) : Run Unit := do
   r.promote c
   entry r markerFirst target
 
-def checksum (bad : Bool) : Run Unit := do
+def checksum (bad : Bool) (overlap := false) : Run Unit := do
   -- S=1 is not a checksum boundary. The replayed result at 2 must be
   -- checked locally, never sent as the new lifetime's ordinary report.
   advance 0 21
   let o ← prepare 7 0 0
-  seed o
+  if overlap then restored o else seed o
   advance 0 22 220
   advance 0 23
   let a ← source 0
   past o 1 [a] (some 220)
-  restore o
+  if !overlap then restore o
   history o 1 [a]
   issue o.id 80
+  let r : Round := ⟨o,1,2⟩
+  if overlap then
+    -- The worker is still computing checksum 2. Trial data may arrive and
+    -- be acknowledged, but neither Ready nor Won can pass this check.
+    r.sourceControl a
+    r.armed
+    act "empty:0:7"
+    send 7 a o.serial 2 3 0 1
+    deliver 0 7
+    ack 7 0 o.serial 3 1
+    act "empty:0:7"
+    drain 0
+    drain 7
+    route 0 7 "Preparing"
   act s!"empty:{o.id}:0"
   let sum := if bad then 221 else 220
   observe s!"finish:{o.id}:{sum}" "1"
@@ -199,11 +259,15 @@ def checksum (bad : Bool) : Run Unit := do
     return
   events o.id
   replayed o
-  act s!"empty:{o.id}:0"
-  let r : Round := ⟨o,1,2⟩
-  r.sourceControl a
-  r.armed
-  r.promote (← r.direct a)
+  if overlap then
+    act "empty:0:7"
+    r.ready
+    r.promote (← r.floor a)
+  else
+    act s!"empty:{o.id}:0"
+    r.sourceControl a
+    r.armed
+    r.promote (← r.direct a)
   r.notice
   live o.id
   drain o.id ("live," ++ (← inputs o.id a 2 3))
@@ -216,7 +280,7 @@ def checksum (bad : Bool) : Run Unit := do
   transfer o.id 0 "checksum:4:241"
   -- A's checksum is still speculative until it gets the first D input.
   events 0
-  ack o.id 0 o.serial 4
+  -- The first upload also acknowledges Alice through 4.
   let d ← source o.id
   send 0 d o.serial 3 4 4
   deliver o.id 0
@@ -239,8 +303,8 @@ def cancellation (evicted : Bool) : Run Unit := do
     let r : Round := ⟨o,1,1⟩
     r.sourceControl (← source 0)
     r.armed
-    discard (r.direct (← source 0))
     observe "take:7:0" "ready:1"
+    events 7
     observe "cancel:0:7" "true"
     act "receive:7:0"
   transfer 0 7 "cancel"
@@ -266,12 +330,10 @@ def rearm : Run Unit := do
   send 7 (← source 0) o.serial 2 3 0 1
   act "save:0:7:1"
   deliver 0 7
-  observe "udp:7" "0:2:r1:a3"
+  observe "udp:7" "0:2:r1/1/3"
   act "save:7:0:1"
-  deliver 7 0
-  observe "take:7:0" "ready:1"
   observe "take:0:7" "reset:1"
-  act "receive:7:0"
+  deliver 7 0 false
   drain 0
   act "receive:0:7"
   transfer 7 0 "released:1"
@@ -283,12 +345,12 @@ def rearm : Run Unit := do
   let fresh : Round := ⟨o,2,2⟩
   fresh.sourceControl a
   fresh.armed
+  fresh.beginTrial
   send 7 a o.serial 2 3 0 2
   stale 0 7 1
   stale 7 0 1
   act "empty:7:0"
   deliver 0 7
-  fresh.ready
   act "empty:0:7"
   drain 0
   ack 7 0 o.serial 3 2

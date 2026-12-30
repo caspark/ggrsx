@@ -29,7 +29,7 @@ pub struct Admission {
     /// newcomer's input delay. `lead + prefix` must not exceed 255.
     pub prefix: u8,
     /// Maximum gap between the completed tips reported to the authority's
-    /// network at commitment. Allow time to check every direct route, but
+    /// network at commitment. Allow time for path checks and replay, but
     /// leave enough lead for the newcomer to catch up before its first input.
     pub max_lag: u32,
 }
@@ -48,8 +48,8 @@ impl Admission {
 /// disconnect callbacks for every revision of a tentative roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Establish the reliable link (authority only) and allow gameplay probes
-    /// and delivery. The client has no vote in departures yet.
+    /// The authority and learner are preparing the transfer. They need both
+    /// channels. Other guests need not set up any routes to the learner.
     Preparing,
     /// The client participates in recovery. We have not yet observed a
     /// timing exchange at or after its entry tick.

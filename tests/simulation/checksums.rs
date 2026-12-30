@@ -269,6 +269,7 @@ fn departure_discards_only_the_departing_comparisons() {
         )
         .unwrap()
     });
+    assert!(games[1].1.set_shortcut(c, true));
     for i in 0..3 {
         let (r, n) = &mut games[i];
         let first = r.advance_tick([], Controls::default).unwrap();
@@ -529,7 +530,9 @@ fn a_fast_departing_guest_cannot_evict_a_survivor_comparison() {
                 n.apply(progress);
             }
         }
-        for (i, &source) in IDS[..3].iter().enumerate() {
+        // Flush Alice again after the uploads, before advancing a game.
+        for i in [0, 1, 2, 0] {
+            let source = IDS[i];
             while let Some(packet) = games[i].1.pop_datagram() {
                 let dest = super::scenario::index(packet.destination);
                 games[dest]

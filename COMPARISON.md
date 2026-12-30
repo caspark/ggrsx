@@ -88,7 +88,9 @@ packets, but a single input must fit in one packet.
 A GGRS game can ask to disconnect a player handle. In ggrsx, a departure
 ends the whole machine's input stream. Choose one machine to coordinate
 membership and give each other machine a reliable, ordered connection to
-it. Gameplay still runs on datagrams without waiting for that connection.
+it. Each guest sends gameplay datagrams to the authority, which forwards
+inputs to the other guests. `Network::set_shortcut` lets a guest also send
+copies of its own inputs directly to another guest.
 
 `Rollback::online` returns a `Rollback` and a `Network`. Move all results
 from `Network::drain_updates()` into one `advance_tick` call. Send any returned assignments straight
@@ -99,8 +101,9 @@ updates and no network loop.
 
 If `advance_tick` leaves `next_tick()` unchanged, `waiting_for_input(id)`
 tells you whose inputs the simulation needs. `network_stats(id)` shows
-when you last received a gameplay packet and how many inputs you may need
-to resend. The game decides when to warn players or close a connection.
+the last contact with that client, including timing exchanges through the
+authority. Only links to or from the authority report unacknowledged inputs.
+The game decides when to warn players or close a connection.
 
 Call `leave()` on a guest or `kick(id)` on the authority. The departing
 machine stops playing immediately. Give the transport a chance to send
@@ -120,9 +123,10 @@ exchange during a replay or while simulation waits for more inputs.
 Enable `Options::joining` at launch. The authority can then call `prepare`
 for a new connection while existing clients keep playing. Your application
 transfers the selected world snapshot. The library supplies matching input
-history, checks direct delivery and announces participation through an
-authority input. On the new machine use `Network::join`, then `start_replay`
-after restoring the world. The same rollback session continues into play.
+history, checks datagram delivery through the authority and announces
+participation through an authority input. On the new machine use
+`Network::join`, then `start_replay` after restoring the world. The same
+rollback session continues into play.
 
 A returning machine uses its original `ClientId` on a new connection. In
 simulation, apply `Left` and `Joined` on the ticks that carry those changes,

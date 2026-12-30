@@ -28,101 +28,343 @@ fn a_matching_game_input_still_needs_a_marker_correction() {
     lab.recover();
 }
 
+// Drive only the learner and ordered snapshot channel through Ready. No
+// gameplay evidence or incumbent echo has reached the host at this point.
+pub(super) fn begin_trial(lab: &mut Lab, c: usize) -> u64 {
+    for _ in 0..32 {
+        lab.flush(0, c);
+        lab.work(c, 6);
+        lab.flush(c, 0);
+        if let Some(number) = lab.nodes[c].round
+            && lab.rounds[&number].ready
+        {
+            lab.flush(0, c);
+            assert!(!lab.nodes[c].committed);
+            return number;
+        }
+    }
+    panic!("no trial for {c}");
+}
+
 #[test]
 fn a_disposable_trial_cannot_extend_a_departure() {
     let mut lab = Lab::fixed(2, 8);
     lab.turns(14);
     let c = lab.offer(2, POLICY);
-    lab.flush(0, c);
-    lab.work(c, 1);
-    lab.flush(c, 0);
-    lab.flush(0, c);
-    lab.flush(0, 1);
+    let number = begin_trial(&mut lab, c);
     let shot = lab.h.players[1].assigned;
     lab.work(1, 1);
+    for p in lab.packets(1) {
+        assert_eq!(p.to, 0);
+        lab.deliver(&p);
+    }
     let packet = lab
-        .packets(1)
+        .packets(0)
         .into_iter()
-        .find(|p| p.to == c && p.range.contains(&shot))
+        .find(|p| {
+            p.to == c
+                && p.runs
+                    .iter()
+                    .any(|r| r.source == 1 && r.trial == Some(number) && r.range.contains(&shot))
+        })
         .unwrap();
     assert!(lab.deliver(&packet));
+    // There is no tentative guest link. Alice already holds this trial
+    // record; the next shot that never reaches Alice cannot be donated.
+    lab.work(1, 1);
+    assert!(lab.packets(1).iter().all(|p| p.to == 0));
     assert_eq!(lab.nodes[0].net.route(IDS[2]), Some(Route::Preparing));
     lab.lose(1);
-    assert_eq!(lab.h.players[1].end, Some(shot));
+    assert_eq!(lab.h.players[1].end, Some(shot + 1));
     lab.drain();
     assert!(lab.evidence.resets > 0);
     lab.recover();
     assert!(lab.nodes[c].notices.is_empty());
 }
 
-#[test]
-fn only_the_learner_can_supply_a_shot_before_its_notice() {
-    let mut lab = Lab::fixed(2, 8);
+// Keep the guest links off through commitment. Bob knows the decision;
+// Charlie's notice is still in Alice's ordered writer.
+fn pending_notice() -> (Lab, usize, Vec<u8>) {
+    let mut settings = Scenario::fixed(4, 8);
+    settings.interval = 3;
+    settings.shortcuts = [[false; 4]; 4];
+    let mut lab = Lab::new(2, settings, LIMITS);
     lab.turns(12);
     let c = lab.offer(2, POLICY);
     let won = lab.before_notice(c);
-    let shot = lab.h.players[1].assigned;
-    let before = lab.nodes[0]
-        .net
-        .network_stats(IDS[1])
-        .unwrap()
-        .received_until;
-    assert_eq!(before, Tick(shot));
-    lab.work(1, 1);
-    let mut unique = false;
-    for p in lab.packets(1) {
-        if p.to == c && p.range.contains(&shot) {
-            assert!(p.round.is_some());
-            assert!(lab.deliver(&p));
-            unique = true;
-        }
-    }
-    assert!(unique);
+    lab.flush(0, 1);
+    assert!(lab.nodes[c].committed && !lab.nodes[c].live);
+    (lab, c, won)
+}
+
+fn check_private_receipt(lab: &mut Lab, c: usize, until: u32) {
+    let round = lab.nodes[c].round.unwrap();
+    assert_eq!(lab.rounds[&round].host_only[&1].offered, until);
     assert_eq!(lab.nodes[c].net.route(IDS[1]), Some(Route::Preparing));
-    assert!(!lab.evidence.won.contains(&(c, c)));
-    assert_eq!(
-        lab.nodes[0]
-            .net
-            .network_stats(IDS[1])
-            .unwrap()
-            .received_until,
-        before
-    );
-    lab.lose(1);
-    assert_eq!(lab.recovery[&1].waiting, BTreeSet::from([c]));
-    lab.control(0, c, &won);
-    assert_eq!(lab.nodes[c].incoming[&1].accepted, shot + 1);
-    lab.flush(0, c);
-    lab.flush(c, 0);
-    assert!(lab.evidence.repairs.contains(&(c, 0, 1, shot)));
-    assert_eq!(lab.h.players[1].end, Some(shot + 1));
-    assert_eq!(lab.h.players[c].marker, None);
-    lab.recover();
+    assert!(lab.nodes[c].net.network_stats(IDS[1]).is_none());
+    assert_eq!(lab.nodes[c].game().sampled, 0);
+    assert!(lab.nodes[c].game().effects.is_empty());
+    let replies = lab.packets(c);
+    let receipt = replies
+        .iter()
+        .find(|p| p.ack(1) == Some((until, Some(round))))
+        .unwrap();
+    assert_eq!(receipt.to, 0);
+    assert!(lab.deliver(receipt));
 }
 
 #[test]
-fn a_held_trial_successor_also_counts_for_recovery() {
+fn an_ordinary_host_copy_can_beat_both_marker_and_notice() {
+    let (mut lab, c, won) = pending_notice();
+    lab.work(0, 1);
+    let marker = lab.h.players[c].marker.unwrap();
+    let delayed = lab
+        .packets(0)
+        .into_iter()
+        .find(|p| p.to == c && p.carries(marker))
+        .unwrap();
+    let tick = lab.h.players[1].assigned;
+    lab.work(1, 1);
+    let shot = lab.h.players[1].input(tick).shot.unwrap();
+    let sends = lab.packets(1);
+    assert!(sends.iter().all(|p| p.to == 0));
+    assert!(lab.deliver(sends.iter().find(|p| p.carries(tick)).unwrap()));
+
+    // Alice has assigned the marker, so her relay is no longer a Trial.
+    // Charlie hasn't seen it and still uses his round-tagged receipt.
+    let relay = lab
+        .packets(0)
+        .into_iter()
+        .find(|p| {
+            p.to == c
+                && p.runs
+                    .iter()
+                    .any(|r| r.source == 1 && r.trial.is_none() && r.range.contains(&tick))
+        })
+        .unwrap();
+    assert!(!relay.carries(marker));
+    let pending = lab.nodes[c].inbox.len();
+    assert!(lab.deliver(&relay));
+    assert_eq!(lab.nodes[c].inbox.len(), pending);
+    check_private_receipt(&mut lab, c, tick + 1);
+    lab.control(0, c, &won);
+    assert_eq!(lab.nodes[c].incoming[&1].accepted, tick + 1);
+    assert!(lab.deliver(&delayed));
+    lab.recover();
+    assert!(lab.nodes[0].game().effects.contains(&(IDS[1], shot)));
+    assert!(!lab.nodes[c].game().effects.contains(&(IDS[1], shot)));
+}
+
+#[test]
+fn a_covered_shortcut_does_not_block_the_next_host_receipt() {
+    for duplicate in [false, true] {
+        let (mut lab, c, won) = pending_notice();
+        lab.settings.shortcuts[1][2] = true;
+        lab.check(1);
+        let number = lab.nodes[c].round.unwrap();
+        let qualified = lab.rounds[&number].receipts.clone();
+        let pending = lab.nodes[c].inbox.len();
+        let first = lab.h.players[1].assigned;
+        for tick in first..first + 2 {
+            lab.work(1, 1);
+            let sends = lab.packets(1);
+            let upload = sends.iter().find(|p| p.to == 0 && p.carries(tick)).unwrap();
+            let direct = sends.iter().find(|p| p.to == c && p.carries(tick)).unwrap();
+            assert!(lab.deliver(upload));
+            let relay = lab
+                .packets(0)
+                .into_iter()
+                .find(|p| {
+                    p.to == c
+                        && p.runs.iter().any(|r| {
+                            r.source == 1 && r.trial == Some(number) && r.range.contains(&tick)
+                        })
+                })
+                .unwrap();
+            assert!(lab.deliver(&relay));
+            assert_eq!(lab.nodes[c].incoming[&1].offered, tick + 1);
+
+            // Only the first, already covered copy varies between arms.
+            // The next tick reaches Charlie exclusively through Alice.
+            if duplicate && tick == first {
+                assert_eq!(direct.own().unwrap().range.end, tick + 1);
+                assert!(lab.deliver(direct));
+                assert_eq!(lab.nodes[c].incoming[&1].offered, tick + 1);
+            }
+            assert_eq!(lab.nodes[c].inbox.len(), pending);
+            check_private_receipt(&mut lab, c, tick + 1);
+            assert_eq!(lab.rounds[&number].receipts, qualified);
+        }
+        assert_eq!(lab.h.players[c].marker, None);
+        lab.control(0, c, &won);
+        assert_eq!(lab.nodes[c].incoming[&1].accepted, first + 2);
+        lab.recover();
+    }
+}
+
+#[test]
+fn only_the_learner_can_supply_a_shot_before_its_marker() {
+    for copy_first in [false, true] {
+        let mut lab = Lab::fixed(2, 8);
+        lab.turns(12);
+        let c = lab.offer(2, POLICY);
+        let won = lab.before_notice(c);
+        lab.flush(0, 1);
+        for i in [0, 1] {
+            assert_eq!(lab.nodes[i].net.route(IDS[2]), Some(Route::Committed));
+        }
+        assert_eq!(lab.nodes[c].net.route(IDS[1]), Some(Route::Preparing));
+
+        // Alice gets no upload. Bob knows the decision, but his single
+        // original can arrive on either side of Charlie's ordered notice.
+        let shot = lab.h.players[1].assigned;
+        lab.work(1, 1);
+        let effect = lab.h.players[1].input(shot).shot.unwrap();
+        assert_eq!(lab.h.players[1].assigned, shot + 1);
+        let packets = lab.packets(1);
+        assert!(packets.iter().any(|p| p.to == 0 && p.carries(shot)));
+        let mut copies = packets.iter().filter(|p| p.to == c && p.carries(shot));
+        let copy = copies.next().unwrap();
+        assert!(copies.next().is_none());
+        if !copy_first {
+            lab.control(0, c, &won);
+        }
+        let pending = lab.nodes[c].inbox.len();
+        assert!(lab.deliver(copy));
+        if copy_first {
+            let number = lab.nodes[c].round.unwrap();
+            assert_eq!(lab.rounds[&number].host_only[&1].offered, shot);
+            assert_eq!(lab.nodes[c].incoming[&1].offered, shot + 1);
+            assert_eq!(lab.nodes[c].inbox.len(), pending);
+            assert!(!lab.nodes[c].live);
+            assert_eq!(lab.nodes[c].game().sampled, 0);
+            assert_eq!(lab.nodes[c].net.route(IDS[1]), Some(Route::Preparing));
+            assert!(lab.nodes[c].net.network_stats(IDS[1]).is_none());
+            assert!(
+                lab.packets(c)
+                    .iter()
+                    .all(|p| p.ack(1).is_none_or(|(n, _)| n <= shot))
+            );
+        }
+        assert_eq!(lab.nodes[0].incoming[&1].accepted, shot);
+        lab.lose(1);
+        assert_eq!(lab.recovery[&1].waiting, BTreeSet::from([c]));
+        if copy_first {
+            lab.control(0, c, &won);
+        }
+        assert_eq!(lab.nodes[c].incoming[&1].accepted, shot + 1);
+        lab.flush(0, c);
+        lab.flush(c, 0);
+        assert!(lab.evidence.repairs.contains(&(c, 0, 1, shot)));
+        assert_eq!(lab.h.players[1].end, Some(shot + 1));
+        assert_eq!(lab.h.players[c].marker, None);
+        lab.recover();
+        assert!(lab.nodes[0].game().effects.contains(&(IDS[1], effect)));
+    }
+}
+
+#[test]
+fn a_private_successor_needs_its_relayed_basis_before_stop() {
+    for fill_before_notice in [None, Some(true), Some(false)] {
+        let mut lab = Lab::fixed(2, 8);
+        lab.turns(12);
+        let c = lab.offer(2, POLICY);
+        let won = lab.before_notice(c);
+        lab.flush(0, 1);
+        let first = lab.h.players[1].assigned;
+        let mut packets = vec![];
+        for _ in 0..3 {
+            lab.work(1, 1);
+            packets.extend(lab.packets(1));
+        }
+        let successor = packets
+            .iter()
+            .find(|p| p.to == c && p.carries(first + 2))
+            .unwrap();
+        assert_eq!(successor.own().unwrap().range, first + 1..first + 3);
+        assert!(!lab.deliver(successor));
+        assert_eq!(lab.nodes[c].incoming[&1].offered, first);
+
+        // Alice has only the missing predecessor. Even when this relay
+        // unlocks both held shots, it cannot qualify them as host traffic.
+        let upload = packets
+            .iter()
+            .find(|p| p.to == 0 && p.carries(first))
+            .unwrap();
+        assert!(lab.deliver(upload));
+        let basis = lab
+            .packets(0)
+            .into_iter()
+            .find(|p| {
+                p.to == c
+                    && p.runs
+                        .iter()
+                        .any(|r| r.source == 1 && r.range.contains(&first))
+            })
+            .unwrap();
+        if fill_before_notice == Some(true) {
+            let pending = lab.nodes[c].inbox.len();
+            assert!(lab.deliver(&basis));
+            let number = lab.nodes[c].round.unwrap();
+            assert_eq!(lab.rounds[&number].host_only[&1].offered, first + 1);
+            assert_eq!(lab.nodes[c].incoming[&1].offered, first + 3);
+            assert_eq!(lab.nodes[c].inbox.len(), pending);
+            assert!(
+                lab.packets(c)
+                    .iter()
+                    .all(|p| p.ack(1).is_none_or(|(n, _)| n <= first))
+            );
+        }
+        lab.control(0, c, &won);
+        if fill_before_notice == Some(false) {
+            assert!(lab.deliver(&basis));
+        }
+        let filled = fill_before_notice.is_some();
+        assert_eq!(
+            lab.nodes[c].incoming[&1].accepted,
+            if filled { first + 3 } else { first }
+        );
+        lab.lose(1);
+        lab.flush(0, c);
+        if !filled {
+            lab.deliver(&basis);
+        }
+        lab.flush(c, 0);
+        assert_eq!(
+            lab.h.players[1].end,
+            Some(if filled { first + 3 } else { first + 1 })
+        );
+        for n in first + 1..first + 3 {
+            assert_eq!(lab.evidence.repairs.contains(&(c, 0, 1, n)), filled);
+        }
+        lab.recover();
+    }
+}
+
+#[test]
+fn a_held_shortcut_successor_also_counts_for_recovery() {
     let mut lab = Lab::fixed(2, 8);
     lab.turns(10);
     let c = lab.offer(2, POLICY);
-    let won = lab.before_notice(c);
+    lab.await_commit(c);
     let first = lab.h.players[1].assigned;
+    let mut packets = vec![];
     for _ in 0..7 {
         lab.work(1, 1);
+        packets.extend(
+            lab.packets(1)
+                .into_iter()
+                .filter(|p| p.to == c && p.own().is_some()),
+        );
     }
-    let packets: Vec<_> = lab
-        .packets(1)
-        .into_iter()
-        .filter(|p| p.to == c && p.tag == 0)
-        .collect();
-    assert!(packets.len() > 1 && packets.iter().all(|p| p.round.is_some()));
-    for p in packets[1..].iter().rev() {
+    assert_eq!(packets.len(), 7);
+    for p in packets[2..].iter().rev() {
         assert!(!lab.deliver(p));
     }
-    assert!(lab.deliver(&packets[0]));
-    lab.lose(1);
-    lab.control(0, c, &won);
+    // The second copy contains both the missing first record and its successor.
+    assert!(lab.deliver(&packets[1]));
     assert_eq!(lab.nodes[c].incoming[&1].accepted, first + 7);
+    lab.lose(1);
     lab.flush(0, c);
     lab.flush(c, 0);
     assert_eq!(lab.h.players[1].end, Some(first + 7));
@@ -165,7 +407,7 @@ fn first_record_and_repair_can_beat_the_announcement() {
     assert_eq!(lab.evidence.marker_before_won, 1);
     let mut early = false;
     for p in lab.packets(c) {
-        if p.range.contains(&t) {
+        if p.carries(t) {
             if p.to == 1 {
                 assert!(!lab.deliver(&p));
                 early = true;
@@ -226,12 +468,12 @@ fn old_local_controls_in_a_nonzero_snapshot_are_remote_history() {
     let mut outbound = lab
         .packets(0)
         .into_iter()
-        .find(|p| p.to == 1 && p.tag == 0)
+        .find(|p| p.to == 1 && p.own().is_some())
         .unwrap();
     let inbound = lab
         .packets(1)
         .into_iter()
-        .find(|p| p.to == 0 && p.tag == 0)
+        .find(|p| p.to == 0 && p.own().is_some())
         .unwrap();
     // Replaying old inputs can fail a later stream's tick checks even if
     // the generation check is broken. An older cumulative ACK would still
@@ -241,12 +483,12 @@ fn old_local_controls_in_a_nonzero_snapshot_are_remote_history() {
     let mut ack_to_returnee = lab
         .packets(0)
         .into_iter()
-        .find(|p| p.to == 1 && p.tag == 1)
+        .find(|p| p.to == 1 && p.ack(1).is_some())
         .unwrap();
     let ack_to_host = lab
         .packets(1)
         .into_iter()
-        .find(|p| p.to == 0 && p.tag == 1)
+        .find(|p| p.to == 0 && p.ack(0).is_some())
         .unwrap();
     lab.lose(1);
     let returning = lab.offer(
@@ -313,53 +555,46 @@ fn obsolete_round_data_and_receipt_cannot_win_the_next_cut() {
             ..POLICY
         },
     );
-    lab.flush(0, b);
-    lab.work(b, 1);
-    lab.flush(b, 0);
-    lab.flush(0, b);
+    let old_number = begin_trial(&mut lab, b);
+    let first = lab.h.players[0].assigned;
+    let script = &mut lab.h.players[0].script;
+    for sample in &mut script.samples[first as usize..] {
+        sample.target = 127;
+    }
+    script.plan();
     lab.work(0, 1);
-    // Withhold Ready, not the direct ACKs. Advance exactly far enough
-    // that the last old packet starts on the replacement cut. Both copies
-    // should otherwise be legal in the next round, including the receipt.
-    for _ in 0..3 {
-        for p in lab.packets(0) {
-            lab.deliver(&p);
-        }
-        for p in lab.packets(b) {
-            lab.deliver(&p);
-        }
+    // A long fill spans several datagrams. Arrange the next trial's cut
+    // exactly at the second packet, so tick checks alone cannot reject it.
+    let mut packets = lab.packets(0).into_iter().filter(|p| p.own().is_some());
+    let initial = packets.next().unwrap();
+    let old = packets.next().unwrap();
+    assert_eq!(old.own().unwrap().trial, Some(old_number));
+    let range = old.own().unwrap().range.clone();
+    assert!(lab.deliver(&initial));
+    assert!(lab.deliver(&old));
+    let ack = lab
+        .packets(b)
+        .into_iter()
+        .find(|p| p.ack(0) == Some((range.end, Some(old_number))))
+        .unwrap();
+    // Leave one confirmed record available for the next gameplay proof.
+    while lab.nodes[0].game().tip() < range.start + 1 {
         lab.work(0, 1);
     }
-    let ready = lab.pop(b, 0).unwrap();
-    assert_eq!(ready[0], 20);
-    let old = lab.packets(0).into_iter().find(|p| p.tag == 0).unwrap();
-    assert!(lab.deliver(&old));
-    let ack = lab.packets(b).into_iter().find(|p| p.tag == 1).unwrap();
-    assert_eq!(ack.round, old.round);
     lab.flush(0, b);
     assert_eq!(lab.evidence.resets, 1);
-    lab.control(b, 0, &ready);
-    for _ in 0..3 {
-        lab.flush(b, 0);
-        lab.flush(0, b);
-        lab.work(b, 6);
-    }
-    let current = lab.nodes[b].round.unwrap();
-    assert!(current > old.round.unwrap());
-    assert_eq!(old.range.start, lab.rounds[&current].cut);
-    assert_eq!(old.range.end, ack.ack);
+    let current = begin_trial(&mut lab, b);
+    assert!(current > old_number);
+    assert_eq!(range.start, lab.rounds[&current].cut);
     assert!(lab.nodes[b].game().tip() > lab.nodes[b].pin.0);
     reject_old(&mut lab, &old);
     reject_old(&mut lab, &ack);
-    lab.flush(b, 0);
     assert!(!lab.nodes[b].committed);
     for p in lab.packets(0) {
-        if p.round == Some(current) {
+        if p.own().is_some_and(|r| r.trial == Some(current)) {
             lab.deliver(&p);
         }
     }
-    lab.flush(b, 0);
-    assert!(lab.rounds[&current].ready);
     reject_old(&mut lab, &ack);
     lab.flush(0, b);
     assert!(!lab.nodes[b].committed);
@@ -508,15 +743,16 @@ fn loss_seals_only_the_packets_processed_before_timer_service() {
         let packets: Vec<_> = lab
             .packets(1)
             .into_iter()
-            .filter(|p| p.to == 0 && p.tag == 0)
+            .filter(|p| p.to == 0 && p.own().is_some())
             .collect();
 
         // Closing the gap processes only whole packets within 128 records.
         let mut offered = first;
         let mut processed = first;
         for p in &packets {
-            assert_eq!(p.range.start, offered);
-            offered = p.range.end;
+            let run = p.own().unwrap();
+            assert_eq!(run.range.start, offered);
+            offered = run.range.end;
             if offered - first <= 128 {
                 processed = offered;
             }
@@ -553,7 +789,7 @@ fn loss_seals_only_the_packets_processed_before_timer_service() {
 }
 
 #[test]
-fn the_last_shot_and_ack_still_belong_to_the_old_route_until_stop() {
+fn the_last_shot_and_have_still_belong_to_the_old_route_until_stop() {
     for (old, survivor) in [(2, 1), (1, 2)] {
         let mut lab = Lab::fixed(3, 8);
         lab.turns(16);
@@ -562,7 +798,7 @@ fn the_last_shot_and_ack_still_belong_to_the_old_route_until_stop() {
         let shot = lab
             .packets(old)
             .into_iter()
-            .find(|p| p.to == survivor && p.range.contains(&tick))
+            .find(|p| p.to == survivor && p.carries(tick))
             .unwrap();
         assert!(lab.h.players[old].input(tick).shot.is_some());
 
@@ -574,16 +810,19 @@ fn the_last_shot_and_ack_still_belong_to_the_old_route_until_stop() {
         // outgoing gameplay and its reply must use the original generation.
         assert!(lab.deliver(&shot));
         assert_eq!(lab.nodes[survivor].incoming[&old].accepted, tick + 1);
-        let mut ack = lab
+        // Guest receipts now go to Alice. The inner lifetime still names
+        // the old stream, not the new offer bearing the same stable ID.
+        let have = lab
             .packets(survivor)
             .into_iter()
-            .find(|p| p.to == old && p.tag == 1)
+            .find(|p| p.to == 0 && p.ack(old) == Some((tick + 1, None)))
             .unwrap();
-        assert_eq!(ack.ack, tick + 1);
+        lab.deliver(&have);
+        assert_eq!(lab.recovery[&old].initial, tick);
 
         lab.work(survivor, 1);
         let outgoing = lab.packets(survivor);
-        assert!(outgoing.iter().any(|p| p.to == old && p.tag == 0));
+        assert!(outgoing.iter().any(|p| p.to == old && p.own().is_some()));
         for p in outgoing.iter().filter(|p| p.to == 0) {
             lab.deliver(p);
         }
@@ -604,36 +843,125 @@ fn the_last_shot_and_ack_still_belong_to_the_old_route_until_stop() {
             tick + 1 - lab.nodes[returning].pin.0
         );
 
-        ack.to = returning;
-        reject_old(&mut lab, &ack);
+        let mut stale = outgoing
+            .into_iter()
+            .find(|p| p.to == old && p.own().is_some())
+            .unwrap();
+        stale.to = returning;
+        reject_old(&mut lab, &stale);
         reject_old(&mut lab, &shot);
     }
 }
 
 #[test]
-fn a_delayed_arm_targets_the_withdrawn_offer_until_reset() {
+fn a_delayed_probe_for_a_withdrawn_offer_cannot_qualify_the_replacement() {
     let mut lab = Lab::fixed(2, 8);
     lab.turns(14);
     let old = lab.offer(2, POLICY);
-    lab.flush(0, old);
-    lab.work(old, 1);
-    lab.flush(old, 0);
-    lab.flush(0, old);
-
-    // Keep the old Arm in flight across the host's new registration. The
-    // matching Reset follows it on the same ordered link.
-    let arm = lab.pop(0, 1).unwrap();
-    assert_eq!(arm[0], 15);
+    let number = begin_trial(&mut lab, old);
+    let probe = lab
+        .packets(0)
+        .into_iter()
+        .find(|p| p.to == 1 && p.probe == Some(number))
+        .unwrap();
     lab.lose(old);
     let replacement = lab.offer(2, POLICY);
-    lab.control(0, 1, &arm);
-    lab.work(1, 1);
-    let packets = lab.packets(1);
-    assert!(packets.iter().any(|p| p.to == old && p.round.is_some()));
-
-    lab.flush(0, 1);
+    let current = begin_trial(&mut lab, replacement);
+    assert!(current > number);
+    // No incumbent trial routes exist. The delayed host probe only elicits
+    // an echo for the old round, even after the same ID has registered again.
     assert!(!lab.nodes[1].endpoints.contains_key(&IDS[2]));
-    lab.await_commit(replacement);
+    lab.deliver(&probe);
+    let echo = lab
+        .packets(1)
+        .into_iter()
+        .find(|p| p.echo.is_some_and(|(n, _)| n == number))
+        .unwrap();
+    let mut fresh = None;
+    for p in lab.packets(0) {
+        if p.probe == Some(current) {
+            fresh = Some(p);
+        } else if p.to == replacement {
+            lab.deliver(&p);
+        }
+    }
+    for p in lab.packets(replacement) {
+        lab.deliver(&p);
+    }
+    lab.deliver(&echo);
+    lab.flush(0, replacement);
+    assert!(!lab.nodes[replacement].committed);
+    lab.deliver(&fresh.unwrap());
+    lab.drain();
+    assert!(lab.nodes[replacement].committed);
     lab.recover();
     assert_eq!(lab.nodes[1].endpoints[&IDS[2]], replacement);
+}
+
+#[test]
+fn path_evidence_can_beat_the_grant_but_cannot_replace_ready() {
+    let mut lab = Lab::fixed(2, 8);
+    lab.turns(14);
+    let c = lab.offer(2, POLICY);
+    lab.flush(0, c);
+    lab.work(c, 6);
+    lab.flush(c, 0);
+
+    // The writer takes the grant, but its ordered link is slower than
+    // either the incumbent round trip or the learner's gameplay path.
+    let mut grant = Vec::new();
+    while let Some(bytes) = lab.pop(0, c) {
+        grant.push(bytes);
+    }
+    assert_eq!(grant.last().unwrap()[0], 18);
+    assert!(lab.nodes[c].round.is_none());
+    let burst = lab.packets(0);
+    let probe = burst.iter().find(|p| p.probe.is_some()).unwrap();
+    let number = probe.probe.unwrap();
+    assert_eq!(probe.to, 1);
+    assert!(lab.deliver(probe));
+    let echo = lab
+        .packets(1)
+        .into_iter()
+        .find(|p| p.echo == Some((number, false)))
+        .unwrap();
+    assert!(lab.deliver(&echo));
+    assert!(lab.rounds[&number].sources.is_empty());
+
+    let trials: Vec<_> = burst.iter().filter(|p| p.to == c).collect();
+    assert!(!trials.is_empty());
+    for p in &trials {
+        assert!(!lab.deliver(p));
+    }
+    assert!(lab.packets(c).is_empty());
+
+    // Replay the identical trial datagrams with the bases installed.
+    for bytes in grant {
+        lab.control(0, c, &bytes);
+    }
+    assert_eq!(lab.nodes[c].round, Some(number));
+    for p in trials {
+        assert!(lab.deliver(p));
+    }
+    for p in lab.packets(c) {
+        lab.deliver(&p);
+    }
+    let round = &lab.rounds[&number];
+    assert!(round.echoes.contains(&1));
+    for source in [0, 1] {
+        assert!(round.receipts[&source] > round.cut);
+    }
+
+    // A writable link gives the authority a chance to commit. Only the
+    // second poll has evidence of verified replay as well as live paths.
+    assert!(!round.ready && !lab.nodes[c].committed);
+    assert!(lab.pop(0, c).is_none());
+    assert!(!lab.nodes[c].committed);
+    lab.work(c, 6);
+    assert!(!lab.nodes[c].committed);
+    lab.flush(c, 0);
+    assert!(lab.rounds[&number].ready);
+    lab.flush(0, c);
+    assert!(lab.nodes[c].committed);
+    lab.recover();
 }

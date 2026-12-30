@@ -25,6 +25,9 @@ def blocked (applyThird lag : Bool) : Run Unit := do
   delay 2 1
   advance 2 23
   send 2 (if lag then [0] else [0,1]) (if lag then [1] else [])
+  -- Keep the independent shortcut in transport. Lose the host relay
+  -- separately so that B can still be behind at Stop.
+  act "send:0"
   ask 2 24 applyThird
   for i in [0,1] do
     delay i 7

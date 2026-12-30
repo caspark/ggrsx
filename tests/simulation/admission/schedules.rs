@@ -75,8 +75,8 @@ impl Clock {
         };
         match &transit {
             Transit::Gameplay(packet) => {
-                if !packet.range.is_empty() {
-                    self.first_send[i].get_or_insert((packet.range.start, now));
+                if let Some(run) = packet.own() {
+                    self.first_send[i].get_or_insert((run.range.start, now));
                 }
                 if fault && (roll % 100 < 14 || (now + link % 397) % 397 < 46) {
                     self.drops += 1;
@@ -208,14 +208,26 @@ impl Clock {
 
 #[test]
 fn compare_every_continuing_clock_with_steady_play() {
-    // Both networks see the same old links, phases and jitter. Also start a
-    // full mesh at tick zero to measure the cost of an extra ordinary route.
-    for (period, path, jitter, prediction, delay, speed) in [
-        (33, 20, 3, 0, 4, 2),
-        (17, 40, 6, 8, 3, 3),
-        (10, 50, 7, 8, 4, 6),
-        (17, 8, 0, 0, 0, 4),
-    ] {
+    compare_clocks(
+        true,
+        &[
+            (33, 20, 3, 0, 4, 2),
+            (17, 40, 6, 8, 3, 3),
+            (10, 50, 7, 8, 4, 6),
+            (17, 8, 0, 0, 0, 4),
+        ],
+    );
+}
+
+#[test]
+fn two_hop_lockstep_pays_for_startup_not_admission() {
+    compare_clocks(false, &[(33, 20, 3, 0, 4, 2)]);
+}
+
+// All arms see the same old links, phases and jitter. Also start all four
+// workers at tick zero to measure the cost of an extra ordinary route.
+fn compare_clocks(direct: bool, cases: &[(u64, u64, u64, u32, u32, usize)]) {
+    for &(period, path, jitter, prediction, delay, speed) in cases {
         let start = period * 40;
         let s = Conditions {
             seed: 42,
@@ -227,6 +239,7 @@ fn compare_every_continuing_clock_with_steady_play() {
             snapshot: [0, 0, 0, start + period * 12],
         };
         let mut settings = Scenario::fixed(4, prediction);
+        settings.shortcuts = [[direct; 4]; 4];
         settings.interval = 4;
         for player in &mut settings.players {
             player.delay = delay;
@@ -244,7 +257,7 @@ fn compare_every_continuing_clock_with_steady_play() {
 
         live.until(&mut joining, start);
         let one_way = (path + jitter).div_ceil(period) as u8;
-        // Allow two RTTs for the direct proof and two more to drain the
+        // Allow two RTTs for the path proof and two more to drain the
         // remaining history. The readiness cap allows a slow transfer.
         let lead = 8 * one_way + 8;
         joining.offer(
@@ -268,6 +281,12 @@ fn compare_every_continuing_clock_with_steady_play() {
         assert_eq!(first, joining.h.players[3].first());
         let (host, learner) = joining.nodes[3].commitment.unwrap();
         assert!(joining.nodes[3].game().sampled > 40);
+        eprintln!(
+            "{period}ms: baseline/steady full/join stalls {:?}/{:?}/{:?}",
+            &steady.stalls[..3],
+            &mesh.stalls[..3],
+            &live.stalls[..3]
+        );
         let mut slowest = u32::MAX;
         for i in 0..3 {
             let before = baseline.nodes[i].game().tip();
@@ -280,8 +299,13 @@ fn compare_every_continuing_clock_with_steady_play() {
             assert_eq!(mesh.stalls[i], steady.stalls[i]);
             if prediction > 0 {
                 assert_eq!(after, 260);
+            } else if !direct && i != 0 {
+                // Each one-way leg fits one period, but both need two.
+                // The three arms pay exactly those two opening attempts.
+                assert_eq!(steady.stalls[i], [0, period]);
+                assert_eq!(after, 258);
             } else if delay > 0 {
-                // Lockstep has to receive even the opening default fills.
+                // A direct opening fill must arrive by the second attempt.
                 assert_eq!(steady.stalls[i], [0]);
                 assert_eq!(after, 259);
             } else {
@@ -407,6 +431,13 @@ fn admission_amid_changing_routes(tc: TestCase) {
         );
     let mut settings = Scenario::seeded(seed, 4);
     settings.interval = tc.draw_named("checksum interval", gs::integers::<u32>().max_value(9));
+    for (i, row) in settings.shortcuts.iter_mut().enumerate().skip(1) {
+        for (j, enabled) in row.iter_mut().enumerate().skip(1) {
+            if i != j {
+                *enabled = tc.draw_named("one-way shortcut", gs::booleans());
+            }
+        }
+    }
     let mut snapshot = [0; 4];
     let mut policy = [POLICY; 4];
     for (i, p) in settings.players.iter_mut().enumerate() {
@@ -505,8 +536,8 @@ fn admission_amid_changing_routes(tc: TestCase) {
             lab.evidence.admissions[0] == 2,
         ),
         ("round replaced", lab.evidence.resets > 0),
-        ("direct before setup", lab.evidence.direct_before_source > 0),
-        ("future source vote", lab.evidence.future_votes > 0),
+        ("run before setup", lab.evidence.before_setup > 0),
+        ("future source echo", lab.evidence.future_echoes > 0),
         (
             "marker before reliable notice",
             lab.evidence.marker_before_won > 0,
@@ -534,4 +565,66 @@ fn admission_amid_changing_routes(tc: TestCase) {
         .min()
         .unwrap();
     tc.event_value("confirmed after healing", (slowest - high).into());
+}
+
+#[test]
+fn prediction_during_a_join_with_and_without_shortcuts() {
+    // Same clock and incumbent paths in all three arms. Guest traffic in
+    // the star pays two hops; an optional path never substitutes for either.
+    for direct in [false, true] {
+        let mut settings = Scenario::fixed(4, 8);
+        settings.shortcuts = [[direct; 4]; 4];
+        settings.interval = 4;
+        for p in &mut settings.players {
+            p.delay = 3;
+        }
+        let conditions = Conditions {
+            seed: 42,
+            period: 17,
+            path: 40,
+            jitter: 5,
+            heal: 0,
+            speed: 3,
+            snapshot: [0; 4],
+        };
+        let start = conditions.period * 40;
+        let stop = conditions.period * 260;
+        let mut joining = Lab::new(3, settings.clone(), LIMITS);
+        let mut live = Clock::new(Conditions {
+            snapshot: [0, 0, 0, start + 12 * conditions.period],
+            ..conditions
+        });
+        live.until(&mut joining, start);
+        joining.offer(
+            3,
+            Admission {
+                lead: 24,
+                prefix: 3,
+                max_lag: 32,
+            },
+        );
+        live.until(&mut joining, stop);
+        let (first, sent) = live.first_send[3].unwrap();
+        assert_eq!(first, joining.h.players[3].first());
+        let (host, learner) = joining.nodes[3].commitment.unwrap();
+        eprintln!(
+            "shortcuts {direct}: completed {host}/{learner}, first {first} at {sent}ms, stalls {:?}",
+            &live.stalls[..3]
+        );
+        for count in [3, 4] {
+            let mut baseline = Lab::new(count, settings.clone(), LIMITS);
+            let mut clock = Clock::new(conditions);
+            clock.until(&mut baseline, stop);
+            for i in 0..3 {
+                assert_eq!(live.stalls[i], clock.stalls[i]);
+                assert_eq!(
+                    joining.nodes[i].game().tip(),
+                    baseline.nodes[i].game().tip()
+                );
+                assert_eq!(joining.nodes[i].game().tip(), 260);
+            }
+            baseline.verify(240);
+        }
+        joining.verify(240.max(first + 96));
+    }
 }

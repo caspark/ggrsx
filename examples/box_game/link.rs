@@ -1,5 +1,5 @@
-//! Each guest opens one TCP connection to the original host. UDP goes
-//! directly between players, including routes still being prepared.
+//! Each guest uses TCP and UDP to the original host. Guests can also send
+//! copies of their own inputs to selected peers on the same UDP socket.
 use super::{CLIENTS, Controls, DELAY, Result, channel::*, world::Timeline};
 use ggrsx::{Admission, ClientId, Network, Route};
 use std::{
@@ -19,6 +19,8 @@ pub struct Link {
     token: [u8; 8],
     pub local: ClientId,
     pub authority: ClientId,
+    // Outgoing preferences, not a list of connected players.
+    shortcuts: Vec<ClientId>,
     // Empty on a newcomer, which learns the roster from the game.
     pub initial: Vec<ClientId>,
     listener: Option<TcpListener>,
@@ -28,9 +30,13 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn bind(mut ports: Vec<ClientId>, join: bool) -> Result<Self> {
+    pub fn bind(
+        mut ports: Vec<ClientId>,
+        join: bool,
+        mut shortcuts: Vec<ClientId>,
+    ) -> Result<Self> {
         if !(1..=CLIENTS).contains(&ports.len()) || (join && ports.len() != 2) {
-            return Err("Usage: box_game [--headless] LOCAL [PEERS...] or box_game [--headless] --join LOCAL HOST".into());
+            return Err("Usage: box_game [--headless] [--direct GUEST] (LOCAL [PEERS...] | --join LOCAL HOST)".into());
         }
         let local = ports[0];
         let requested_host = join.then(|| ports[1]);
@@ -39,6 +45,18 @@ impl Link {
             return Err("Choose distinct nonzero ports".into());
         }
         let authority = requested_host.unwrap_or(ports[0]);
+
+        shortcuts.sort_unstable();
+        shortcuts.dedup();
+        if shortcuts
+            .iter()
+            .any(|&id| local == authority || id == local || id == authority || id.0 == 0)
+        {
+            return Err("Use --direct only between two different guest ports".into());
+        }
+        if shortcuts.len() > CLIENTS - 2 {
+            return Err("Too many direct destinations for one guest".into());
+        }
 
         let socket = UdpSocket::bind(address(local)?)?;
         socket.set_nonblocking(true)?;
@@ -54,6 +72,7 @@ impl Link {
             token: [0; 8],
             local,
             authority,
+            shortcuts,
             initial: if join { Vec::new() } else { ports },
             listener,
             pending: Vec::new(),
@@ -224,15 +243,26 @@ impl Link {
     }
 
     pub fn send_game(&self, network: &mut Network<Controls>) -> Result<()> {
+        // Every guest binds its own loopback port. Until both guests commit,
+        // set_shortcut returns false. Retry on each pass to cover rejoins too.
+        for &guest in &self.shortcuts {
+            network.set_shortcut(guest, true);
+        }
+
         // Leave excess retries for the next frame under sustained traffic.
         for _ in 0..512 {
             let Some(packet) = network.pop_datagram() else {
                 break;
             };
+
+            // ggrsx chooses the next hop and distributes inputs at the host.
+            // Each packet needs exactly one send from us.
             let mut bytes = self.token.to_vec();
             bytes.extend_from_slice(&packet.bytes);
             match self.socket.send_to(&bytes, address(packet.destination)?) {
                 Ok(_) => (),
+                // A failed extra copy cannot interrupt the host path.
+                Err(_) if self.shortcuts.contains(&packet.destination) => (),
                 Err(e) if unavailable(&e) => (),
                 Err(e) => return Err(e.into()),
             }
@@ -283,6 +313,8 @@ impl Link {
                 Err(e) => return Err(e.into()),
             };
             if source.ip() == Ipv4Addr::LOCALHOST && n >= 8 && buffer[..8] == self.token {
+                // Report the socket sender even when the host carries several
+                // players' inputs. A direct copy needs no reciprocal shortcut.
                 network.receive_datagram(now, ClientId(source.port().into()), &buffer[8..n]);
             }
         }

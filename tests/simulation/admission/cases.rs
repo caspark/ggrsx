@@ -1,6 +1,7 @@
 use super::*;
 
 mod boundaries;
+mod qualification;
 mod recovery;
 
 #[test]
@@ -12,7 +13,7 @@ fn two_preparations_and_a_future_source() {
     lab.await_commit(c);
     lab.await_commit(d);
     assert!(lab.nodes[0].game().tip() < lab.h.players[c].start.unwrap());
-    assert!(lab.evidence.future_votes > 0);
+    assert!(lab.evidence.future_echoes > 0);
     lab.recover();
 }
 
@@ -115,7 +116,7 @@ fn a_positive_prefix_never_seeds_the_first_transmitted_delta() {
         let shot = p.start.unwrap() + delay;
         assert_eq!(p.input(first) == &neutral, delay > 2);
         assert!(p.input(shot).shot.is_some());
-        // Only a direct record can advance these receivers past the prefix.
+        // Both receivers need real records after the implicit defaults.
         for n in &lab.nodes[..2] {
             assert!(n.incoming[&c].accepted > shot);
         }

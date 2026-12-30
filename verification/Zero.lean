@@ -99,21 +99,18 @@ def three (lead pad : Nat) (queued dropGuest : Bool) : Run Round := do
   let r : Round := ⟨o,1,0⟩
   let a ← source 0
   let b ← source 1
-  r.sourceControl a
   r.sourceControl b
-  r.arm b
+  r.sourceControl a
   r.armed
-  let ac ← r.direct a
-  let bc ← r.direct b
-  drain 2
-  r.ready
-  transfer 1 0 s!"vote:1:{bc}"
+  shortcut 1 2 false
+  act "empty:0:1"
+  let floor ← r.distribute a b
   if queued then advance 0 0 0 false
   r.win
   r.win (some 1)
   route 0 2 "Committed"
   observe "replayed:0:2" "-"
-  require (ac == 1 && bc == 1) "wrong first vote"
+  require (floor == 1) "wrong first coverage floor"
   return r
 
 def confirmedPair : Run Unit := do
@@ -198,8 +195,7 @@ namespace JoinTrace
 
 -- A has produced tick 1 but Network has not applied it. The plain group
 -- crosses the inclusive deadline T=1. No one asks to disconnect D.
-def connectedExpiry : Run Unit := do
-  let r ← three 255 0 true false
+def expireQueued (r : Round) : Run Unit := do
   drainSlot r.offer 1
   act "receive:0:1"
   r.notice
@@ -228,13 +224,32 @@ def connectedExpiry : Run Unit := do
   send 0 b 2 1 2 1
   deliver 1 0
   drain 0 (← inputs 0 b 1 2)
-  ack 0 1 2 2
   send 1 (← source 0) 2 1 2 2
   deliver 0 1
   drain 1 (← inputs 1 (← source 0) 1 2)
   ack 1 0 2 2
   advance 1 33
   confirmedPair
+
+def connectedExpiry : Run Unit := do
+  expireQueued (← three 255 0 true false)
+
+-- Only decoded, consecutive inputs count at Stop. Exchange every missing
+-- original before installing the same end and continuing through entry.
+def settleDonor (donor : Stream) (host guest : Nat) : Run Unit := do
+  for t in [host:guest] do
+    transfer 2 0 s!"data:1.2:{t}"
+    drain 0 (← inputs 0 donor t (t+1))
+  transfer 2 0 s!"report:1.2:{guest}"
+  let endTick := max host guest
+  drain 0 (← closed 0 donor endTick)
+  for t in [guest:host] do
+    transfer 0 2 s!"data:1.2:{t}"
+    drain 2 (← inputs 2 donor t (t+1))
+  transfer 0 2 s!"commit:1.2:{endTick}"
+  drain 2 (← closed 2 donor endTick)
+  events 0
+  events 2
 
 -- B sends its last command to D alone. D takes no simulation step between
 -- Won and Commit; recovery must still copy the original delta to A.
@@ -248,11 +263,12 @@ def donation (extra : Bool) : Run Unit := do
   let historyA ← inputs 2 a 0 1
   let historyB ← inputs 2 b 0 1
   drain 2 ("live," ++ historyA ++ historyB)
+  shortcut 1 2
   advance 1 32
   let donor ← source 1
   send 0 donor 2 1 2 1
   act "drop:1:0"
-  send 2 donor 3 1 2 0 1
+  copy 2 donor 3
   if extra then
     deliver 1 2
     drain 2 (← inputs 2 donor 1 2)
@@ -264,16 +280,147 @@ def donation (extra : Bool) : Run Unit := do
   if !extra then deliver 1 2 false
   drain 2
   admit r.offer 1
-  let e := if extra then 2 else 1
-  if extra then
-    transfer 2 0 "data:1.2:1"
-    drain 0 (← inputs 0 donor 1 2)
-  transfer 2 0 s!"report:1.2:{e}"
-  drain 0 (← closed 0 donor e)
-  transfer 0 2 s!"commit:1.2:{e}"
-  drain 2 (← closed 2 donor e)
-  events 0
+  settleDonor donor 1 (if extra then 2 else 1)
+  entry r false 0 "" false true
+
+-- An original can race D's notice, not establish it. Even a successful
+-- private decode must not publish an input, send a trial receipt or let
+-- the learner start sending. Both installed routes stay private.
+def stillPreparing : Run Unit := do
+  route 2 0 "Preparing"
+  route 2 1 "Preparing"
+  observe "link:2:1" "none"
+  shortcut 2 1 false
+  act "quiet:2 empty:2:0"
+  drain 2
+  -- Alice may have assigned the marker, but D has not received it.
+  let g ← game 2
+  require (g.history.isSome && !g.slices.any (·.serial == g.localKey)) "already live"
+  observe "status:2" s!"{g.tip}:-:true:{g.delay}"
   events 2
+
+def learnDonor (r : Round) (donor : Stream) (untilTick : Nat) : Run Unit := do
+  r.notice
+  live 2
+  let a ← inputs 2 (← source 0) 0 1
+  let b ← inputs 2 donor 0 untilTick
+  drain 2 ("live," ++ a ++ b)
+
+-- Alice has decided and Bob has learned the decision. His upload is lost.
+-- Deliver the sole copy exactly once, moving only D's notice around it.
+def noticeRace (copyFirst : Bool) : Run Unit := do
+  let r ← three 0 0 false false
+  act "receive:0:1"
+  route 1 2 "Committed"
+  shortcut 1 2
+  advance 1 32
+  let donor ← source 1
+  send 0 donor 2 1 2 1
+  act "drop:1:0"
+  copy 2 donor 3
+  if !copyFirst then learnDonor r donor 1
+  deliver 1 2
+  if copyFirst then stillPreparing else drain 2 (← inputs 2 donor 1 2)
+  act "lost:0:1"
+  events 0 "Lost1,"
+  if copyFirst then learnDonor r donor 2
+  transfer 0 2 "stop:1.2:1:2:false:0"
+  events 2 "Lost1,"
+  route 2 1 "closed"
+  drain 2
+  admit r.offer 1
+  settleDonor donor 1 2
+  entry r false 0 "" false true
+
+-- Neither guest has received Won. Bob learns D's decision from Alice's
+-- marker, and D sees the real shortcut before seeing that same marker.
+def markerDonation : Run Unit := do
+  let r ← three 0 0 false false
+  admit r.offer 1
+  advance 0 44
+  let a ← source 0
+  let marker ← records a 1 2
+  observe "batch:0" s!"1:2:i1/1/1/{marker};2:3:i1/1/0/{marker}"
+  deliver 0 1
+  drain 1 (← inputs 1 a 1 2)
+  ack 1 0 2 2
+  shortcut 1 2
+  advance 1 32
+  let donor ← source 1
+  send 0 donor 2 1 2 2
+  act "drop:1:0"
+  copy 2 donor 3
+  deliver 1 2
+  stillPreparing
+  deliver 0 2
+  live 2
+  let x ← inputs 2 a 0 1
+  let y ← inputs 2 donor 0 2
+  drain 2 ("live," ++ x ++ y ++ (← inputs 2 a 1 2))
+  ack 2 0 3 2
+  r.notice
+  drain 2
+  act "lost:0:1"
+  events 0 "Lost1,"
+  transfer 0 2 "stop:1.2:1:2:false:0"
+  events 2 "Lost1,"
+  drain 2
+  settleDonor donor 1 2
+  advance 2 61
+  advance 2 62
+  let d ← source 2
+  send 0 d 3 1 2 2
+  deliver 2 0
+  drain 0 (← inputs 0 d 1 2)
+  advance 0 45
+  let host ← game 0
+  let guest ← game 2
+  require (min host.published guest.published ≥ 2 && host.rendered.take 2 == guest.rendered.take 2)
+    "marker donation changed confirmed play"
+
+inductive GapFill where
+  | beforeWon | afterWon | afterStop
+  deriving BEq
+
+-- Alice has only tick 1 beyond the grant. Its relay is in flight when
+-- Bob's [2,4) shortcut arrives at D. A held run is not contact or custody.
+def heldDonor (fill : GapFill) : Run Unit := do
+  let r ← three 0 0 false false
+  admit r.offer 1
+  act "receive:0:1"
+  advance 1 32
+  let b ← source 1
+  send 0 b 2 1 2 1
+  deliver 1 0
+  drain 0 (← inputs 0 b 1 2)
+  observe "batch:0" "1:2:a2/2;2:3:t1/2/1/."
+  deliver 0 1
+  shortcut 1 2
+  advance 1 33
+  advance 1 34
+  let donor ← source 1
+  send 0 donor 2 2 4 1
+  act "drop:1:0"
+  copy 2 donor 3
+  deliver 1 2 false
+  stillPreparing
+  if fill == .beforeWon then
+    deliver 0 2
+    -- A host packet unlocked privately held originals. It must not
+    -- credit those originals to the trial path.
+    stillPreparing
+  learnDonor r donor (if fill == .beforeWon then 4 else 1)
+  if fill == .afterWon then
+    deliver 0 2
+    drain 2 (← inputs 2 donor 1 4)
+  act "lost:0:1"
+  events 0 "Lost1,"
+  transfer 0 2 "stop:1.2:2:2:false:0"
+  events 2 "Lost1,"
+  route 2 1 "closed"
+  if fill == .afterStop then deliver 0 2 false
+  drain 2
+  settleDonor donor 2 (if fill == .afterStop then 1 else 4)
   entry r false 0 "" false true
 
 -- Hold the marker for B while D learns it and sends its first real input.
@@ -291,9 +438,11 @@ def firstPacket (toHost : Bool) : Run Stream := do
   send 0 b 2 1 2 1
   deliver 1 0
   drain 0 (← inputs 0 b 1 2)
-  ack 0 1 2 2
-  send 2 b 3 1 2 0 1
-  act "drop:1:2"
+  -- Lose the unbound host relay, not an imaginary mesh packet. D can
+  -- still predict B's tick 1 once the authority marker arrives.
+  observe "batch:0" "1:2:a2/2;2:3:t1/2/1/."
+  deliver 0 1
+  act "drop:0:2"
   advance 0 0
   let a ← source 0
   send 1 a 2 1 2 2
@@ -301,6 +450,7 @@ def firstPacket (toHost : Bool) : Run Stream := do
   deliver 0 2
   drain 2 (← inputs 2 a 1 2)
   ack 2 0 3 2
+  shortcut 2 1
   advance 2 55
   advance 2 56
   let d ← source 2
@@ -309,7 +459,7 @@ def firstPacket (toHost : Bool) : Run Stream := do
     deliver 2 0
     drain 0 (← inputs 0 d 1 2)
   else act "drop:2:0"
-  send 1 d 3 1 2 1
+  copy 1 d 3
   return d
 
 -- The same bytes cannot establish contact before the marker, but become
@@ -327,7 +477,11 @@ def originalDonor : Run Unit := do
   ack 1 0 2 2
   observe "duplicate:2:1:0" "true"
   drain 1 (← inputs 1 d 1 2)
-  ack 1 2 3 2
+  -- B's Have informs Alice of possession, not custody. With no upload
+  -- at Alice the Stop must still advertise the original prefix.
+  observe "udp:1" "0:2:a3/2"
+  deliver 1 0
+  drain 0
   act "lost:0:2"
   events 0 "Lost2,"
   transfer 0 1 "stop:2.3:1:2:false:1"
@@ -368,7 +522,7 @@ def delayed (late : Bool) : Run Unit := do
     drain 1 (marked ++ repair)
     transfer 0 1 "commit:2.3:2"
     drain 1 (← closed 1 d 2)
-  ack 1 0 2 2
+  -- B has already sampled tick 2: the next upload includes the ACK.
   confirmedPair
 
 end JoinTrace
@@ -400,22 +554,19 @@ def unresolved : Run Unit := do
   let a ← source 0
   let b ← source 1
   let fresh : Round := ⟨o,2,0⟩
-  fresh.sourceControl a
   fresh.sourceControl b
-  fresh.arm b
+  fresh.sourceControl a
   transfer 0 2 s!"closed:{old.period}:{old.first}"
   fresh.armed
-  route 1 2 "Preparing"
+  route 1 2 "closed"
+  shortcut 1 2 false
   send 1 a 2 1 2 1
   deliver 0 1
   let marker ← inputs 1 a 1 2
   drain 1 (marker ++ (← closed 1 old old.first))
-  route 1 2 "Preparing"
+  route 1 2 "closed"
   ack 1 0 2 2
-  let ac ← fresh.direct a
-  let bc ← fresh.direct b
-  transfer 1 0 s!"vote:2:{bc}"
-  fresh.promote (min ac bc)
+  fresh.promote (← fresh.distribute a b)
   fresh.win (some 1)
   advance 0 13
   let next ← source 0
@@ -432,12 +583,12 @@ def unresolved : Run Unit := do
   drain 1 (← inputs 1 next 2 3)
   act "receive:0:1"
   fresh.notice
+  shortcut 2 1
   for _ in [:5] do advance 2 65
   let member ← source 2
   require (member.j == old.first+1 && (← game 2).sampled == 1) "wrong returning sample"
-  ack 2 0 4 3
   send 0 member 4 4 5 3
-  send 1 member 4 4 5 1
+  copy 1 member 4
   for i in [0,1] do
     deliver 2 i
     drain i (← inputs i member 4 5)

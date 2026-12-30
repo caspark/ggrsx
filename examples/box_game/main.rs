@@ -177,7 +177,7 @@ impl Game {
             draw_rectangle(x as f32, y as f32, 24., 24., GREEN);
         }
         let status = if let Some(peer) = silent {
-            format!("No gameplay packets from {} for at least 2 seconds", peer.0)
+            format!("No contact with {} for at least 2 seconds", peer.0)
         } else {
             format!(
                 "WASD: move   L: leave   Tick {}   Confirmed {}",
@@ -347,15 +347,21 @@ fn main() -> Result<()> {
     let mut headless = false;
     let mut join = false;
     let mut ports = Vec::new();
-    for arg in std::env::args().skip(1) {
+    let mut shortcuts = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => headless = true,
             "--join" if !join => join = true,
+            "--direct" => {
+                let port = args.next().ok_or("Expected a guest port after --direct")?;
+                shortcuts.push(ClientId(port.parse::<u16>()?.into()));
+            }
             _ => ports.push(ClientId(arg.parse::<u16>()?.into())),
         }
     }
 
-    let link = Link::bind(ports, join)?;
+    let link = Link::bind(ports, join, shortcuts)?;
     if headless {
         // All headless waits sleep on this thread, so the game runs to
         // completion without a graphics event loop or async executor.

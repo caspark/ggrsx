@@ -32,9 +32,16 @@
 //!
 //! ## Networking
 //!
-//! Each pair exchanges gameplay datagrams. Every guest also needs an ordered,
-//! reliable connection to the authority. Authenticate the original sender,
-//! even through a relay, and reject packets from previous games.
+//! Each guest needs datagrams and one ordered, reliable connection to the
+//! authority. Authenticate the machine that sent each packet and reject other
+//! games' traffic. Pass that sender, not a client named inside the packet, to
+//! [`Network::receive_datagram`]. The authority distributes everyone's inputs.
+//!
+//! If two guests also have an authenticated path to each other, either can
+//! call [`Network::set_shortcut`] to send extra copies of its own inputs. A
+//! copy that arrives first is **real**: it can confirm play and survive the
+//! sender's departure. Guests need no reliable link to each other. Losing a
+//! shortcut never requires a change to gameplay or admission.
 //!
 //! Deliver incoming messages with [`Network::receive_reliable`] and
 //! [`Network::receive_datagram`]. Service [`Network::next_timeout`] with
@@ -67,8 +74,9 @@
 //!    writable link. The authority uses these calls to drive admission. Allow
 //!    65,535 bytes per reliable message, plus your framing. Interleave bounded
 //!    chunks of world data with control traffic; don't queue an entire snapshot
-//!    ahead of a departure. Use [`Network::routes`] to set up direct paths by
-//!    client ID. Provisional paths need datagrams even without timing stats.
+//!    ahead of a departure. [`Network::routes`] lists logical participants,
+//!    not required sockets. Service the authority path during preparation,
+//!    before there are timing stats.
 //! 3. Verify the snapshot's integrity and tick against [`Network::snapshot_tick`].
 //!    Restore that world before calling [`Network::start_replay`] once. Save
 //!    this snapshot as the first in the rollback ring. Use the returned
@@ -81,10 +89,16 @@
 //!    including if a later correction replays them.
 //!
 //! The authority streams confirmed history while the snapshot travels. It
-//! selects a common confirmed boundary near live play. From this boundary
-//! each sender demonstrates direct delivery, or two-way contact for a future
-//! stream with no records yet. A learner keeps these inputs private until
-//! commitment. A roster change or excessive replay lag can replace the cut
+//! chooses a confirmed boundary near live play. As replay catches up to that
+//! boundary, the learner must acknowledge fresh datagrams from the authority
+//! for every started stream. The authority also checks each incumbent link.
+//! An announced stream with no records yet can qualify by echoing a challenge
+//! before its first assignment. No incumbent needs a route to the learner.
+//! Only the authority supplies inputs during preparation. Once the authority
+//! commits, a guest that knows the decision can send a direct copy even if
+//! the newcomer hasn't heard the decision yet. The newcomer keeps such
+//! inputs private until its notice or announcement arrives. A change in
+//! membership or excessive replay lag can replace the boundary
 //! without repeating the snapshot. Admission needs a stable roster for long
 //! enough, timely control and datagram service, sufficient retained history,
 //! a learner faster than the game, and an available announcement slot.
@@ -107,7 +121,7 @@
 //! to the particular authenticated connection. Retire or discard them before
 //! reusing an ID: a delayed EOF must never close the replacement. The library
 //! rejects stale gameplay packets within the game; the transport must still
-//! reject other games' packets and authenticate the original sender.
+//! reject traffic from other games and authenticate each packet's sender.
 //!
 //! # Leaving a game
 //!
@@ -239,7 +253,7 @@ impl std::ops::Sub for Tick {
 /// collection. Budget for many ticks in memory: a slow machine can receive
 /// up to 255 ticks beyond its assigned inputs, and replay history can be
 /// longer still. A learner can also hold 128 unexecuted history ticks, up
-/// to 765 direct ticks per source before it knows its start, and the final
+/// to 765 live ticks per source before it knows its start, and the final
 /// records of retired sources covered by the archive. Enforce bounds on
 /// decoded inputs appropriate to your roster and device.
 pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
@@ -293,24 +307,25 @@ impl SyncTest {
 
 /// These settings control how far the game can predict and how the machines
 /// exchange inputs. Each sender uses Postcard to serialize inputs and compresses
-/// the differences between consecutive ticks. With each fresh sample or retry,
-/// it sends every input the recipient has yet to acknowledge, up to 510 ticks
-/// in packets of at most 128 ticks.
-/// Large inputs can therefore cost much more bandwidth when packets get lost.
-/// A packet can expand to at most 8 MiB before the game deserializes the inputs.
-/// The receiver can hold up to 128 out-of-order packets per peer. It also
-/// keeps the latest 510 compressed records per peer for departure repairs.
-/// These buffers grow as packets arrive.
+/// the differences between consecutive ticks. During play, each link with
+/// the authority can retry up to 510 unacknowledged inputs per stream.
+/// Large inputs can cost much more bandwidth when packets get lost.
+/// Shortcuts add traffic even without loss but never require retries.
+///
+/// One packet can carry up to 128 records across several input streams.
+/// Together they can expand to at most 8 MiB before deserialization.
+/// For each remote stream, the receiver can hold up to 128 out-of-order
+/// runs of inputs. Guests keep up to 510 recent compressed records per
+/// stream for departure repairs. The authority keeps up to 765 per stream
+/// so it can also forward inputs to learners. These buffers grow on demand.
 ///
 /// Choose a target of at least 64 bytes and a maximum between that target and
 /// 65,535 bytes. For example, if your transport allows 1,200 bytes and you add
-/// a 20-byte header, set both limits to at most 1,180. Each input must fit in
-/// one packet even on a retry, when acknowledging the other peer’s inputs can
-/// take up to five bytes. Reserve up to ten more for the link generation.
-/// Each framed record must also fit in 65,509 bytes so the authority can
-/// forward it during recovery. With joining enabled the sender reserves up to
-/// 11 additional header bytes for a tentative route and 23 record bytes for
-/// an announcement. Ordinary packets omit both when they are unnecessary.
+/// a 20-byte header, set both limits to at most 1,180. Each framed input must
+/// fit in one packet with up to 33 bytes of headers. With joining enabled,
+/// allow up to 38 bytes of headers instead, plus 23 bytes in the record for
+/// an announcement. The complete record must also fit in 65,509 bytes so
+/// the authority can forward it during recovery.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Set this on every online machine, including newcomers, to support admission.
@@ -403,8 +418,8 @@ pub struct SimulationBatch<I> {
     pub steps: Vec<SimulationStep<I>>,
 }
 
-/// Send these bytes together to the named client. A relay may add its own
-/// header, but it must deliver the original bytes to the receiving session.
+/// Send these bytes together, unchanged, to this physical destination. A
+/// packet from the authority may contain inputs from several participants.
 #[derive(Debug)]
 pub struct Datagram {
     pub destination: ClientId,

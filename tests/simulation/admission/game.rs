@@ -208,7 +208,7 @@ pub(super) struct Game {
     // Only the oracle keeps old results. The rollback game must actually
     // restore from its bounded ring, including during accelerated replay.
     pub actual: Vec<u128>,
-    effects: BTreeSet<(ClientId, u32)>,
+    pub(super) effects: BTreeSet<(ClientId, u32)>,
     pub corrections: u32,
     pub stalls: u32,
     pub replayed: u32,

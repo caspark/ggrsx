@@ -155,11 +155,37 @@ pub struct Mesh {
     pub time: u64,
     originals: Vec<Vec<Vec<u8>>>,
     sent: [[u32; 4]; 4],
+    shortcuts: [[bool; 4]; 4],
+    // Per directed path, the part of the opening assignment not yet sent.
+    opening: [[Option<(u32, u32)>; 4]; 4],
+    // Possession reported to Alice, indexed by recipient and original.
+    // It never advances Alice's own accepted prefix of that original.
+    pub possession: [[u32; 4]; 4],
     sequences: [[u64; 4]; 4],
 }
 
 impl Mesh {
     pub fn new(settings: Scenario) -> Self {
+        let mut mesh = Self::star(settings);
+        for source in 1..mesh.nodes.len() {
+            for dest in 1..mesh.nodes.len() {
+                if source != dest && mesh.settings.shortcuts[source][dest] {
+                    mesh.shortcut(source, dest, true);
+                }
+            }
+        }
+        mesh
+    }
+
+    pub fn shortcut(&mut self, from: usize, to: usize, enabled: bool) {
+        assert!(self.nodes[from].net.set_shortcut(IDS[to], enabled));
+        self.shortcuts[from][to] = enabled;
+        if !enabled {
+            self.opening[from][to] = None;
+        }
+    }
+
+    pub fn star(settings: Scenario) -> Self {
         let count = settings.players.len();
         let nodes = (0..count)
             .map(|id| {
@@ -207,6 +233,9 @@ impl Mesh {
             time: 0,
             originals: vec![Vec::new(); count],
             sent: [[0; 4]; 4],
+            shortcuts: [[false; 4]; 4],
+            opening: [[None; 4]; 4],
+            possession: [[0; 4]; 4],
             sequences: [[0; 4]; 4],
         }
     }
@@ -239,6 +268,10 @@ impl Mesh {
             }
             let stats = stats.unwrap();
             assert_eq!(stats.received_until, Tick(node.incoming[i].until));
+            if id != 0 && i != 0 {
+                // Guest streams are logical sources, not upload recipients.
+                continue;
+            }
             assert_eq!(
                 stats.acked_until,
                 Tick(node.incoming[i].ack),
@@ -282,6 +315,29 @@ impl Mesh {
         match mail.expected {
             Expected::Assignment(end) => {
                 assert!(end > node.assigned);
+                for dest in 1..self.settings.players.len() {
+                    if id != 0 && id != dest {
+                        if node.assigned == 0 {
+                            self.opening[id][dest] = Some((0, end));
+                        } else if !self.shortcuts[id][dest] || end > 255 {
+                            self.opening[id][dest] = None;
+                        }
+                    }
+                }
+                // Compute originals from the script, not
+                // from whichever packet or donor happened to arrive first.
+                let inputs = &self.reference.scripts[id].inputs;
+                for n in node.assigned as usize..end as usize {
+                    let mut delta = postcard::to_allocvec(&inputs[n]).unwrap();
+                    if n > 0 {
+                        let base = postcard::to_allocvec(&inputs[n - 1]).unwrap();
+                        for (byte, previous) in delta.iter_mut().zip(base) {
+                            *byte ^= previous;
+                        }
+                    }
+                    self.originals[id]
+                        .push(postcard::to_allocvec(&bitfield_rle::encode(delta)).unwrap());
+                }
                 node.assigned = end;
             }
             Expected::Progress { tip, reports } => {
@@ -303,7 +359,7 @@ impl Mesh {
         self.coverage.busy_timer += u64::from(node.game.work.is_some());
         for (i, prefix) in node.incoming.iter_mut().enumerate() {
             if node.sealed[i].is_none() {
-                prefix.resume(128);
+                prefix.resume(&mut 128, if id == 0 { 765 } else { 510 });
             }
         }
         node.net.handle_timeout(node.now(self.time));
@@ -319,29 +375,66 @@ impl Mesh {
             let dest = index(packet.destination);
             assert!(dest != id && node.sealed[dest].is_none());
             assert!(packet.bytes.len() <= self.settings.limit);
-            let generation = IDS[..count]
-                .iter()
-                .filter(|&&peer| peer <= IDS[id].max(IDS[dest]))
-                .count();
-            let (serial, body) = postcard::take_from_bytes::<usize>(&packet.bytes).unwrap();
-            assert_eq!(serial, generation);
-            let message = Message::read(body, &mut self.originals[id]);
-            if let Some(ack) = message.receipt() {
-                assert!(ack <= node.incoming[dest].until);
-            }
-            match message {
-                Message::Inputs { start, end, ack } => {
-                    assert!(start <= self.sent[id][dest] && end <= node.assigned);
-                    assert!(
-                        end <= ack + 255,
-                        "assignment without sufficient reverse receipt"
-                    );
-                    self.coverage.retries += u64::from(start < self.sent[id][dest]);
-                    self.coverage.split_packets += u64::from(start > node.incoming[dest].ack);
-                    self.sent[id][dest] = self.sent[id][dest].max(end);
+            let pair = id == 0 || dest == 0;
+            assert!(
+                pair || self.shortcuts[id][dest],
+                "unexpected guest link {id} -> {dest}"
+            );
+            let messages = Message::read(&packet.bytes, id, dest, count, &self.originals);
+            for &message in &messages {
+                match message {
+                    Message::Inputs {
+                        source,
+                        start,
+                        end,
+                        ack,
+                    } if source == id && pair => {
+                        assert!(ack <= node.incoming[dest].until);
+                        assert!(start <= self.sent[id][dest] && end <= node.assigned);
+                        assert!(
+                            end <= ack + 255,
+                            "assignment without sufficient reverse receipt"
+                        );
+                        self.coverage.retries += u64::from(start < self.sent[id][dest]);
+                        self.coverage.split_packets += u64::from(start > node.incoming[dest].ack);
+                        self.sent[id][dest] = self.sent[id][dest].max(end);
+                    }
+                    Message::Inputs {
+                        source,
+                        start,
+                        end,
+                        ack,
+                    } => {
+                        assert_eq!(ack, 0);
+                        if id == 0 {
+                            assert_ne!(source, dest);
+                            assert!(node.sealed[source].is_none());
+                            assert!(end <= node.incoming[source].until, "forward before custody");
+                        } else {
+                            assert_eq!(source, id);
+                            assert!(end <= node.assigned);
+                            if let Some((next, limit)) = self.opening[id][dest] {
+                                assert_eq!(start, next, "shortcut skipped its initial basis");
+                                assert!(end <= limit);
+                                self.opening[id][dest] = (end < limit).then_some((end, limit));
+                            } else {
+                                assert_eq!(end, node.assigned);
+                                assert!(end - start <= 2);
+                            }
+                        }
+                    }
+                    Message::Timing { tip, forwarded } => {
+                        if !forwarded {
+                            assert_eq!(tip, node.clock);
+                        }
+                    }
+                    Message::Receipt(ack) => assert!(pair && ack <= node.incoming[dest].until),
+                    Message::Have { source, until } => {
+                        assert_eq!(dest, 0);
+                        assert!(source != id && source != 0);
+                        assert!(until <= node.incoming[source].until);
+                    }
                 }
-                Message::Ping(tip) | Message::Pong(tip) => assert_eq!(tip, node.clock),
-                Message::Receipt(_) => (),
             }
             self.sequences[id][dest] += 1;
             self.coverage.sent += 1;
@@ -350,7 +443,7 @@ impl Mesh {
                 dest,
                 bytes: packet.bytes,
                 sequence: self.sequences[id][dest],
-                message,
+                messages,
             });
         }
         packets
@@ -365,12 +458,55 @@ impl Mesh {
         let source = packet.source;
         let node = &mut self.nodes[packet.dest];
         self.coverage.busy_packet += u64::from(node.game.work.is_some());
-        let gap = matches!(packet.message, Message::Inputs {start,..} if start > node.incoming[source].until);
+        let mut expected_contact = false;
+        let mut probe = false;
         if node.sealed[source].is_none() {
-            if let Some(ack) = packet.message.receipt() {
+            if let Some(ack) = packet.receipt() {
                 assert!(ack <= self.sent[packet.dest][source]);
             }
-            node.incoming[source].receive(node.assigned, packet.message);
+            // All fresh sections reserve their frames before any held
+            // successor resumes, even when a later section is a duplicate.
+            let mut remaining = 128;
+            for message in &packet.messages {
+                if let Message::Inputs { start, end, .. } = message {
+                    remaining -= end - start;
+                }
+            }
+            for &message in &packet.messages {
+                match message {
+                    Message::Inputs {
+                        source: original,
+                        start,
+                        ..
+                    } => {
+                        if node.sealed[original].is_none() {
+                            let prefix = &mut node.incoming[original];
+                            expected_contact |= start <= prefix.until;
+                            prefix.receive(
+                                node.assigned,
+                                message,
+                                if packet.dest == 0 { 765 } else { 510 },
+                                &mut remaining,
+                            );
+                        }
+                    }
+                    Message::Receipt(_) => {
+                        node.incoming[source].receive(node.assigned, message, 510, &mut remaining);
+                        expected_contact = true;
+                    }
+                    Message::Have {
+                        source: original,
+                        until,
+                    } => {
+                        if node.sealed[original].is_none() {
+                            let seen = &mut self.possession[source][original];
+                            *seen = (*seen).max(until);
+                            expected_contact = true;
+                        }
+                    }
+                    Message::Timing { .. } => probe = true,
+                }
+            }
         }
         let now = node.now(self.time);
         let before = node
@@ -381,8 +517,12 @@ impl Mesh {
         if node.sealed[source].is_some() {
             assert!(!contact);
         } else {
-            if packet.message.receipt().is_some() {
-                assert_eq!(contact, !gap);
+            if !probe {
+                assert_eq!(
+                    contact, expected_contact,
+                    "contact for {:?}",
+                    packet.messages
+                );
             }
             let last = node.net.network_stats(IDS[source]).unwrap().last_received;
             assert_eq!(last, if contact { Some(now) } else { before });

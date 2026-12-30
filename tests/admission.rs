@@ -522,6 +522,8 @@ fn old_round_ack_and_packets_cannot_vote_on_a_replacement_cut() {
     while let Some(bytes) = a.net.pop_reliable(B) {
         b.net.receive_reliable(A, &bytes);
     }
+    controls(&mut b, &mut a);
+    assert!(a.net.pop_reliable(B).is_none());
     let data = a.net.pop_datagram().unwrap();
     assert!(b.net.receive_datagram(Duration::ZERO, A, &data.bytes));
     let receipt = b.net.pop_datagram().unwrap();
@@ -566,9 +568,8 @@ fn marker_beats_commit_notice_and_zero_prefix_starts_sampling_immediately() {
     while let Some(bytes) = a.net.pop_reliable(B) {
         b.net.receive_reliable(A, &bytes);
     }
-    while let Some(bytes) = b.net.pop_reliable(A) {
-        a.net.receive_reliable(B, &bytes);
-    }
+    controls(&mut b, &mut a);
+    assert!(a.net.pop_reliable(B).is_none());
     let data = a.net.pop_datagram().unwrap();
     assert!(b.net.receive_datagram(Duration::ZERO, A, &data.bytes));
     let receipt = b.net.pop_datagram().unwrap();
@@ -625,13 +626,21 @@ fn before_notice(policy: Admission) -> (Node, Node, Node, Tick) {
     c.step();
     controls(&mut c, &mut a);
     controls(&mut a, &mut c);
-    controls(&mut a, &mut b);
-    direct(&mut a, &mut c);
-    direct(&mut c, &mut a);
-    direct(&mut b, &mut c);
-    direct(&mut c, &mut b);
-    controls(&mut b, &mut a);
     controls(&mut c, &mut a);
+    // Bob answers the authority's challenge; no candidate setup or vote.
+    assert!(a.net.pop_reliable(B).is_none());
+    assert_eq!(b.net.route(C), None);
+    while let Some(packet) = a.net.pop_datagram() {
+        let n = if packet.destination == C {
+            &mut c
+        } else {
+            &mut b
+        };
+        assert_eq!(packet.destination, n.id);
+        assert!(n.net.receive_datagram(Duration::ZERO, A, &packet.bytes));
+    }
+    direct(&mut b, &mut a);
+    direct(&mut c, &mut a);
     (a, b, c, seed)
 }
 
@@ -758,7 +767,7 @@ fn an_unmarked_expiry_consumes_the_zero_count_before_or_after_commit() {
                 a.step_with(held.drain(..));
                 if position < 2 {
                     let absent = a.net.pop_reliable(B).unwrap();
-                    assert_eq!(absent, [25, 47, 3]);
+                    assert_eq!(absent, [23, 47, 3]);
                     deliver(&mut a, &mut b, &absent);
                 }
             }
@@ -779,7 +788,7 @@ fn an_unmarked_expiry_consumes_the_zero_count_before_or_after_commit() {
         }
         if position >= 2 {
             let absent = a.net.pop_reliable(B).unwrap();
-            assert_eq!(absent, [25, 47, 3]);
+            assert_eq!(absent, [23, 47, 3]);
             deliver(&mut a, &mut b, &absent);
         }
         assert_eq!(a.net.drain_updates().count(), 0);
@@ -815,13 +824,13 @@ fn a_returning_client_can_prepare_while_its_previous_zero_count_is_unresolved() 
     assert_eq!(b.net.route(C), None);
     a.step();
 
-    // B has already opened a route to the replacement when the previous
-    // marker finally arrives. It must not install F on the new receiver.
+    // Preparation never opens a route at B. A delayed old marker must not
+    // reopen the departed receiver.
     controls(&mut a, &mut returning);
     controls(&mut a, &mut b);
-    assert_eq!(b.net.route(C), Some(Route::Preparing));
+    assert_eq!(b.net.route(C), None);
     direct(&mut a, &mut b);
-    assert_eq!(b.net.route(C), Some(Route::Preparing));
+    assert_eq!(b.net.route(C), None);
     for now in 11..49 {
         service(&mut [&mut a, &mut b, &mut returning], now);
         a.step();
@@ -863,6 +872,7 @@ fn a_zero_count_cannot_override_a_real_input_or_an_existing_resolution() {
     service(&mut [&mut a, &mut b, &mut c], 8);
     c.step();
     c.step();
+    assert!(c.net.set_shortcut(B, true));
     direct(&mut c, &mut b);
     assert_eq!(b.net.network_stats(C).unwrap().received_until, Tick(5));
     // Forge a Stop without an origin after B accepted a real input at 4.
@@ -873,7 +883,7 @@ fn a_zero_count_cannot_override_a_real_input_or_an_existing_resolution() {
     );
 
     for contradiction in [
-        &[25, 47, 3][..],        // Absent after the marker
+        &[23, 47, 3][..],        // Absent after the marker
         &[3, 47, 3, 11],         // Commit using absolute F instead of zero
         &[1, 47, 3, 0, 2, 2, 1], // Data for a zero-count stream
     ] {
@@ -894,6 +904,8 @@ fn a_zero_count_cannot_override_a_real_input_or_an_existing_resolution() {
 #[test]
 fn sole_donor_must_repair_a_loss_before_its_own_announcement() {
     let (mut a, mut b, mut c, seed) = three_with_notice_in_flight(POLICY);
+    controls(&mut a, &mut c);
+    assert!(b.net.set_shortcut(C, true));
     // No simulation has consumed the admission. B now sends its last press
     // only to C; no marker, new sample from C, or repair from A is possible.
     b.step();
@@ -1210,19 +1222,36 @@ fn history_can_cross_the_last_direct_packet_without_premature_ack() {
         a.step();
     }
     controls(&mut b, &mut a);
-    // Deliver the source description, then the live suffix before history.
-    let source = a.net.pop_reliable(B).unwrap();
-    b.net.receive_reliable(A, &source);
+    // The whole ordered grant can still be in flight when the first
+    // datagram arrives. No source has a basis yet. Reject it, then retry
+    // from the same position once the ordered bytes arrive.
+    let mut history = Vec::new();
+    while let Some(bytes) = a.net.pop_reliable(B) {
+        history.push(bytes);
+    }
     let live = a.net.pop_datagram().unwrap();
+    assert_eq!(live.destination, B);
     assert!(!b.net.receive_datagram(Duration::ZERO, A, &live.bytes));
     assert!(b.net.pop_datagram().is_none());
-    controls(&mut a, &mut b);
-    b.net.handle_timeout(Duration::from_secs(1));
+    for bytes in history {
+        deliver(&mut a, &mut b, &bytes);
+    }
+    assert!(b.net.pop_datagram().is_none());
+    a.net.handle_timeout(Duration::from_secs(1));
+    let retry = a.net.pop_datagram().unwrap();
+    assert_eq!(retry.bytes, live.bytes);
+    assert!(
+        b.net
+            .receive_datagram(Duration::from_secs(1), A, &retry.bytes)
+    );
     let receipt = b.net.pop_datagram().unwrap();
+    assert_eq!(receipt.destination, A);
     assert!(
         a.net
             .receive_datagram(Duration::from_secs(1), B, &receipt.bytes)
     );
+    // A valid live ACK is not proof of completed replay.
+    assert!(a.net.pop_reliable(B).is_none());
     assert_eq!(a.net.route(B), Some(Route::Preparing));
     for _ in 0..9 {
         b.step();
@@ -1267,15 +1296,21 @@ fn frozen_setup_or_release_cannot_accumulate_churn_or_delay_a_kick() {
             if c.net.route(B).is_some() {
                 issued += 1;
             }
+            // Let the learner finish setup, then stop before it can reply
+            // to the datagram pass. No control debt may queue at B.
+            controls(&mut c, &mut a);
+            assert!(a.net.pop_reliable(id).is_none());
+            assert_eq!(b.net.route(id), None);
             assert!(a.net.cancel(id));
             assert!(a.net.pop_reliable(id).is_some());
             if !freeze_writer {
-                controls(&mut a, &mut b);
+                assert!(a.net.pop_reliable(B).is_none());
             }
             a.check();
             b.check();
         }
-        assert_eq!(issued, 3);
+        // The 80 offers created no incumbent queue or per-voter debt.
+        assert_eq!(issued, 80);
         assert_eq!(a.game.as_ref().unwrap().next_tick(), Tick(80));
         assert_eq!(b.game.as_ref().unwrap().next_tick(), Tick(80));
         assert_eq!(b.net.routes().collect::<Vec<_>>(), [(A, Route::Playing)]);

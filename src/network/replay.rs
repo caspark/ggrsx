@@ -1,6 +1,6 @@
-//! History has one writer and its own decoder per interval. Direct routes
-//! start with a copy of the basis at the cut. Only the authority can order
-//! those routes discarded, or make their accepted inputs irrevocable.
+//! Replay historical rows up to an authority grant. Only the authority
+//! supplies the tentative suffix. Discarding a stale grant never discards
+//! completed replay or affects other participants' delivery state.
 
 use super::{
     ClientId, Fact, Input, Key, Message, NetworkUpdate, Options, Peer, Period, Rollback, Tick,
@@ -23,7 +23,7 @@ pub(super) struct Learner<I> {
     pub restored: bool,
     seed_bytes: usize,
     retired_bytes: usize,
-    /// Preserve exact bases independently of disposable direct receivers.
+    /// Preserve the exact basis at the grant in case a new grant is needed.
     history: BTreeMap<Key, Receiver>,
     /// All historical records before this boundary have arrived.
     pub until: Tick,
@@ -36,7 +36,7 @@ pub(super) struct Learner<I> {
     retired: BTreeMap<Key, Receiver>,
     /// Metadata for the cut can precede an earlier winner's marker.
     pub awaiting: BTreeSet<Key>,
-    /// Accepted direct inputs and closed tails stay here until commitment.
+    /// Accepted datagrams and closed tails stay here until commitment.
     pub staged: Vec<NetworkUpdate<I>>,
     round: Option<(u64, Tick)>,
     armed: bool,
@@ -84,7 +84,13 @@ impl<I: Input> Learner<I> {
         Rollback::restored(key, options, self.seed, self.prefix, self.initial.drain(..))
     }
 
-    pub fn feedback(&mut self, peers: &BTreeMap<ClientId, Peer>) -> Option<Message> {
+    // Ready leaves only after installing the exact bases, checking every
+    // replay result and reporting the current cut. Reset clears both fields.
+    pub fn ready_for(&self, trial: &Trial) -> bool {
+        self.ready && self.round == Some((trial.round, trial.cut))
+    }
+
+    pub fn feedback(&mut self) -> Option<Message> {
         if self.progress != self.reported {
             self.reported = self.progress;
             return Some(Message::Replayed(self.reported?));
@@ -94,14 +100,9 @@ impl<I: Input> Learner<I> {
             && self.reported == Some(self.until)
             && self.expected.is_empty()
         {
-            let (number, cut) = self.round?;
-            // The sender must independently observe our ACK or probe echo.
-            // A decoder installed at the cut is not evidence of delivery.
-            for peer in peers.values() {
-                if peer.rx.until <= cut.max(peer.period?.first) && !peer.trial.as_ref()?.echo {
-                    return None;
-                }
-            }
+            // The authority independently verifies a current datagram ACK
+            // for every started stream and probes each incumbent link.
+            let (number, _) = self.round?;
             self.ready = true;
             return Some(Message::Ready(number));
         }
@@ -274,21 +275,12 @@ impl<I: Input> Learner<I> {
                 }
                 self.until = tick;
                 updates.push(NetworkUpdate(Fact::Through(tick)));
-
-                // Early datagrams can now be decoded by the normal timer path.
-                if self.round.is_some_and(|(_, cut)| tick == cut) {
-                    for peer in peers.values_mut().filter(|p| p.rx.awaiting_basis) {
-                        let p = peer.period?;
-                        peer.rx.base = self.decoder(p.key, p.first)?.base;
-                        peer.rx.awaiting_basis = false;
-                    }
-                }
             }
             Message::Source(p, round, cut) => {
                 if !p.valid()
                     || self.armed
                     || !self.seeded
-                    || cut < self.until
+                    || cut != self.until
                     || peers.len() >= limits.clients
                     || p.key.id == local.id
                     || peers.contains_key(&p.key.id)
@@ -299,14 +291,7 @@ impl<I: Input> Learner<I> {
                     return None;
                 }
 
-                let mut rx = if cut == self.until {
-                    self.decoder(p.key, p.first)?
-                } else {
-                    let mut rx = Receiver::default();
-                    rx.until = cut.max(p.first);
-                    rx.awaiting_basis = p.first < cut;
-                    rx
-                };
+                let mut rx = self.decoder(p.key, p.first)?;
                 rx.authority = (p.key.id == self.authority).then_some(self.authority);
                 if p.announced.is_some_and(|t| t >= cut) {
                     self.awaiting.insert(p.key);

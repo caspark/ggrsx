@@ -65,3 +65,10 @@ done
 for fault in requireUnknown waitMarker publishZero erase; do
     grep -Fq "Zero.Fault.$fault: caught " "$work/join-search"
 done
+
+# Current, per-source receipts and challenge arrival can race on separate
+# physical links. Keep the prior admission manifest separate from these.
+lean -DwarningAsError=true --run Trial.lean "${3:-$work/trials}" | tee "$work/trial-search"
+grep -Fxq 'trial packets=1: 30 physical orders' "$work/trial-search"
+grep -Fxq 'trial packets=2: 210 physical orders' "$work/trial-search"
+grep -Fxq 'Checked overlapping replay checksum and trial receipt' "$work/trial-search"

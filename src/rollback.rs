@@ -130,8 +130,9 @@ pub struct Rollback<I> {
 }
 
 impl<I: Input> Rollback<I> {
-    /// Start with established routes. List each other client once, including
-    /// the authority unless it is local. Keep the two return values paired.
+    /// Start with an agreed roster. List every other client once, including
+    /// the authority unless it is local. Include guests you reach only through
+    /// the authority. Keep the two return values paired.
     pub fn online(
         local: ClientId,
         authority: ClientId,

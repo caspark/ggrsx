@@ -1,5 +1,6 @@
 //! Gameplay, reliable control and timers can all make progress during a replay.
 
+mod distribution;
 mod promotion;
 mod replay;
 mod update;
@@ -10,7 +11,7 @@ use crate::{
     Tick,
     admission::{Key, Period},
     control::{Control, Message, Sealed},
-    peer::{PROBE, Peer, RESEND, Trial},
+    peer::{Forward, PROBE, Peer, RESEND, Trial},
     rollback::Submission,
     wire::{self, HISTORY, Header, LEAD},
 };
@@ -41,13 +42,21 @@ enum Resolution {
 }
 
 #[derive(Default)]
-struct Replies(VecDeque<Datagram>);
+struct Replies(VecDeque<(Datagram, Option<ClientId>)>);
 
 impl Replies {
-    fn push_back(&mut self, packet: Datagram) {
+    // The other route can be a logical endpoint of a timing exchange, or
+    // the learner whose offer requires an incumbent path check. Cancelling
+    // that route must also remove the unsent work on the physical link.
+    fn send(&mut self, destination: ClientId, bytes: Vec<u8>, other: Option<ClientId>) {
         if self.0.len() < 4096 {
-            self.0.push_back(packet);
+            self.0.push_back((Datagram { destination, bytes }, other));
         }
+    }
+
+    fn retire(&mut self, id: ClientId) {
+        self.0
+            .retain(|(packet, other)| packet.destination != id && *other != Some(id));
     }
 }
 
@@ -80,7 +89,8 @@ impl Events {
 }
 
 /// Own this alongside your transport. Each guest has one ordered control link
-/// to the authority. Every pair exchanges gameplay datagrams independently.
+/// to the authority. The authority distributes every guest's original
+/// records. Optional guest links can race the same records directly.
 /// Service both channels and timers even when no simulation ticks are due.
 pub struct Network<I> {
     local: ClientId,
@@ -99,6 +109,9 @@ pub struct Network<I> {
     /// Completed simulation time for probes. Delay can put output.until ahead.
     next: Tick,
     output: wire::Output,
+    distribution: distribution::Distribution,
+    /// Ceiling reference after winning but before learning our own origin.
+    bootstrap: Option<Tick>,
     outgoing: Replies,
     control: Control,
     updates: Vec<NetworkUpdate<I>>,
@@ -131,7 +144,18 @@ impl<I: Input> Network<I> {
                 peer.rx.authority =
                     (remote.id == authority && options.joining.is_some()).then_some(authority);
                 peer.rx.capture = host.is_some();
+                peer.rx.relay = local == authority;
                 peers.insert(remote.id, peer);
+            }
+        }
+        if local == authority {
+            for source in peers.values().filter_map(|p| p.period).collect::<Vec<_>>() {
+                for (&id, peer) in &mut peers {
+                    if id != source.key.id {
+                        peer.forward
+                            .insert(source.key.id, Forward::new(source, Tick::ZERO));
+                    }
+                }
             }
         }
         Self {
@@ -147,6 +171,8 @@ impl<I: Input> Network<I> {
             peers,
             next: Tick::ZERO,
             output: wire::Output::default(),
+            distribution: distribution::Distribution::default(),
+            bootstrap: None,
             outgoing: Replies::default(),
             control: Control::default(),
             updates: Vec::new(),
@@ -232,9 +258,29 @@ impl<I: Input> Network<I> {
         true
     }
 
-    /// Current routes by stable ID. Establish or retain paths for every entry,
-    /// even if no timing estimate is available. Discard obsolete setup work
-    /// rather than queuing successive copies of this view.
+    /// Enable or disable direct copies of our own inputs to guest `id`.
+    /// Only the sender needs to enable copies. Send each copy directly to
+    /// its destination or drop it if that path is unavailable. The authority
+    /// still distributes the same inputs and handles retries.
+    ///
+    /// Returns `false` unless both endpoints are committed guests. A replacement
+    /// connection starts with copies disabled, even under the same client ID.
+    pub fn set_shortcut(&mut self, id: ClientId, enabled: bool) -> bool {
+        if self.local == self.authority || id == self.authority || self.learner.is_some() {
+            return false;
+        }
+        let Some(peer) = self.peers.get_mut(&id).filter(|p| p.committed) else {
+            return false;
+        };
+        if peer.shortcut && !enabled {
+            peer.opening = None;
+        }
+        peer.shortcut = enabled;
+        true
+    }
+
+    /// Logical participants by stable ID. Guests need physical paths only
+    /// to the authority. Discard obsolete setup work on each roster change.
     pub fn routes(&self) -> impl Iterator<Item = (ClientId, Route)> + '_ {
         self.peers
             .keys()
@@ -294,7 +340,7 @@ impl<I: Input> Network<I> {
 
     fn forget(&mut self, id: ClientId) {
         self.peers.remove(&id);
-        self.outgoing.0.retain(|p| p.destination != id);
+        self.outgoing.retire(id);
     }
 
     fn revise(&mut self) {
@@ -310,24 +356,47 @@ impl<I: Input> Network<I> {
         self.forget(id);
     }
 
-    fn arm(&mut self, key: Key, number: u64, cut: Tick, first: Tick, future: bool) {
-        let origin = cut.max(first);
+    fn download(&mut self, key: Key, round: u64, cut: Tick) {
         let mut peer = Peer {
             serial: key.serial,
             trial: Some(Trial {
-                round: number,
+                round,
                 cut,
-                origin,
-                future,
-                ..Trial::default()
+                origin: cut,
+                mixed: false,
             }),
-            acked: origin,
-            sent_until: origin,
+            acked: cut,
+            sent_until: cut,
             pending_send: true,
             ..Peer::default()
         };
-        peer.rx.capture = self.host.is_some();
+        peer.rx.capture = true;
+        peer.rx.relay = true;
+        for (&id, source) in &self.peers {
+            if let Some(period) = source.period {
+                peer.forward.insert(id, Forward::new(period, cut));
+            }
+        }
         self.peers.insert(key.id, peer);
+        self.check_paths(key.id);
+    }
+
+    // No incumbent allocates a candidate peer. Challenge the existing host
+    // link and match the echo against the current offer at the authority.
+    fn check_paths(&mut self, candidate: ClientId) {
+        let peer = &self.peers[&candidate];
+        let Some(trial) = &peer.trial else { return };
+        for (&id, source) in &peer.forward {
+            if source.unstarted.is_none() {
+                let bytes = postcard::to_allocvec(&(
+                    self.key.serial.max(source.serial),
+                    Header::Probe,
+                    trial.round,
+                ))
+                .unwrap();
+                self.outgoing.send(id, bytes, Some(candidate));
+            }
+        }
     }
 
     fn export(&mut self, id: ClientId) -> Option<Vec<u8>> {
@@ -364,9 +433,10 @@ impl<I: Input> Network<I> {
                 Action::Cancel => {
                     self.cancel(id);
                 }
-                Action::Arm(key, number, cut) => self.arm(key, number, cut, Tick::ZERO, false),
+                Action::Download(key, number, cut) => self.download(key, number, cut),
                 Action::Reset => self.reset(id),
                 Action::Commit(slot) => {
+                    self.outgoing.retire(id);
                     self.peers.get_mut(&id).unwrap().committed = true;
                     self.updates.push(NetworkUpdate(Fact::Admitted(slot)));
                     self.revise();
@@ -407,24 +477,33 @@ impl<I: Input> Network<I> {
     }
 
     fn feedback(&mut self) -> Option<Vec<u8>> {
-        if let Some(learner) = &mut self.learner {
-            return learner.feedback(&self.peers).map(|message| message.bytes());
+        self.learner
+            .as_mut()?
+            .feedback()
+            .map(|message| message.bytes())
+    }
+
+    // Won is ordered before Stop. A marker can precede Won, so either can
+    // create a committed route. Only the marker grants the decoding origin.
+    fn committed_peer(&mut self, key: Key) -> Option<&mut Peer> {
+        if key.serial == 0 || key.id == self.local || key.id == self.authority {
+            return None;
         }
-        self.period?;
-        for p in self.peers.values_mut().filter(|p| !p.committed) {
-            if let Some(floor) = p.vote(self.output.until) {
-                let trial = p.trial.as_mut()?;
-                if trial.voted != Some(floor) {
-                    trial.voted = Some(floor);
-                    return Some(Message::Vote(trial.round, floor).bytes());
-                }
-            }
+        if !self.peers.contains_key(&key.id)
+            && self.peers.len() + 1 >= self.options.joining?.clients
+        {
+            return None;
         }
-        None
+        let peer = self.peers.entry(key.id).or_insert_with(|| Peer {
+            serial: key.serial,
+            committed: true,
+            ..Peer::default()
+        });
+        (peer.committed && peer.serial == key.serial).then_some(peer)
     }
 
     fn learn(&mut self, message: Message, rest: &[u8]) -> Option<()> {
-        let limits = self.options.joining?;
+        self.options.joining?;
         match message {
             Message::Begin(key, seed, policy)
                 if key.id == self.local
@@ -435,25 +514,11 @@ impl<I: Input> Network<I> {
                 self.key = key;
                 self.learner.as_mut()?.begin(seed, policy.prefix);
             }
-            Message::Arm(key, round, cut, first, future)
-                if self.learner.is_none()
-                    && key.id != self.local
-                    && !self.peers.contains_key(&key.id)
-                    && self.peers.len() < limits.clients =>
-            {
-                self.arm(key, round, cut, first, future);
-            }
             Message::Reset(number) => {
-                if let Some(l) = &mut self.learner {
-                    l.reset(number)?;
-                    self.peers.clear();
-                    self.outgoing.0.clear();
-                } else {
-                    let (&id, _) = self.peers.iter().find(|(_, p)| {
-                        !p.committed && p.trial.as_ref().is_some_and(|t| t.round == number)
-                    })?;
-                    self.forget(id);
-                }
+                self.learner.as_mut()?.reset(number)?;
+                self.peers.clear();
+                self.outgoing.0.clear();
+                self.distribution = distribution::Distribution::default();
                 self.control.send(self.authority, Message::Released(number));
             }
             Message::Won(key, number) => {
@@ -463,11 +528,10 @@ impl<I: Input> Network<I> {
                     }
                     self.promote();
                 } else {
-                    let peer = self.peers.get_mut(&key.id)?;
-                    if peer.serial != key.serial || peer.trial.as_ref()?.round != number {
+                    if self.learner.is_some() {
                         return None;
                     }
-                    peer.committed = true;
+                    self.committed_peer(key)?;
                 }
             }
             Message::Absent(key) => {
@@ -497,6 +561,11 @@ impl<I: Input> Network<I> {
         let Some(learner) = self.learner.take() else {
             return;
         };
+        self.bootstrap = self
+            .peers
+            .get(&self.authority)
+            .and_then(|p| p.trial.as_ref())
+            .map(|t| t.cut);
         for peer in self.peers.values_mut() {
             peer.committed = true;
         }
@@ -518,6 +587,14 @@ impl<I: Input> Network<I> {
         if let Some(host) = &mut self.host {
             host.archive.capture(key, &mut peer.rx);
         }
+        if self.local == self.authority {
+            for destination in self.peers.values_mut() {
+                if let Some(delivery) = destination.forward.get_mut(&id) {
+                    delivery.pending_send = true;
+                }
+            }
+        }
+        let peer = &self.peers[&id];
         let decisions: Vec<_> = if id == self.authority {
             start
                 .ticks_until(peer.rx.until)
@@ -581,20 +658,41 @@ impl<I: Input> Network<I> {
     fn activate(&mut self, p: Period) {
         if p.key == self.key {
             self.period = Some(p);
+            self.bootstrap = None;
             self.output.until = p.first;
             for peer in self.peers.values_mut().filter(|p| p.committed) {
                 peer.sent_until = p.first;
                 peer.acked = p.first;
             }
-        } else if let Some(peer) = self
-            .peers
-            .get_mut(&p.key.id)
-            .filter(|peer| peer.serial == p.key.serial && peer.period.is_none())
-        {
-            peer.period = Some(p);
-            peer.committed = true;
-            peer.rx.until = p.first;
-            peer.pending_send = true;
+        } else if self.local == self.authority {
+            // If the guest disappeared before the marker, only the zero
+            // count recovery remains. Never reopen a sealed receiver.
+            if let Some(peer) = self
+                .peers
+                .get_mut(&p.key.id)
+                .filter(|peer| peer.serial == p.key.serial)
+            {
+                peer.period = Some(p);
+                peer.rx.until = p.first;
+                peer.pending_send = true;
+                for (&id, destination) in &mut self.peers {
+                    if destination.committed && id != p.key.id {
+                        destination
+                            .forward
+                            .insert(p.key.id, Forward::new(p, Tick::ZERO));
+                    }
+                }
+            }
+        } else if !self.waiting.contains_key(&p.key) {
+            let Some(peer) = self.committed_peer(p.key) else {
+                self.events
+                    .fail(SessionFailure::InvalidControl(self.authority));
+                return;
+            };
+            if peer.period.is_none() {
+                peer.period = Some(p);
+                peer.rx.until = p.first;
+            }
         }
         self.resolve(p.key, Resolution::Announced(p.first));
     }
@@ -663,11 +761,11 @@ impl<I: Input> Network<I> {
                 // Each input from B carries a receipt for the prefix used to
                 // produce it. With our newest receipt at n, we have at most
                 // n + LEAD inputs from B and can assign at most LEAD more.
-                if self
-                    .peers
-                    .values()
-                    .any(|peer| peer.binding() && end - peer.acked > i64::from(HISTORY))
-                {
+                if self.peers.iter().any(|(&id, peer)| {
+                    (self.local == self.authority || id == self.authority)
+                        && peer.binding()
+                        && end - peer.acked > i64::from(HISTORY)
+                }) {
                     self.events.fail(SessionFailure::InvalidHandoff);
                     return;
                 }
@@ -689,10 +787,22 @@ impl<I: Input> Network<I> {
                         }
                         self.output.records.insert(tick, record);
                     }
-                    self.retire_records();
-                    for peer in self.peers.values_mut() {
+                    let first = self.period.unwrap().first;
+                    for (&id, peer) in &mut self.peers {
                         peer.pending_send = true;
+                        if self.local != self.authority && id != self.authority && peer.committed {
+                            // The first assignment can include up to 127 delay
+                            // fills. A last-two copy alone would have no basis.
+                            if start == first {
+                                peer.opening = Some(start..end);
+                            } else if !peer.shortcut || end - first > i64::from(LEAD) {
+                                // Never accumulate an optional backlog if the
+                                // application stops pulling mid-pass.
+                                peer.opening = None;
+                            }
+                        }
                     }
+                    self.retire_records();
                 }
             }
             Submission::Progress {
@@ -744,6 +854,20 @@ impl<I: Input> Network<I> {
     fn retire_records(&mut self) {
         let ack = if self.options.joining.is_some() {
             self.output.until.history_start(HISTORY)
+        } else if self.local != self.authority {
+            // A fast upload ACK may precede the next shortcut pull. Keep
+            // only the unsent opening pass and the usual two recent records.
+            let mut floor = self.output.until.history_start(2);
+            for (&id, peer) in &self.peers {
+                if id == self.authority {
+                    floor = floor.min(peer.acked);
+                } else if peer.shortcut
+                    && let Some(range) = &peer.opening
+                {
+                    floor = floor.min(range.start);
+                }
+            }
+            floor
         } else {
             self.peers
                 .values()
@@ -769,6 +893,12 @@ impl<I: Input> Network<I> {
         if !peer.committed {
             return None;
         }
+        if self.local != self.authority && id != self.authority {
+            return Some(NetworkStats {
+                received_until: peer.rx.until,
+                ..peer.stats
+            });
+        }
         Some(NetworkStats {
             received_until: peer.rx.until,
             send_from: self
@@ -783,8 +913,9 @@ impl<I: Input> Network<I> {
     }
 
     /// A positive value estimates how many simulation ticks this machine is
-    /// ahead of the slowest peer. Until a peer answers a timing probe, the
-    /// session returns zero.
+    /// ahead of the slowest measured playing peer. Servicing the network
+    /// timer drops a measurement after two seconds without a matched reply.
+    /// With no recent measurements the session returns zero.
     pub fn tick_advantage(&self) -> f64 {
         self.peers
             .values()
@@ -812,186 +943,161 @@ impl<I: Input> Network<I> {
             return None;
         }
 
-        if let Some(reply) = self.outgoing.0.pop_front() {
-            return Some(reply);
-        }
-        for (&destination, peer) in &mut self.peers {
-            if let Some(t) = &mut peer.trial
-                && t.probe_due
-            {
-                t.probe_due = false;
-                t.probed = true;
-                let bytes = Header::Probe.bytes(self.key.serial.max(peer.serial), Some(t.round));
-                return Some(Datagram { destination, bytes });
-            }
-        }
-
-        loop {
-            let (&destination, peer) = self
-                .peers
-                .iter_mut()
-                .filter(|(_, p)| p.pending_send || p.sending.is_some())
-                .min_by_key(|(_, p)| !p.binding())?;
-            let mut range = peer.sending.take().unwrap_or_else(|| {
-                peer.pending_send = false;
-                peer.acked..self.output.until
-            });
-            range.start = range.start.max(peer.acked);
-            if self.period.is_none()
-                || range.is_empty()
-                || !self.output.records.contains_key(&range.start)
-            {
-                continue;
-            }
-
-            let (end, bytes) = self.output.packet(
-                range.clone(),
-                // A packet can carry the very marker that establishes F at
-                // the other end. The implicit defaults need no receipt.
-                if peer.period.is_some_and(|p| p.first == peer.rx.until) {
-                    Tick::ZERO
-                } else {
-                    peer.rx.until
-                },
-                self.options.target_bytes,
-                self.key.serial.max(peer.serial),
-                (!peer.binding()).then(|| peer.trial.as_ref().unwrap().round),
-            );
-            if end < range.end {
-                peer.sending = Some(end..range.end);
-            }
-            peer.sent_until = peer.sent_until.max(end);
-            return Some(Datagram { destination, bytes });
-        }
+        self.outgoing
+            .0
+            .pop_front()
+            .map(|(packet, _)| packet)
+            .or_else(|| distribution::pop_distribution(self))
     }
 
-    /// Pass the actual sender's ID and the time the packet arrived. If a relay
-    /// forwarded it, identify the original sender. The application must check
-    /// that the packet belongs to this session and that the sender is genuine.
+    // Only timing probes make a logical guest-to-guest round trip. At the
+    // authority the trailing destination serial becomes the source serial.
+    fn send_timing(&mut self, id: ClientId, header: Header) {
+        let via = self.local != self.authority && id != self.authority;
+        let destination = if via { self.authority } else { id };
+        let Some(hop) = self.peers.get(&destination) else {
+            return;
+        };
+        let mut bytes = header.bytes(self.key.serial.max(hop.serial), None);
+        if via {
+            bytes.extend(postcard::to_allocvec(&self.peers[&id].serial).unwrap());
+        }
+        self.outgoing.send(destination, bytes, via.then_some(id));
+    }
+
+    /// Use the same monotonic clock for `now` and [`Self::handle_timeout`].
+    /// Pass the arrival time and the sender's authenticated ID for this session.
+    /// Only the authority can forward another client's input. For those
+    /// packets, pass the authority's ID. Pass authenticated guest copies
+    /// even while your route still shows [`Route::Preparing`]: the sender
+    /// may have learned of your commitment before you did.
     ///
-    /// The session ignores malformed packets, unknown senders and inputs too
-    /// far ahead to store. It checks the size and structure of repeated inputs
-    /// without needing to reconstruct old values. Check [`Self::pop_event`]
-    /// after each group of arrivals, even while the game is busy.
+    /// Returns `true` if this packet counts as contact with the sender.
+    /// Malformed framing never counts. For a packet with several sections,
+    /// at least one must be accepted. Duplicates and valid timing exchanges
+    /// count. Inputs buffered behind a gap do not count, even after decoding.
     ///
-    /// Returns `true` if this packet counted as contact. We update
-    /// [`NetworkStats::last_received`] to `now` or keep the later timestamp.
-    /// Supply absolute time on your monotonic clock. Two arrivals can have
-    /// the same time. A duplicate receipt counts even if nothing advances.
-    /// Inputs buffered beyond a gap return `false`: we cannot decode them
-    /// yet. Decoding them later does not count as another arrival.
+    /// A forwarded input does not refresh the original guest's
+    /// [`NetworkStats::last_received`]. A timing exchange with that guest does.
     pub fn receive_datagram(&mut self, now: Duration, id: ClientId, data: &[u8]) -> bool {
         if self.ended || self.events.failure.is_some() || data.len() > self.options.max_bytes {
             return false;
         }
-
-        let Some(peer) = self.peers.get_mut(&id) else {
+        if data.first() == Some(&0) {
+            return distribution::receive_distribution(self, now, id, data);
+        }
+        if self.local != self.authority && id != self.authority {
+            return false;
+        }
+        let Some(hop) = self.peers.get(&id) else {
             return false;
         };
-        let generation = peer.serial.max(self.key.serial);
-        let Ok(((tag, mut header), mut rest)) = postcard::take_from_bytes::<(u64, Header)>(data)
+        let Ok(((generation, header), rest)) = postcard::take_from_bytes::<(u64, Header)>(data)
         else {
             return false;
         };
-        if tag != generation {
+        if generation != hop.serial.max(self.key.serial) {
             return false;
         }
-        let trial = if let Header::Trial(round) = header {
-            if peer.trial.as_ref().is_none_or(|t| t.round != round) {
-                return false;
-            }
-            let Ok(packet) = postcard::take_from_bytes::<Header>(rest) else {
-                return false;
-            };
-            (header, rest) = packet;
-            Some(round)
-        } else {
-            None
-        };
-        let mut accepted = None;
-        let mut reply = None;
         match header {
-            Header::Inputs { start, ack }
-                if peer.period.is_some_and(|p| start >= p.first)
-                    && peer.trial.as_ref().is_none_or(|t| start >= t.cut)
-                    && ack <= peer.sent_until =>
-            {
-                // Before learning our own origin we reserve 510 slots beyond
-                // the highest floor we could have certified at this cut.
-                let limit = if let Some(local) = self.period {
-                    // A sender may still have an old packet without a reverse
-                    // receipt. It could produce at most F + LEAD records then.
-                    self.output.until.min(ack.max(local.first)).window_end(LEAD)
-                } else {
-                    let Some(t) = &peer.trial else {
-                        return false;
-                    };
-                    t.cut.window_end(LEAD + HISTORY)
+            Header::Probe if id == self.authority => {
+                let Ok((round, [])) = postcard::take_from_bytes::<u64>(rest) else {
+                    return false;
                 };
-                let first = peer.rx.until;
-                let Some(values) = peer
-                    .rx
-                    .accept::<I>(start, rest, limit, ack, &mut peer.acked)
+                let unstarted = self.period.is_none_or(|p| self.output.until == p.first);
+                let bytes =
+                    postcard::to_allocvec(&(generation, Header::Echo, round, unstarted)).unwrap();
+                self.outgoing.send(id, bytes, None);
+            }
+            Header::Echo if self.local == self.authority && hop.binding() => {
+                let Ok(((round, unstarted), [])) = postcard::take_from_bytes::<(u64, bool)>(rest)
                 else {
                     return false;
                 };
-                if !values.is_empty() {
-                    accepted = Some((first, values));
+                let Some(delivery) = self
+                    .peers
+                    .values_mut()
+                    .find(|p| !p.committed && p.trial.as_ref().is_some_and(|t| t.round == round))
+                    .and_then(|p| p.forward.get_mut(&id))
+                else {
+                    return false;
+                };
+                // Out-of-order replies cannot turn a started stream back into
+                // a future one. A live input always requires a real receipt.
+                delivery.unstarted = Some(unstarted && delivery.unstarted.unwrap_or(true));
+            }
+            Header::Ping { .. } | Header::Pong { .. } => {
+                let logical = if rest.is_empty() {
+                    id
+                } else {
+                    let Ok((serial, [])) = postcard::take_from_bytes::<u64>(rest) else {
+                        return false;
+                    };
+                    let Some((&other, peer)) = self
+                        .peers
+                        .iter()
+                        .find(|(_, p)| p.serial == serial && p.binding())
+                    else {
+                        return false;
+                    };
+                    if other == id || !hop.binding() {
+                        return false;
+                    }
+                    if self.local == self.authority {
+                        let bytes = postcard::to_allocvec(&(
+                            self.key.serial.max(peer.serial),
+                            header,
+                            hop.serial,
+                        ))
+                        .unwrap();
+                        self.outgoing.send(other, bytes, Some(id));
+                        self.contact(id, now);
+                        return true;
+                    }
+                    other
+                };
+                let peer = self.peers.get_mut(&logical).unwrap();
+                match header {
+                    Header::Ping { sent, tick }
+                        if peer.binding()
+                            && tick.0.abs_diff(self.next.0) <= HISTORY
+                            && self.period.is_some_and(|p| self.next >= p.join)
+                            && peer.period.is_some_and(|p| tick >= p.join) =>
+                    {
+                        peer.playing = true;
+                        self.send_timing(
+                            logical,
+                            Header::Pong {
+                                sent,
+                                tick,
+                                remote: self.next,
+                            },
+                        );
+                    }
+                    Header::Pong { sent, tick, remote }
+                        if peer.binding()
+                            && peer.period.is_some_and(|p| remote >= p.join)
+                            && peer.observe(sent, now, tick, remote, self.next) =>
+                    {
+                        peer.playing = true;
+                    }
+                    _ => return false,
                 }
-                reply = Some(Header::Ack(peer.rx.until));
-            }
-            _ if !rest.is_empty() => return false,
-            Header::Probe if trial.is_some() && self.period.is_none() && peer.period.is_some() => {
-                peer.trial.as_mut().unwrap().echo = true;
-                reply = Some(Header::Echo);
-            }
-            Header::Echo
-                if trial.is_some()
-                    && peer.period.is_none()
-                    && peer.trial.as_ref().is_some_and(|t| t.probed) =>
-            {
-                peer.trial.as_mut().unwrap().echo = true
-            }
-            Header::Ack(ack) if (trial.is_some() || peer.binding()) && ack <= peer.sent_until => {
-                peer.acked = peer.acked.max(ack)
-            }
-            Header::Ping { sent, tick }
-                if trial.is_none()
-                    && peer.binding()
-                    && tick.0.abs_diff(self.next.0) <= HISTORY
-                    && self.period.is_some_and(|p| self.next >= p.join)
-                    && peer.period.is_some_and(|p| tick >= p.join) =>
-            {
-                peer.playing = true;
-                reply = Some(Header::Pong {
-                    sent,
-                    tick,
-                    remote: self.next,
-                });
-            }
-            Header::Pong { sent, tick, remote }
-                if trial.is_none()
-                    && peer.binding()
-                    && peer.period.is_some_and(|p| remote >= p.join)
-                    && peer.observe(sent, now, tick, remote, self.next) =>
-            {
-                peer.playing = true;
+                if logical != id {
+                    // A routed ping or matched pong is also a contact with
+                    // its origin. A retry of cached gameplay data is not.
+                    self.contact(logical, now);
+                }
             }
             _ => return false,
         }
-
-        if let Some(packet) = reply {
-            self.outgoing.push_back(Datagram {
-                destination: id,
-                bytes: packet.bytes(generation, trial),
-            });
-        }
-        peer.stats.last_received = peer.stats.last_received.max(Some(now));
-        if let Some((first, values)) = accepted {
-            self.accepted(id, first, values);
-        }
-        self.retire_records();
+        self.contact(id, now);
         true
+    }
+
+    fn contact(&mut self, id: ClientId, now: Duration) {
+        let stats = &mut self.peers.get_mut(&id).unwrap().stats;
+        stats.last_received = stats.last_received.max(Some(now));
     }
 
     /// Absolute deadline on the clock used for arrivals. A deadline in the
@@ -1006,7 +1112,8 @@ impl<I: Input> Network<I> {
                 if peer.rx.ready() {
                     Duration::ZERO
                 } else {
-                    peer.probe.min(peer.retry)
+                    let due = peer.probe.min(peer.retry);
+                    peer.sample_deadline.map_or(due, |expiry| expiry.min(due))
                 }
             })
             .min()
@@ -1019,9 +1126,10 @@ impl<I: Input> Network<I> {
             return;
         }
         let mut decoded = Vec::new();
+        let mut challenges = Vec::new();
+        let mut pings = Vec::new();
         for (&id, peer) in &mut self.peers {
-            let generation = self.key.serial.max(peer.serial);
-            let trial = peer.trial.as_ref().map(|t| t.round);
+            peer.expire_sample(now);
             if peer.rx.ready() {
                 let start = peer.rx.until;
                 let mut values = Vec::new();
@@ -1033,33 +1141,20 @@ impl<I: Input> Network<I> {
                 );
                 if !values.is_empty() {
                     decoded.push((id, start, values));
-                    self.outgoing.push_back(Datagram {
-                        destination: id,
-                        bytes: Header::Ack(peer.rx.until).bytes(
-                            generation,
-                            if peer.binding() && self.period.is_some() {
-                                None
-                            } else {
-                                trial
-                            },
-                        ),
-                    });
                 }
             }
-
             if now >= peer.retry {
-                peer.pending_send = true;
-                if let Some(t) = peer.trial.as_mut()
-                    && t.future
-                    && self.output.until == t.origin
-                    && peer.period.is_none()
-                    && self.period.is_some()
-                {
-                    t.probe_due = true;
+                if self.local == self.authority || id == self.authority {
+                    peer.pending_send = true;
+                    for delivery in peer.forward.values_mut() {
+                        delivery.pending_send = true;
+                    }
+                }
+                if self.local == self.authority && !peer.committed {
+                    challenges.push(id);
                 }
                 peer.retry = now.saturating_add(RESEND);
             }
-
             if now >= peer.probe {
                 peer.probe = now.saturating_add(PROBE);
                 if !peer.binding() || self.period.is_none_or(|p| self.next < p.join) {
@@ -1069,19 +1164,24 @@ impl<I: Input> Network<I> {
                     peer.probes.pop_front();
                 }
                 peer.probes.push_back((now, self.next));
-                let bytes = Header::Ping {
+                pings.push(id);
+            }
+        }
+        for id in pings {
+            self.send_timing(
+                id,
+                Header::Ping {
                     sent: now,
                     tick: self.next,
-                }
-                .bytes(generation, None);
-                self.outgoing.push_back(Datagram {
-                    destination: id,
-                    bytes,
-                });
-            }
+                },
+            );
+        }
+        for id in challenges {
+            self.check_paths(id);
         }
         for (id, start, values) in decoded {
             self.accepted(id, start, values);
+            distribution::receipt(self, id);
         }
         self.retire_records();
     }
@@ -1089,9 +1189,10 @@ impl<I: Input> Network<I> {
     fn seal(&mut self, client: ClientId, reason: Departure) -> Option<wire::Receiver> {
         let mut peer = self.peers.remove(&client)?;
         peer.rx.seal();
-        self.outgoing
-            .0
-            .retain(|packet| packet.destination != client);
+        for destination in self.peers.values_mut() {
+            destination.forward.remove(&client);
+        }
+        self.outgoing.retire(client);
         self.retire_records();
         self.results.remove(&client);
         self.events
@@ -1112,9 +1213,6 @@ impl<I: Input> Network<I> {
             self.wait(source, true);
         }
         self.revise();
-        if let Some(host) = &mut self.host {
-            host.retire(client);
-        }
         let Some(rx) = self.seal(client, reason) else {
             return false;
         };
@@ -1295,6 +1393,41 @@ impl<I: Input> Network<I> {
             return Err(invalid);
         }
         let (message, rest) = postcard::take_from_bytes::<Message>(bytes).map_err(|_| invalid)?;
+        if matches!(message, Message::History) {
+            if id != self.authority || bytes.len() > crate::archive::HISTORY_BYTES {
+                return Err(invalid);
+            }
+            let mut data = rest;
+            let mut budget = wire::Budget::default();
+            let mut parts = Vec::new();
+            while !data.is_empty() {
+                if parts.len() == crate::archive::HISTORY_PARTS {
+                    return Err(invalid);
+                }
+                let (item, tail) =
+                    postcard::take_from_bytes::<Message>(data).map_err(|_| invalid)?;
+                let (frame, tail) = match item {
+                    Message::Past(key, tick) => {
+                        let authority = (key.id == self.authority).then_some(self.authority);
+                        let (_, rest) =
+                            wire::Run::read(tick, tail, Some(1), authority, &mut budget)
+                                .ok_or(invalid)?;
+                        tail.split_at(tail.len() - rest.len())
+                    }
+                    Message::Gone(..) | Message::Through(..) => (&tail[..0], tail),
+                    _ => return Err(invalid),
+                };
+                parts.push((item, frame));
+                data = tail;
+            }
+            if parts.len() < 2 {
+                return Err(invalid);
+            }
+            for (item, frame) in parts {
+                self.learn(item, frame).ok_or(invalid)?;
+            }
+            return Ok(());
+        }
         if !rest.is_empty()
             && !matches!(
                 message,
@@ -1372,15 +1505,7 @@ impl<I: Input> Network<I> {
                 }
                 _ => self.learn(message, rest).ok_or(invalid)?,
             }
-        } else if self.preparing(id)
-            || matches!(
-                message,
-                Message::Vote(..)
-                    | Message::Released(..)
-                    | Message::Replayed(..)
-                    | Message::Ready(..)
-            )
-        {
+        } else if self.preparing(id) {
             if matches!(message, Message::Leave(_)) {
                 self.withdraw(id);
             } else {
@@ -1433,3 +1558,6 @@ impl<I: Input> Network<I> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod native_tests;

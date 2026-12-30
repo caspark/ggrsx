@@ -115,7 +115,10 @@ def validEdge (old p : Pair) (code : Char) : Bool := Id.run do
   return p.a.worker.history.take common == p.b.worker.history.take common
 
 def setup (depth : Nat) (num : Nat) : Trace.Script := Id.run do
-  let mut s := Trace.start [0,1,2] fun i => if i == 2 then 8 else depth
+  let initial := Trace.start [0,1,2] fun i => if i == 2 then 8 else depth
+  -- C's one-way shortcut leaves A and B free to receive independent
+  -- prefixes. The ordinary send following A's receipt drops its relays.
+  let mut s := initial.read "shortcut:2:1:true" "true"
   for tick in [:num] do
     s := ((s.read s!"ask:2:{2*tick+1}" "1").read "finish:2:0" "1").doStep "apply:2 send:2:+0:+1"
   return s

@@ -35,15 +35,43 @@ fn received(network: &mut Network<Byte>) -> Vec<Byte> {
 // Each byte describes which bits changed from the previous tick. For example,
 // starting from zero, [4, 1] represents the inputs 4 and 5 because 4 XOR 1 is 5.
 fn inputs(start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
-    tagged(2, start, ack, delta)
+    primary(2, 1, start, ack, delta, &[])
 }
 
-fn tagged(generation: u64, start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
-    let mut packet = Header::Inputs {
-        start: Tick(start),
-        ack: Tick(ack),
-    }
-    .bytes(generation, None);
+// Encode independently of the packet writer. In the two-machine fixture
+// B has serial 1 and A has serial 2. In the four-machine fixture D has
+// serial 3 and A has serial 4. Only a Primary includes a reverse receipt.
+fn primary(
+    generation: u64,
+    source: u64,
+    start: u32,
+    ack: u32,
+    delta: &[u8],
+    extra_frame: &[u8],
+) -> Vec<u8> {
+    let count = u8::try_from(delta.len()).unwrap() + u8::from(!extra_frame.is_empty());
+    let mut packet =
+        postcard::to_allocvec(&(0u8, generation, 0u8, source, Tick(start), Tick(ack), count))
+            .unwrap();
+    packet.extend(frames(delta));
+    packet.extend_from_slice(extra_frame);
+    packet
+}
+
+fn shortcut(start: u32, delta: &[u8]) -> Vec<u8> {
+    let count = u8::try_from(delta.len()).unwrap();
+    let mut packet =
+        postcard::to_allocvec(&(0u8, KD.serial, 1u8, KD.serial, Tick(start), count)).unwrap();
+    packet.extend(frames(delta));
+    packet
+}
+
+fn have(authority: u64, until: Tick) -> Vec<u8> {
+    postcard::to_allocvec(&(0u8, authority, 3u8, authority, until)).unwrap()
+}
+
+fn frames(delta: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
     for &n in delta {
         let record = wire::encode(&[], &[n]);
         packet.push(record.len() as u8);
@@ -55,7 +83,7 @@ fn tagged(generation: u64, start: u32, ack: u32, delta: &[u8]) -> Vec<u8> {
 #[test]
 fn malformed_suffix_does_not_consume_ack_or_baseline() {
     let mut s = with_first_input();
-    assert!(!s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes(2, None)));
+    assert!(!s.receive_datagram(Duration::ZERO, B, &have(2, Tick(1))));
 
     // B cannot have received tick zero because we have not sent it yet.
     assert_eq!(s.peers[&B].acked, Tick(0));
@@ -63,8 +91,7 @@ fn malformed_suffix_does_not_consume_ack_or_baseline() {
 
     let valid = inputs(0, 1, &[4, 1]);
     for suffix in [&[1, 0xff][..], &[3, 4, 67, 66], &[1, 3], &[0], &[3, 1]] {
-        let mut invalid = valid.clone();
-        invalid.extend_from_slice(suffix);
+        let invalid = primary(2, 1, 0, 1, &[4, 1], suffix);
         assert!(!s.receive_datagram(Duration::ZERO, B, &invalid));
 
         assert_eq!(s.peers[&B].acked, Tick(0));
@@ -80,8 +107,7 @@ fn malformed_suffix_does_not_consume_ack_or_baseline() {
 #[test]
 fn malformed_runs_are_rejected_before_buffering() {
     let mut s = new();
-    let mut packet = inputs(1, 0, &[1, 2]);
-    packet.extend_from_slice(&[1, 0xff]);
+    let packet = primary(2, 1, 1, 0, &[1, 2], &[1, 0xff]);
     s.receive_datagram(Duration::ZERO, B, &packet);
     assert!(!s.peers[&B].rx.has_pending(Tick(1)));
     assert!(s.pop_datagram().is_none());
@@ -99,8 +125,7 @@ fn held_suffix_is_atomic_and_retryable() {
 
     // A valid literal run expands to two bytes. Only decoding against the
     // missing predecessor reveals a trailing byte after the Byte input.
-    let mut held = good.clone();
-    held.extend_from_slice(&[3, 4, 67, 66]);
+    let held = primary(2, 1, 1, 0, &[1, 2], &[3, 4, 67, 66]);
     s.receive_datagram(Duration::ZERO, B, &held);
     assert!(s.peers[&B].rx.has_pending(Tick(1)));
     assert!(s.pop_datagram().is_none());
@@ -112,7 +137,10 @@ fn held_suffix_is_atomic_and_retryable() {
     s.receive_datagram(Duration::ZERO, B, &good);
 
     assert_eq!(received(&mut s)[2], Byte(7));
-    s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[10, 2, 3, 1]));
+    // A conflicting overlap no longer admits even a valid suffix.
+    assert!(!s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[10, 2, 3, 1])));
+    assert!(received(&mut s).is_empty());
+    assert!(s.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4, 1, 2, 1])));
 
     assert_eq!(received(&mut s)[0], Byte(6));
 }
@@ -216,13 +244,13 @@ fn near_valid_duplicates_cannot_ack_or_refresh(tc: TestCase) {
     // Truncate a record after its length or partway through its data.
     // Vary how many of the earlier inputs the receiver has already accepted.
     let start = tc.draw(gs::integers::<u32>().max_value(1));
-    let mut packet = inputs(start, 1, &[]);
     let len = tc.draw(gs::integers::<u8>().max_value(63));
-    packet.push(len);
+    let mut truncated = vec![len];
     if len > 0 {
-        packet.push(2 * len);
-        packet.extend(std::iter::repeat_n(9, len as usize - 1));
+        truncated.push(2 * len);
+        truncated.extend(std::iter::repeat_n(9, len as usize - 1));
     }
+    let packet = primary(2, 1, start, 1, &[], &truncated);
     assert!(!s.receive_datagram(Duration::from_secs(1), B, &packet));
 
     assert_eq!(
@@ -317,7 +345,7 @@ fn only_a_sent_prefix_can_be_acknowledged(tc: TestCase) {
     while s.pop_datagram().is_some() {}
     let prefix = tc.draw(gs::integers::<u32>().max_value(129));
     let sent = delay + 1;
-    let accepted = s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(prefix)).bytes(3, None));
+    let accepted = s.receive_datagram(Duration::ZERO, B, &have(3, Tick(prefix)));
     assert_eq!(accepted, prefix <= sent);
 
     let expected = sent.checked_sub(prefix).unwrap_or(sent);
@@ -359,10 +387,10 @@ fn rejected_inputs_do_not_clear_a_lockstep_wait() {
 fn an_old_receipt_counts_as_contact_without_moving_the_cursor() {
     let mut s = with_first_input();
     s.pop_datagram().unwrap();
-    assert!(s.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(1)).bytes(2, None)));
+    assert!(s.receive_datagram(Duration::ZERO, B, &have(2, Tick(1))));
 
     let now = Duration::from_secs(1);
-    assert!(s.receive_datagram(now, B, &Header::Ack(Tick::ZERO).bytes(2, None)));
+    assert!(s.receive_datagram(now, B, &have(2, Tick::ZERO)));
     assert_eq!(s.network_stats(B).unwrap().last_received, Some(now));
     assert_eq!(s.network_stats(B).unwrap().unacked_inputs, 0);
 }
@@ -502,8 +530,7 @@ fn timer_resumes_held_ack_but_sealing_discards_the_gap() {
 fn invalid_held_suffix_cannot_ack_or_publish_any_part() {
     let mut n = with_first_input();
     n.pop_datagram().unwrap();
-    let mut held = inputs(1, 1, &[1]);
-    held.extend_from_slice(&[3, 4, 67, 66]);
+    let held = primary(2, 1, 1, 1, &[1], &[3, 4, 67, 66]);
     assert!(!n.receive_datagram(Duration::ZERO, B, &held));
     assert!(n.receive_datagram(Duration::ZERO, B, &inputs(0, 0, &[4])));
     assert_eq!(received(&mut n), [Byte(4)]);
@@ -587,13 +614,13 @@ fn donor_suffix_outlives_retransmission_and_old_contacts_never_move_time_back() 
         while n.pop_datagram().is_some() {}
 
         let retained = &n.peers[&B].rx.recent;
-        assert_eq!(retained.len(), (tick + 1).min(HISTORY) as usize);
+        assert_eq!(retained.len(), (tick + 1).min(HISTORY + LEAD) as usize);
         assert_eq!(
             retained.first_key_value().unwrap().0,
-            &Tick((tick + 1).saturating_sub(HISTORY))
+            &Tick((tick + 1).saturating_sub(HISTORY + LEAD))
         );
         assert_eq!(n.output.records.len(), 1);
-        assert!(n.receive_datagram(Duration::ZERO, B, &Header::Ack(Tick(tick)).bytes(2, None)));
+        assert!(n.receive_datagram(Duration::ZERO, B, &have(2, Tick(tick))));
         assert_eq!(n.network_stats(B).unwrap().last_received, Some(now));
     }
     assert_eq!(r.confirmed_until(), Tick(2 * HISTORY));
@@ -638,11 +665,12 @@ fn a_voluntary_end_precedes_reports_but_missing_inputs_precede_the_end() {
     let attempt = rollback.advance_tick([], || Byte(7)).unwrap();
     d.apply(attempt.assignments.unwrap());
     while let Some(packet) = d.pop_datagram() {
-        match packet.destination {
-            A => assert!(host.receive_datagram(Duration::ZERO, D, &packet.bytes)),
-            B => assert!(b.receive_datagram(Duration::ZERO, D, &packet.bytes)),
-            C => (),
-            _ => unreachable!(),
+        assert_eq!(packet.destination, A);
+        assert!(host.receive_datagram(Duration::ZERO, D, &packet.bytes));
+    }
+    while let Some(packet) = host.pop_datagram() {
+        if packet.destination == B {
+            assert!(b.receive_datagram(Duration::ZERO, A, &packet.bytes));
         }
     }
     for n in [&mut host, &mut b] {
@@ -669,7 +697,7 @@ fn a_voluntary_end_precedes_reports_but_missing_inputs_precede_the_end() {
     ));
     control(&mut host, &mut c);
     assert!(c.updates.is_empty());
-    assert!(!c.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[0, 0, 7])));
+    assert!(!c.receive_datagram(Duration::ZERO, D, &shortcut(0, &[0, 0, 7])));
 
     assert_eq!(
         control(&mut c, &mut host),
@@ -737,8 +765,8 @@ fn mismatched_leave_counts_use_the_longest_recovered_prefix() {
     for declared in [0, 2, u32::MAX] {
         let mut host = mesh(A);
         let mut b = mesh(B);
-        assert!(host.receive_datagram(Duration::ZERO, D, &tagged(4, 0, 0, &[1])));
-        assert!(b.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[1, 3])));
+        assert!(host.receive_datagram(Duration::ZERO, D, &primary(4, KD.serial, 0, 0, &[1], &[])));
+        assert!(b.receive_datagram(Duration::ZERO, D, &shortcut(0, &[1, 3])));
         host.receive_reliable(D, &Message::Leave(Tick(declared)).bytes());
         assert_eq!(
             control(&mut host, &mut b),
@@ -804,7 +832,7 @@ fn only_a_voluntary_stop_can_announce_a_final_end() {
 #[test]
 fn a_final_end_cannot_shorten_a_prefix_or_change_at_commit() {
     let mut guest = mesh(B);
-    assert!(guest.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[1])));
+    assert!(guest.receive_datagram(Duration::ZERO, D, &shortcut(0, &[1])));
     guest.receive_reliable(
         A,
         &Message::Stop(KD, Tick(0), Departure::Left, true, Some(Tick::ZERO)).bytes(),
@@ -822,7 +850,7 @@ fn a_final_end_cannot_shorten_a_prefix_or_change_at_commit() {
         for caught_up in [false, true] {
             let mut guest = mesh(B);
             if caught_up {
-                assert!(guest.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[1])));
+                assert!(guest.receive_datagram(Duration::ZERO, D, &shortcut(0, &[1])));
             }
             guest.receive_reliable(
                 A,
@@ -850,7 +878,7 @@ fn valid_repairs_past_a_final_end_contradict_it_in_either_direction() {
         guest.pop_reliable(A).unwrap();
 
         let mut data = Message::Data(KD, Tick(0)).bytes();
-        data.extend_from_slice(&inputs(0, 0, &[1])[4..]);
+        data.extend_from_slice(&frames(&[1]));
         if malformed {
             data.push(0);
         }
@@ -880,12 +908,12 @@ fn overlapping_uploads_survive_loss_before_the_report() {
         let mut b = mesh(B);
         let mut c = mesh(C);
         let delta = [3, 4, 5, 6, 7];
-        assert!(b.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &delta)));
-        assert!(c.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &delta[..3])));
+        assert!(b.receive_datagram(Duration::ZERO, D, &shortcut(0, &delta)));
+        assert!(c.receive_datagram(Duration::ZERO, D, &shortcut(0, &delta[..3])));
         host.kick(D).unwrap();
         control(&mut host, &mut b);
         control(&mut host, &mut c);
-        assert!(!c.receive_datagram(Duration::ZERO, D, &tagged(3, 3, 0, &delta[3..])));
+        assert!(!c.receive_datagram(Duration::ZERO, D, &shortcut(3, &delta[3..])));
 
         for _ in 0..copied {
             control(&mut b, &mut host);
@@ -919,7 +947,7 @@ fn overlapping_uploads_survive_loss_before_the_report() {
         for index in 3..copied {
             let bytes = control(&mut host, &mut c);
             let mut expected = Message::Data(KD, Tick(index)).bytes();
-            expected.extend_from_slice(&inputs(index, 0, &[delta[index as usize]])[4..]);
+            expected.extend_from_slice(&frames(&[delta[index as usize]]));
             assert_eq!(bytes, expected);
         }
         assert_eq!(control(&mut host, &mut c), Message::Commit(KD, end).bytes());
@@ -959,7 +987,7 @@ fn a_committed_download_survives_the_donors_departure() {
     let mut host = mesh(A);
     let mut b = mesh(B);
     let mut c = mesh(C);
-    assert!(b.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[1, 3, 1])));
+    assert!(b.receive_datagram(Duration::ZERO, D, &shortcut(0, &[1, 3, 1])));
     host.connection_lost(D);
     control(&mut host, &mut b);
     control(&mut host, &mut c);
@@ -986,7 +1014,7 @@ fn a_committed_download_survives_the_donors_departure() {
 #[test]
 fn bad_control_never_commits_a_partial_repair() {
     let mut trailing = Message::Data(KD, Tick(0)).bytes();
-    trailing.extend_from_slice(&inputs(0, 0, &[1, 2])[4..]);
+    trailing.extend_from_slice(&frames(&[1, 2]));
     let mut bad_value = Message::Data(KD, Tick(0)).bytes();
     bad_value.extend_from_slice(&[3, 4, 66, 67]);
     let mut extra = Message::Report(KD, Tick(0)).bytes();
@@ -1058,8 +1086,8 @@ fn each_donor_must_upload_the_original_range_once() {
         let mut host = mesh(A);
         let mut b = mesh(B);
         let mut c = mesh(C);
-        b.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[1]));
-        c.receive_datagram(Duration::ZERO, D, &tagged(3, 0, 0, &[2]));
+        b.receive_datagram(Duration::ZERO, D, &shortcut(0, &[1]));
+        c.receive_datagram(Duration::ZERO, D, &shortcut(0, &[2]));
         host.connection_lost(D);
         control(&mut host, &mut b);
         control(&mut host, &mut c);
@@ -1087,7 +1115,7 @@ fn a_guest_cannot_extend_a_sealed_stream_beyond_the_repair_window() {
     host.pop_reliable(B).unwrap();
     for i in 0..=HISTORY {
         let mut bytes = Message::Data(KD, Tick(i)).bytes();
-        bytes.extend_from_slice(&inputs(0, 0, &[1])[4..]);
+        bytes.extend_from_slice(&frames(&[1]));
         host.receive_reliable(B, &bytes);
         if i < HISTORY {
             host.events.check().unwrap();
@@ -1299,7 +1327,7 @@ fn authority_exit_preserves_owed_kick_and_suppresses_late_eof() {
 #[test]
 fn incompatible_reports_fail_without_blaming_the_last_reporter() {
     let mut host = mesh(A);
-    assert!(host.receive_datagram(Duration::ZERO, D, &tagged(4, 0, 0, &[7])));
+    assert!(host.receive_datagram(Duration::ZERO, D, &primary(4, KD.serial, 0, 0, &[7], &[])));
     host.connection_lost(D);
     host.pop_reliable(B).unwrap();
     host.pop_reliable(C).unwrap();
@@ -1308,7 +1336,7 @@ fn incompatible_reports_fail_without_blaming_the_last_reporter() {
     // but the furthest donor and the slowest recipient cannot both be right.
     for i in 1..=HISTORY {
         let mut bytes = Message::Data(KD, Tick(i)).bytes();
-        bytes.extend_from_slice(&inputs(0, 0, &[1])[4..]);
+        bytes.extend_from_slice(&frames(&[1]));
         host.receive_reliable(B, &bytes);
     }
     host.receive_reliable(B, &Message::Report(KD, Tick(HISTORY + 1)).bytes());

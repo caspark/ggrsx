@@ -10,6 +10,8 @@ def unequal (donor : Nat) : Run Unit := do
   for tick in [:6] do
     advance 2 (2*tick+1)
     send 2 (if tick < 2 then [0,1] else [donor])
+    -- Drop the relay before A can pack its own input alongside C's.
+    act "send:0"
     advance 0 1
     send 0 [1]
     advance 1 2
@@ -241,21 +243,31 @@ def deferredAck (close : Bool) : Run Unit := do
 /-- At maximum settings both recipients can give D 255 inputs without
     receiving anything. D can then assign 510 before its first blocked retry.
     One recipient receives all of them, the other loses every datagram. -/
-def window (donor : Nat) : Run Unit := do
-  for i in [0,1,2] do delay i 127
+def window (donor : Nat) (ramp compact := false) : Run Unit := do
+  if ramp then delay 0 127 else for i in [0,1,2] do delay i 127
+  -- Compare the full initial shortcut pass with increasing delay by one
+  -- per sample: 1 + 127*2 = 255 assignments either way.
   for i in [0,1] do
     for k in [:128] do
-      advance i (1+i) (k == 127)
+      if ramp && i == 1 then delay i k
+      advance i (if compact && i == 1 then 7 else 1+i) (k == 127)
       send i [2]
       act s!"send:2:?{i}"
     unless (← game i).inputs.size == 255 do throw (IO.userError "sample bound")
+  if ramp && donor == 0 then delay 2 127
   for k in [:383] do
-    advance 2 (11+k%7) (k == 382)
+    if ramp && donor == 1 && k < 128 then delay 2 k
+    advance 2 (if compact && donor == 1 && k < 128 then 7 else 11+k%7) (k == 382)
     send 2 [donor]
     act s!"send:{donor}:?2"
   advance 2 40
   unless (← game 2).inputs.size == 510 do throw (IO.userError "pair bound")
-  observe s!"stats:2:{1-donor}" "255:0:510"
+  -- Only the actual authority link carries primary acknowledgments.
+  observe "stats:2:0" (if donor == 0 then "255:510:0" else "255:0:510")
+  observe "drain:0" "facts:"
+  observe "drain:1" "facts:"
+  unless (← game donor).count 2 == 510 && (← game (1-donor)).count 2 == 0 do
+    throw (IO.userError "missing asymmetric custody")
   lost 2
   let x ← notify 2 1 ((← game 0).count 2)
   x.upload
@@ -281,18 +293,20 @@ def lockstep : Run Unit := do
   send 1 [0]
   advance 0 15
 
-/-- The receiver already has 11. Raise delay after that sample, then
-    recover both padded inputs and the next press using 11 as the basis. -/
-def delayedRepair : Run Unit := do
+/-- Both receivers have 11. A can receive two pads and a press in one
+    upload. B alone can receive at most two fresh records per shortcut.
+    Keep both directions, and use the same predecessor for the repair. -/
+def delayedRepair (donor : Nat) : Run Unit := do
   advance 2 11
   send 2 [0,1]
   act "send:0:?2 send:1:?2"
-  delay 2 2
+  delay 2 (if donor == 0 then 2 else 1)
   advance 2 22
-  send 2 [1]
-  unless (← game 2).inputs == #[11,7,7,22] do throw (IO.userError "wrong padded inputs")
+  send 2 [donor]
+  let expected := if donor == 0 then #[11,7,7,22] else #[11,7,22]
+  unless (← game 2).inputs == expected do throw (IO.userError "wrong padded inputs")
   lost 2
-  let x ← notify 2 1 1
+  let x ← notify 2 1 ((← game 0).count 2)
   x.upload
   x.report
   decide 2
@@ -529,7 +543,11 @@ def sparse : Run Unit := do
 def all (out : IO.FS.Handle) : IO Unit := do
   for donor in [0,1] do
     run out s!"unequal-{donor}" [0,1,2] (unequal donor)
+    -- Two distinct large deltas cannot share a 64-byte shortcut. Keep the
+    -- varying values and also exercise a small packet with identical pads.
     run out s!"window-{donor}" [0,1,2] (window donor) (fun _ => 127) 64
+    run out s!"ramp-{donor}" [0,1,2] (window donor true) (fun _ => 127) 96
+    run out s!"compact-{donor}" [0,1,2] (window donor true true) (fun _ => 127) 64
     run out s!"two-{donor}" [0,1,2,3] (simultaneous donor true)
   for copied in [:4] do
     for other in [:3] do
@@ -539,7 +557,8 @@ def all (out : IO.FS.Handle) : IO Unit := do
   run out "download" [0,1,2,3] (duringDownload true)
   run out "queued-download" [0,1,2,3] (duringDownload false)
   run out "queued-stops" [0,1,2,3] queuedStops
-  run out "delay-repair" [0,1,2] delayedRepair
+  run out "delay-repair" [0,1,2] (delayedRepair 1)
+  run out "delay-download" [0,1,2] (delayedRepair 0)
   run out "stale" [0,1,2] stale
   run out "deliberate" [0,1,2] (unequal 1) (fun i => if i == 1 then 1 else 8)
     (replay := fun i => if i == 1 then 4 else 0)

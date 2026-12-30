@@ -1,5 +1,5 @@
 //! Real sessions with independently scheduled application snapshots, control
-//! links, mesh packets and game workers. Index connections by creation order;
+//! links, datagrams and game workers. Index connections by creation order;
 //! indices never go on the wire or into the simulated game.
 
 mod cases;
@@ -42,6 +42,8 @@ struct Node {
     // worker may still be sending to the old player until Stop or Reset.
     endpoints: BTreeMap<ClientId, usize>,
     incoming: BTreeMap<usize, Incoming>,
+    reported: BTreeMap<usize, u32>,
+    shortcuts: BTreeSet<usize>,
     // Authoritative history and repairs arrive independently of direct data.
     reliable_inputs: BTreeSet<(usize, u32)>,
     // A guest must receive the end on its own FIFO, even after another
@@ -49,6 +51,7 @@ struct Node {
     end_receipts: BTreeSet<usize>,
     // The learner may now hand direct inputs to the game.
     live: bool,
+    own_marker: bool,
     round: Option<u64>,
     through: u32,
     replayed: Option<u32>,
@@ -63,12 +66,15 @@ impl Node {
             committed: game.is_some(),
             commitment: None,
             live: game.is_some(),
+            own_marker: false,
             game,
             pin,
             connected: true,
             inbox: vec![],
             endpoints: BTreeMap::new(),
             incoming: BTreeMap::new(),
+            reported: BTreeMap::new(),
+            shortcuts: BTreeSet::new(),
             reliable_inputs: BTreeSet::new(),
             end_receipts: BTreeSet::new(),
             round: None,
@@ -82,15 +88,46 @@ impl Node {
     fn game(&self) -> &Game {
         self.game.as_ref().unwrap()
     }
+
+    // Only a marker present in verified bytes and reached by the consecutive
+    // authority prefix can open an origin. Held markers wait for gap closure
+    // and, if necessary, timer service. Won alone supplies no first tick.
+    fn open_origins(&mut self, h: &History, me: usize) {
+        let Some(host) = self.incoming.get_mut(&0) else {
+            return;
+        };
+        let Some(stats) = self.net.network_stats(IDS[0]) else {
+            return;
+        };
+        host.observe(stats.received_until.0);
+        if host.openings.is_empty() {
+            return;
+        }
+        let pending = host.openings.split_off(&host.accepted);
+        for (_, (source, first)) in std::mem::replace(&mut host.openings, pending) {
+            if source == me {
+                self.own_marker = true;
+                continue;
+            }
+            if self.notices.contains(&source) || self.end_receipts.contains(&source) {
+                continue;
+            }
+            let previous = self.endpoints.insert(h.players[source].id, source);
+            assert!(previous.is_none() || previous == Some(source));
+            self.incoming
+                .entry(source)
+                .or_insert_with(|| Incoming::at(first));
+        }
+    }
 }
 
 #[derive(Default, Debug)]
 struct Evidence {
     admissions: Vec<usize>,
     resets: u32,
-    future_votes: u32,
+    future_echoes: u32,
     repairs: Vec<(usize, usize, usize, u32)>,
-    direct_before_source: u32,
+    before_setup: u32,
     history_before_restore: u32,
     concurrent_replay: bool,
     won: BTreeSet<(usize, usize)>,
@@ -146,6 +183,9 @@ impl Lab {
                 }
             }
             lab.nodes.push(node);
+        }
+        for i in 0..count {
+            lab.check(i);
         }
         lab
     }
@@ -208,6 +248,10 @@ impl Lab {
         if let Some(event) = node.net.pop_event().unwrap() {
             panic!("unexpected event at {i}: {event:?}");
         }
+        let facts: Vec<_> = node.net.drain_updates().collect();
+        if i != 0 {
+            node.open_origins(&self.h, i);
+        }
         let mut advantage: Option<f64> = None;
         for (id, route) in node.net.routes() {
             assert_eq!(node.net.route(id), Some(route));
@@ -222,13 +266,32 @@ impl Lab {
                 rx.observe(stats.received_until.0);
             }
             if route == Route::Playing {
+                // Network can receive the announcement at J before the game
+                // consumes it. Only count an actual local decision for this
+                // lifetime, never a planned start or a prior same-ID return.
+                let game = node.game();
+                let installed = game.rollback.local_start();
+                let start = installed.or_else(|| {
+                    node.inbox
+                        .iter()
+                        .chain(&facts)
+                        .flat_map(|u| u.activations())
+                        .find_map(|(id, marker, join, _)| {
+                            (id == self.h.players[i].id && self.h.marker(marker.0) == Some(i))
+                                .then_some(join)
+                        })
+                });
                 assert!(
-                    !node.game().rollback.catching_up(),
+                    start.is_some_and(|j| j.0 <= game.tip()),
                     "pre-entry peer used for pacing"
                 );
             }
-            assert!(stats.send_from <= stats.acked_until && stats.acked_until <= stats.sent_until);
-            assert!(stats.unacked_inputs <= 510);
+            if i == 0 || remote == 0 {
+                assert!(
+                    stats.send_from <= stats.acked_until && stats.acked_until <= stats.sent_until
+                );
+                assert!(stats.unacked_inputs <= 510);
+            }
             if route == Route::Playing && stats.round_trip.is_some() {
                 advantage =
                     Some(advantage.map_or(stats.tick_advantage, |v| v.max(stats.tick_advantage)));
@@ -236,7 +299,7 @@ impl Lab {
         }
         assert_eq!(node.net.tick_advantage(), advantage.unwrap_or_default());
 
-        for fact in node.net.drain_updates() {
+        for fact in facts {
             if let Update::Admitted { client, latest } = fact.view() {
                 assert_eq!(i, 0);
                 // Only the authority sees every registration immediately.
@@ -247,6 +310,10 @@ impl Lab {
             match fact.view() {
                 Update::Live => {
                     assert!(node.committed && !node.live);
+                    assert!(
+                        node.own_marker || self.evidence.won.contains(&(i, i)),
+                        "live without local authority evidence"
+                    );
                     node.live = true;
                 }
                 Update::Inputs {
@@ -271,9 +338,7 @@ impl Lab {
                     for (id, t, _, first) in fact.activations() {
                         let source = self.h.marker(t.0).unwrap();
                         assert_eq!(self.h.players[source].id, id);
-                        node.incoming
-                            .entry(source)
-                            .or_insert_with(|| Incoming::at(first.0));
+                        assert_eq!(self.h.players[source].first(), first.0);
                     }
                 }
                 Update::Left { client, end } => {
@@ -295,8 +360,18 @@ impl Lab {
         if node.game.is_none() {
             assert!(node.inbox.is_empty());
         }
+        if i != 0 && node.live {
+            for (&id, &remote) in &node.endpoints {
+                if remote != 0
+                    && self.settings.shortcuts[index(self.h.players[i].id)][index(id)]
+                    && node.shortcuts.insert(remote)
+                {
+                    assert!(node.net.set_shortcut(id, true));
+                }
+            }
+        }
 
-        // One irrevocable obligation. Every current voter, including future
+        // One irrevocable obligation. Every current source, including future
         // sources, must belong to this same successful round.
         if i == 0
             && let Some((j, latest)) = self.h.pending
@@ -312,9 +387,35 @@ impl Lab {
             assert!(self.nodes[j].game().tip() >= r.cut);
             let sources = self.members();
             assert_eq!(r.sources, sources);
-            let mut floor = r.floor(&self.h, 0);
+            let mut floor = r.authority_floor(&self.h);
             for source in sources.into_iter().filter(|&x| x != 0) {
-                floor = floor.min(r.votes[&source]);
+                assert!(r.echoes.contains(&source));
+                let player = &self.h.players[source];
+                let first = player.first();
+                let origin = first.max(r.cut);
+                let ack = r.receipts.get(&source).copied().unwrap_or(origin);
+                if ack <= origin {
+                    // A future echo can go stale between its arrival and the
+                    // decision. Alice must still have no original from it.
+                    assert!(r.future.contains(&source));
+                    assert!(player.applied && player.marker.is_some() && first >= r.cut);
+                    assert!(
+                        self.nodes[0]
+                            .incoming
+                            .get(&source)
+                            .is_none_or(|rx| rx.accepted == first)
+                    );
+                    assert_eq!(
+                        self.nodes[0]
+                            .net
+                            .network_stats(player.id)
+                            .unwrap()
+                            .received_until,
+                        Tick(first)
+                    );
+                    self.evidence.future_echoes += 1;
+                }
+                floor = floor.min(ack.min(r.cut + 255));
             }
             assert_eq!(
                 latest,
@@ -393,7 +494,39 @@ impl Lab {
         while let Some(d) = self.nodes[i].net.pop_datagram() {
             assert!(d.bytes.len() <= self.settings.limit && packets.len() < 4096);
             let j = self.nodes[i].endpoints[&d.destination];
-            packets.push(Packet::inspect(&self.h, i, j, d.bytes));
+            let packet = Packet::inspect(&self.h, i, j, d.bytes);
+            // Probe and Trial can race ahead of reliable delivery, but
+            // never ahead of the writer taking Armed for this round.
+            if let Some(number) = packet.probe {
+                assert!(self.rounds[&number].armed_sent);
+            }
+            for number in packet.runs.iter().filter_map(|run| run.trial) {
+                let round = &self.rounds[&number];
+                assert!(round.armed_sent);
+                assert_eq!(round.candidate, Some(j));
+            }
+            if !self.nodes[i].live {
+                for &(source, ack, trial) in &packet.receipts {
+                    assert_eq!(trial, self.nodes[i].round);
+                    let round = &self.rounds[&trial.expect("untagged learner receipt")];
+                    assert_eq!(round.candidate, Some(i));
+                    assert!(
+                        ack <= round.host_only[&source].offered,
+                        "private copy credited to trial"
+                    );
+                }
+            }
+            if i != 0 && j != 0 {
+                assert!(self.nodes[i].live && self.nodes[j].committed);
+                assert!(self.nodes[i].shortcuts.contains(&j));
+                assert!(!packet.runs.is_empty() && packet.receipts.is_empty());
+            }
+            if i == 0 {
+                for run in packet.runs.iter().filter(|r| r.source != 0) {
+                    assert!(run.range.end <= self.nodes[0].incoming[&run.source].accepted);
+                }
+            }
+            packets.push(packet);
         }
         packets
     }
@@ -407,56 +540,100 @@ impl Lab {
                 .receive_datagram(Duration::from_millis(self.now), sender, &p.bytes);
         let current = self.nodes[j].endpoints.get(&sender) == Some(&i);
         assert!(!contact || current);
-        if let Some(number) = p.round {
-            let r = self.rounds.entry(number).or_default();
-            if p.tag == 0 && !r.sources.contains(&i) {
-                self.evidence.direct_before_source += 1;
+        if contact && let Some(number) = p.probe {
+            self.rounds.get_mut(&number).unwrap().probed.insert(j);
+        }
+        if contact && let Some((number, future)) = p.echo {
+            let r = self.rounds.get_mut(&number).unwrap();
+            assert!(r.probed.contains(&i));
+            // A delayed future echo cannot undo an earlier started echo.
+            if r.echoes.insert(i) && future {
+                r.future.insert(i);
+            } else if !future {
+                r.future.remove(&i);
             }
-            if contact {
-                match p.tag {
-                    1 => {
-                        assert!(p.ack <= r.delivered[&j], "receipt past a direct gap");
-                        r.receipts
-                            .entry(j)
-                            .and_modify(|v| *v = (*v).max(p.ack))
-                            .or_insert(p.ack);
-                    }
-                    6 => {
-                        r.echoes.insert(j);
-                    }
-                    _ => (),
+        }
+        for &(source, ack, trial) in &p.receipts {
+            if let Some(number) = trial {
+                let r = self.rounds.get_mut(&number).unwrap();
+                assert_eq!(r.candidate, Some(i));
+                if contact && !self.nodes[i].committed {
+                    let origin = r.cut.max(self.h.players[source].first());
+                    assert!(
+                        ack > origin && ack <= r.host_only[&source].offered,
+                        "trial receipt past a gap"
+                    );
+                    let receipt = r.receipts.entry(source).or_default();
+                    *receipt = (*receipt).max(ack);
                 }
+            }
+            if j == 0 && contact && self.nodes[i].committed && source != 0 {
+                let seen = self.nodes[i].reported.entry(source).or_default();
+                *seen = (*seen).max(ack);
             }
         }
 
-        if p.tag == 0 {
+        // One physical delivery. Even if Copy precedes Primary on the wire,
+        // a newly received authority decision can ground that same copy.
+        for run in p
+            .runs
+            .iter()
+            .filter(|r| r.source == 0)
+            .chain(p.runs.iter().filter(|r| r.source != 0))
+        {
+            let source = run.source;
             let node = &mut self.nodes[j];
-            // Trial packets can be held until the missing predecessor or
-            // decoder basis arrives. Their immediate contact result is false.
-            let known =
-                self.h.players[i].marker.is_none() || j == 0 || node.incoming.contains_key(&i);
-            let grounded = current
-                && match p.round {
-                    Some(round) => {
-                        node.round == Some(round) && self.rounds[&round].sources.contains(&i)
-                    }
-                    None => known && node.net.route(sender).is_some(),
-                };
-            if grounded {
-                let incoming = node
-                    .incoming
-                    .entry(i)
-                    .or_insert_with(|| Incoming::at(self.h.players[i].first()));
-                incoming.offer(p);
-                if let Some(round) = p.round {
-                    self.rounds
-                        .get_mut(&round)
-                        .unwrap()
-                        .delivered
-                        .insert(i, incoming.offered);
+            let player = &self.h.players[source];
+            let known = node.endpoints.get(&player.id) == Some(&source)
+                && (player.marker.is_none()
+                    || (j == 0 && player.applied)
+                    || node.incoming.contains_key(&source));
+            let private = i != 0 && j != 0 && !node.live;
+            let grounded = match run.trial {
+                Some(number) => {
+                    node.round == Some(number) && self.rounds[&number].sources.contains(&source)
                 }
-            } else {
-                assert!(!contact);
+                None if private => {
+                    known
+                        && node.committed
+                        && node.round.is_some_and(|number| {
+                            let round = &self.rounds[&number];
+                            round.ready
+                                && round.sources.contains(&source)
+                                && run.range.start >= round.cut
+                        })
+                }
+                None => known,
+            };
+            if !current || !grounded {
+                if private {
+                    assert!(!contact, "shortcut accepted without an installed source");
+                }
+                self.evidence.before_setup += 1;
+                continue;
+            }
+            let incoming = node
+                .incoming
+                .entry(source)
+                .or_insert_with(|| Incoming::at(player.first()));
+            incoming.offer(run);
+            // Alice may switch to ordinary runs before the learner sees Won
+            // or its marker. Count those real deliveries too. A shortcut can
+            // neither close a host-only gap nor prevent Alice closing it.
+            if i == 0
+                && !node.live
+                && let Some(number) = node.round
+            {
+                let round = self.rounds.get_mut(&number).unwrap();
+                assert!(run.trial == Some(number) || node.committed);
+                if run.range.start >= round.cut
+                    && let Some(host) = round.host_only.get_mut(&source)
+                {
+                    host.offer(run);
+                }
+            }
+            if source == 0 {
+                node.open_origins(&self.h, j);
             }
         }
         self.check(j);
@@ -468,6 +645,13 @@ impl Lab {
         self.check(i);
         let bytes = bytes?;
         assert!(bytes.len() <= 65535);
+        if bytes[0] == 18 {
+            let (number, cut) = read::<(u64, u32)>(&bytes[1..]);
+            let round = self.rounds.entry(number).or_default();
+            round.identify(j, cut);
+            assert!(!round.armed_sent);
+            round.armed_sent = true;
+        }
         if bytes[0] == 4 {
             let pair = read::<(u32, u128)>(&bytes[1..]);
             assert_eq!(
@@ -479,14 +663,21 @@ impl Lab {
         Some(bytes)
     }
 
-    // Observe on delivery, not on writer acceptance. Control discriminants
+    // Credit receipt on delivery, not writer acceptance. Control discriminants
     // are Postcard enum indices. Recovery uses zero counts until a marker
     // establishes the first absolute tick; the game never sees those counts.
     fn control(&mut self, i: usize, j: usize, bytes: &[u8]) {
-        let data = &bytes[1..];
         self.nodes[j]
             .net
             .receive_reliable(self.h.players[i].id, bytes);
+        for item in traffic::history_items(bytes) {
+            self.observe_control(i, j, item);
+        }
+        self.check(j);
+    }
+
+    fn observe_control(&mut self, i: usize, j: usize, bytes: &[u8]) {
+        let data = &bytes[1..];
         match bytes[0] {
             0 => {
                 let ((id, serial), initial, reason, early, first) =
@@ -508,7 +699,7 @@ impl Lab {
                     matches!(node.net.pop_event().unwrap(),Some(Event::Disconnected{client,reason:Departure::Lost}) if client==id)
                 );
             }
-            1 | 11 | 18 => {
+            1 | 11 | 17 => {
                 let (((id, serial), tick), record) =
                     postcard::take_from_bytes::<(Key, u32)>(data).unwrap();
                 let source = self.h.key(id, serial);
@@ -541,7 +732,6 @@ impl Lab {
             4 => (),
             tag => self.admission_control(i, j, tag, data),
         }
-        self.check(j);
     }
 
     fn admission_control(&mut self, i: usize, j: usize, tag: u8, data: &[u8]) {
@@ -569,7 +759,7 @@ impl Lab {
                     assert!(base.is_empty());
                 }
             }
-            10 | 23 | 25 => (),
+            10 | 21 | 23 => (),
             12 => {
                 let ((id, serial), end) = read::<(Key, u32)>(data);
                 let source = self.h.key(id, serial);
@@ -603,17 +793,6 @@ impl Lab {
                 }
             }
             15 => {
-                let ((id, serial), number, cut, first, future) =
-                    read::<(Key, u64, u32, u32, bool)>(data);
-                let candidate = self.h.key(id, serial);
-                assert!(self.nodes[j].endpoints.insert(id, candidate).is_none());
-                let source = &self.h.players[j];
-                assert_eq!(first, source.first());
-                assert_eq!(future, source.marker.is_some() && first >= cut);
-                let r = self.rounds.entry(number).or_default();
-                r.identify(candidate, cut);
-            }
-            16 => {
                 let (((id, serial), marker, start, first), number, cut) =
                     read::<(Period, u64, u32)>(data);
                 let source = self.h.key(id, serial);
@@ -622,6 +801,7 @@ impl Lab {
                 let r = self.rounds.entry(number).or_default();
                 r.identify(j, cut);
                 assert!(r.sources.insert(source));
+                r.host_only.insert(source, Incoming::at(cut.max(first)));
 
                 // The authority link already exists for snapshot transfer.
                 assert_eq!(
@@ -633,7 +813,7 @@ impl Lab {
                     .incoming
                     .insert(source, Incoming::at(cut.max(first)));
             }
-            17 => {
+            16 => {
                 let (((id, serial), marker, start, first), end) = read::<(Period, u32)>(data);
                 let source = self.h.key(id, serial);
                 let p = &self.h.players[source];
@@ -643,51 +823,52 @@ impl Lab {
                 );
                 assert!(self.nodes[j].end_receipts.insert(source));
             }
-            19 => {
+            18 => {
                 let (number, cut) = read::<(u64, u32)>(data);
                 assert_eq!(self.nodes[j].round, Some(number));
                 assert_eq!(self.nodes[j].through, cut);
+                let round = self.rounds.get_mut(&number).unwrap();
+                assert!(round.armed_sent && !round.armed_received);
+                round.armed_received = true;
             }
-            20 => {
+            19 => {
                 let number = read::<u64>(data);
                 let r = self.rounds.get_mut(&number).unwrap();
                 assert_eq!(self.nodes[i].replayed, Some(r.cut));
+                assert!(r.armed_received && !r.ready);
                 r.ready = true;
             }
-            21 => {
-                let (number, vote) = read::<(u64, u32)>(data);
-                let r = self.rounds.get_mut(&number).unwrap();
-                assert!(vote <= r.floor(&self.h, i));
-                if self.h.players[i].first() >= r.cut && r.echoes.contains(&i) {
-                    self.evidence.future_votes += 1;
-                }
-                r.votes.insert(i, vote);
-            }
-            22 => {
+            20 => {
                 let number = read::<u64>(data);
-                let candidate = self.rounds[&number].candidate.unwrap();
+                // An overlap can obsolete a frozen grant before its first
+                // source has even reached the reliable writer.
+                let candidate = self.rounds.entry(number).or_default().candidate;
                 let node = &mut self.nodes[j];
-                if j == candidate {
-                    assert_eq!(node.round.take(), Some(number));
-                    node.endpoints.retain(|_, source| *source == 0);
-                    node.incoming.clear();
-                    node.end_receipts.clear();
+                assert_eq!(node.round.take(), candidate.map(|_| number));
+                if let Some(candidate) = candidate {
+                    assert_eq!(candidate, j);
                 } else {
-                    let id = self.h.players[candidate].id;
-                    assert_eq!(node.endpoints.remove(&id), Some(candidate));
+                    assert!(!node.committed && node.incoming.is_empty());
                 }
+                node.endpoints.retain(|_, source| *source == 0);
+                node.incoming.clear();
+                node.end_receipts.clear();
                 self.evidence.resets += 1;
             }
-            24 => {
+            22 => {
                 let ((id, serial), number) = read::<(Key, u64)>(data);
                 let winner = self.h.key(id, serial);
                 assert_eq!(self.nodes[winner].round, Some(number));
                 assert!(self.evidence.won.insert((j, winner)));
+                if winner != j {
+                    let old = self.nodes[j].endpoints.insert(id, winner);
+                    assert!(old.is_none() || old == Some(winner));
+                }
                 if self.nodes[j].game().rollback.local_start().is_some() && j == winner {
                     self.evidence.marker_before_won += 1;
                 }
             }
-            26 => {
+            24 => {
                 assert!(!self.nodes[j].committed);
                 assert!(matches!(
                     self.nodes[j].net.pop_event().unwrap(),
@@ -784,7 +965,7 @@ impl Lab {
                 if i > 0 {
                     for (from, to) in [(0, i), (i, 0)] {
                         if let Some(bytes) = self.pop(from, to) {
-                            if pause == Some(to) && bytes[0] == 24 {
+                            if pause == Some(to) && bytes[0] == 22 {
                                 return Some(bytes);
                             }
                             self.control(from, to, &bytes);
@@ -890,7 +1071,12 @@ impl Lab {
                     continue;
                 }
                 let stats = n.net.network_stats(self.h.players[j].id).unwrap();
-                assert!(stats.acked_until.0 >= goal && stats.received_until.0 >= goal);
+                assert!(stats.received_until.0 >= goal);
+                if i == 0 || j == 0 {
+                    assert!(stats.acked_until.0 >= goal);
+                } else {
+                    assert!(n.reported[&j] >= goal);
+                }
             }
         }
     }

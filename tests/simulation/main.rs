@@ -6,12 +6,14 @@ mod checksums;
 mod client;
 mod coverage;
 mod departures;
+mod distribution;
 mod edges;
 mod leave;
 mod link;
 mod mesh;
 mod model;
 mod scenario;
+mod wire;
 
 use coverage::Coverage;
 use ggrsx::Departure;
@@ -48,7 +50,7 @@ impl Transport {
                 else {
                     mesh.coverage.dropped += 1;
                     mesh.coverage.late_loss += u64::from(tip >= 32);
-                    if let Some(ack) = packet.message.receipt()
+                    if let Some(ack) = packet.receipt()
                         && ack > mesh.nodes[dest].incoming[id].ack
                     {
                         self.links[dest][id].withheld.get_or_insert(ack);
@@ -303,8 +305,12 @@ impl Transport {
                                 node.closed[i] && (id == 0 || node.committed(i))
                             } else {
                                 i == id
-                                    || (node.incoming[i].ack == node.assigned
-                                        && peer.incoming[id].until == node.assigned)
+                                    || (peer.incoming[id].until == node.assigned
+                                        && if id == 0 || i == 0 {
+                                            node.incoming[i].ack == node.assigned
+                                        } else {
+                                            mesh.possession[i][id] == node.assigned
+                                        })
                             }
                         }))
             })

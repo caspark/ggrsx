@@ -8,13 +8,39 @@ requires a decision carried by an actual input from A, the authority.
 Run [either verification campaign](README.md#run). Both check the proofs,
 search for counterexamples and replay concrete schedules against Rust.
 
+## When a shortcut beats Won
+
+A decides to admit D. B learns the decision from Won or D's marker and
+sends an original directly to D. D may still be waiting for both notices.
+The order is **A decides → B learns → B sends → D receives**. The input
+itself may be older. This assumes cooperative senders, authenticated
+physical links and exclusive lifetimes. Copy has no round or decision
+proof. Ready alone does not mean A committed. A direct copy cannot
+qualify the host's delivery path.
+
+D has emitted Ready for this round and installed B's active source, cut
+and exact predecessor. It can keep the original privately in that decoder.
+It must not publish inputs, promote, sample or credit the direct contribution
+to a trial receipt. Only D's own Won or authority marker releases the staged
+facts. This does **not** let B accept gameplay from D before B knows D's
+origin. A genuine shortcut to D cannot belong to a losing round: nobody
+could have learned a decision for that round.
+
+[Zero](Zero.lean) drops B's upload and delivers one shortcut with button 32
+at tick 1, before or after D's Won. In both orders D must upload that input
+before reporting 2. Another case uses markers before either guest gets Won.
+For a held shortcut `[2,4)`, Alice's relay of tick 1 can unlock both inputs
+on either side of Won. If Stop comes first, the hole is still open. D reports
+1, receives the repair and ends at 2, not 4. Won precedes Stop on A's ordered
+link. Neither a late packet nor a held suffix extends a sealed prefix.
+
 ## Which history survives?
 
 A snapshot at `S` precedes input `S`. The learner replays confirmed history
-`[S,H)` and takes direct inputs from `H`, or the stream's first transmitted
+`[S,H)` and takes host-distributed inputs from `H`, or the first transmitted
 tick if later. `H` is one common exclusive cut. Two sources might each have
-a feasible cut but require 99 and 100 respectively. A sender must still have
-the original bytes even if its existing peers have acknowledged everything.
+a feasible cut but require 99 and 100 respectively. A must still have the
+original bytes to distribute, even when all incumbents acknowledged them.
 An abandoned trial does not discard completed replay or rewind history
 already sent. A new trial must earn its own receipts.
 
@@ -49,17 +75,18 @@ period still waiting for its first sample.
   link and worker, and a lag allowance large enough for that service. There
   is no guarantee of success on a timer or under permanent loss.
 
-## Why the window still fits
+## What the timing bound assumes
 
 For sender X let `o = max(H, F_X)`. A decoder at `o` is not a receipt.
-[Peer::vote](../src/peer.rs) requires a direct cumulative ACK `a > o`,
-except that a matching probe echo from an announced but still unstarted
-stream permits `a = o`. The learner separately checks delivery, replay and
-checksums. The authority takes the minimum `c` of votes capped at `H+255`.
-A vote can be **below** a future origin. It limits timing, not the resend
-cursor. For instance `H=1000`, `o=1300` and a successful probe give vote
-1255, not 300 received records. A later ACK can increase the sender's
-cursor without invalidating that conservative vote.
+[Host coordination](../src/network/promotion.rs) checks current trial
+receipts at A, not votes from guest senders. Armed lets A distribute trial
+data while D finishes replay. Ready covers replay, not receipt of live data.
+D must acknowledge A beyond both the cut and prior decisions. For every
+incumbent X, A needs a fresh echo and a receipt from D beyond `o`, except when the echo says X has not started, X was announced,
+`F_X ≥ H` and A still has no real input from X. Then use the origin itself.
+Take the minimum `c` of these bounds, capped at `H+255`. For example,
+`H=1000` and `o=1300` can give 1255, not 300 received records. The cap
+limits timing, not the resend cursor.
 
 [Cut.bridge](Cut.lean) relates these quantities to [Causal.start](Causal.lean).
 For `k = lead + prefix ≤ 255` the deadline is
@@ -70,7 +97,8 @@ sender either has only an earlier virtual origin or has not yet used input
 of at most 255. Thus even earlier packets fit. A zero reverse receipt in
 those bytes becomes the logical lower bound `F`, never evidence of a D
 record. Until D knows its own origin the admission ceiling is `H+765`.
-Afterwards the packet's saved receipt or `F` bounds forward progress.
+The saved-receipt argument below assumes two-way primary packets. It is
+not a proof about receipt-free forwarded or shortcut packets.
 
 `Causal.live` handles both directions, including the first D→X run, with
 separate issue, ordered apply, pack, send, contiguous decode and ACK steps.
@@ -102,9 +130,14 @@ productive terminal states from deadlocks in the modeled scenarios.
 | [Entry](Entry.lean) | 8 graphs | Target below, at or above prefix and first stalled samples |
 | [Zero](Zero.lean) | 18 / 27; 30 / 47 | Announced and expired loss with zero reported records |
 
+The inherited graphs model logical inputs, not the physical setup protocol.
+Before A decides, a learner cannot receive a unique copy ahead of A.
+Preparation and handover retain these stronger adversarial cases as
+abstract checks, not Rust coverage claims.
+
 In the commitment graph, A receives D's first record independently of B.
 The original player B needs the deciding datagram to accept D's gameplay:
-Arm and Won do not install D's receive origin. Stop seals the route but can
+Won does not install D's receive origin. Stop seals the route but can
 supply the origin for a repair. One witness delivers D's input to A, loses
 D, then delivers the repair and Commit to B before B sees the marker. In
 another, B learns the marker and uploads the only copy to A. The graph
@@ -122,7 +155,7 @@ the intended discrepancy, not merely fail to run.
 
 ## What is replayed
 
-[Joins](Joins.lean) writes 254 short or 532 long schedules. These are not
+[Joins](Joins.lean) writes 263 short or 541 long schedules. These are not
 one Rust execution per graph edge. [JoinTrace](JoinTrace.lean) rebuilds the
 button game from the prefixes visible to each worker and remembers markers
 separately from button values. A missing decision can require rollback even
@@ -135,18 +168,36 @@ not old datagrams. `udp` pops actual bytes; `save` retains a copy for later
 network decodes payloads. It checks contacts, link counters and timestamps,
 queues, drain facts, events and sticky errors as well as worker views.
 
+* [Trial](Trial.lean) adds 243 schedules. Interleave Ready, A's challenge,
+  B's echo, D's downloads and D's receipts. A packet with two original
+  streams gives 30 orders. A 64-byte target separates them, giving 210
+  FIFO orders. Before the last leg, check no Won, no assigned slot and no
+  shortcut to D. After it, commit, expire the queued unmarked assignment
+  and compare five confirmed survivor rows. One more split trial leaves
+  timing slack so a missing B receipt alone must prevent admission, even
+  though A already has B's input. Two more cases deliver data
+  and acknowledge it while D is still computing the final replay checksum.
+  A mismatch blocks entry. A match still needs Replayed and Ready.
 * [Joining](Joining.lean) exercises delayed restoration, checksum submission
   and mismatch, cancellation, eviction, and a reset where both the delayed
   burst `[2,3)` and its ACK 3 fit the new round. The long run varies replay
-  distance and lead. Both orders of Won and the deciding packet must work.
+  distance and lead. A history envelope can deliver several replay ticks
+  at once; the learner still executes them one at a time. Both orders of
+  Won and the deciding packet must work.
 * [Returning](Returning.lean) saves real inputs and ACKs both ways across
   reuse. A solo survivor closes synchronously. The replacement sees old
   input 1 via a closed tail at cut 1 or via replay at cut 2. In a separate
-  precommit loss a learner's unique copy cannot extend the old period.
-* [Concurrent](Concurrent.lean) holds the losing Ready, refreshes the mesh,
-  checks a future origin by probe and echo, then lets the second winner
-  sample first. [Boundary](Boundary.lean) checks lockstep retries and a
-  marker on the first pad at the deadline. The sender stalls at 510
+  precommit loss A misses B's upload. D cannot obtain it via shortcut;
+  a receipt for A plus B's echo cannot commit D. Reset and retry.
+* [Concurrent](Concurrent.lean) holds the losing trial receipt, refreshes
+  host distribution, checks a future origin by probe and echo, then lets the
+  second winner sample first. Three more schedules compare an unstarted
+  source with one that starts before or after its echo. A negative echo
+  overrides an empty host prefix. A real input at A overrides an earlier
+  positive echo. In either started case D must acknowledge the first real
+  input before winning.
+* [Boundary](Boundary.lean) checks lockstep retries and a marker on the
+  first pad at the deadline. The sender stalls at 510
   unacknowledged records and drains them with one cumulative ACK.
 * [Zero](Zero.lean) enumerates all 21 marked and 67 expiry orders in its
   bounded graph, varying prefix and whether a marked assignment was already

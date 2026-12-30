@@ -1,10 +1,10 @@
 use super::{
     Transport,
-    link::Message,
     mesh::Mesh,
     model::Controls,
     scenario::{IDS, Scenario},
     simulate,
+    wire::{Kind, Section, inspect},
 };
 use ggrsx::{
     AdvanceError, ClientId, Input, NetworkUpdate, Options, Rollback, SessionFailure, Tick, Update,
@@ -50,11 +50,14 @@ fn a_held_successor_preserves_its_own_receipt() {
     mesh.receive(&first);
     mesh.turn(1);
     let sent = mesh.turn(1);
-    let Message::Inputs { start, end, ack: 0 } = original[1].message else {
+    let Some((start, end, 0)) = original[1].run(1) else {
         panic!("expected second range")
     };
     assert!(start > 0 && end <= 128);
-    let newer = sent.iter().find(|packet|matches!(packet.message, Message::Inputs {start:s, end:e, ack:1} if (s,e)==(start,end))).unwrap();
+    let newer = sent
+        .iter()
+        .find(|packet| packet.run(1) == Some((start, end, 1)))
+        .unwrap();
     mesh.receive(newer);
     mesh.receive(&original[1]);
     assert_eq!(mesh.nodes[0].incoming[1].ack, 0);
@@ -97,7 +100,7 @@ fn a_full_window_can_be_sent_again_without_an_ack_gate() {
     let retry = mesh.packets(0);
     let mut next = 0;
     for packet in retry {
-        if let Message::Inputs { start, end, .. } = packet.message {
+        if let Some((start, end, _)) = packet.run(0) {
             assert_eq!(start, next);
             next = end;
         }
@@ -138,32 +141,52 @@ fn the_largest_record_survives_retry_and_reliable_forwarding() {
     let (_, mut host) = Rollback::<Payload>::online(a, a, [b, c], options).unwrap();
     let (_, mut donor) = Rollback::<Payload>::online(b, a, [a, c], options).unwrap();
     let (mut rollback, mut sender) = Rollback::online(c, a, [a, b], options).unwrap();
-    // Reserve the largest Data tag, source, incarnation and tick (26 bytes). The vector
-    // and record lengths use three bytes each, the literal runs four more.
-    let sample = Payload(vec![0x55; 65535 - 36]);
+    // At tick zero reserve one byte for the start, ten apiece for the
+    // generation and serial, five for ACK and three for tags and count.
+    // The vector and record lengths use three bytes each, the runs four.
+    let sample = Payload(vec![0x55; 65535 - 29 - 10]);
+    assert!(sender.set_shortcut(b, true));
     let issued = rollback.advance_tick([], || sample.clone()).unwrap();
     sender.apply(issued.assignments.unwrap());
-    let lost = sender.pop_datagram().unwrap();
-    assert_eq!(lost.bytes.len(), 65535 - 26 + 4);
-    assert!(sender.pop_datagram().is_some() && sender.pop_datagram().is_none());
-    sender.handle_timeout(Duration::ZERO);
+    let mut original = None;
     while let Some(packet) = sender.pop_datagram() {
+        assert!(packet.bytes.len() <= options.max_bytes);
         if packet.destination == b {
             donor.receive_datagram(Duration::ZERO, c, &packet.bytes);
+        } else {
+            original = Some(packet.bytes);
         }
     }
+    let lost = original.unwrap();
+    let runs = inspect(&lost, 3);
+    let [
+        Section::Run {
+            kind: Kind::Primary(0),
+            frames,
+            ..
+        },
+    ] = runs.as_slice()
+    else {
+        panic!("missing original upload");
+    };
+    assert_eq!(frames.len(), 65535 - 29);
+    sender.handle_timeout(Duration::ZERO);
+    let mut retried = false;
+    while let Some(packet) = sender.pop_datagram() {
+        assert_eq!(packet.destination, a);
+        retried |= packet.bytes == lost;
+    }
+    assert!(retried);
     assert_eq!(donor.network_stats(c).unwrap().received_until, Tick(1));
     while let Some(packet) = donor.pop_datagram() {
-        if packet.destination == c {
-            sender.receive_datagram(Duration::from_millis(1), b, &packet.bytes);
-        }
+        assert_eq!(packet.destination, a);
+        host.receive_datagram(Duration::from_millis(1), b, &packet.bytes);
     }
-    assert_eq!(sender.network_stats(b).unwrap().unacked_inputs, 0);
+    assert_eq!(host.network_stats(c).unwrap().received_until, Tick(0));
     host.connection_lost(c);
     donor.receive_reliable(a, &host.pop_reliable(b).unwrap());
     let data = donor.pop_reliable(a).unwrap();
-    assert_eq!(data.len(), 65535 - 26 + 13);
-    assert_eq!(&data[13..], &lost.bytes[4..]);
+    assert_eq!(&data[13..], *frames);
     host.receive_reliable(b, &data);
     host.receive_reliable(b, &donor.pop_reliable(a).unwrap());
     let updates: Vec<_> = host.drain_updates().collect();
@@ -213,7 +236,16 @@ fn timer_releases_a_held_receipt_only_after_decoding() {
     nb.apply(next.assignments.unwrap());
     let mut held = false;
     while let Some(packet) = nb.pop_datagram() {
-        if packet.bytes.starts_with(&[2, 0, 1, 1]) {
+        if inspect(&packet.bytes, 2).iter().any(|s| {
+            matches!(
+                s,
+                Section::Run {
+                    kind: Kind::Primary(1),
+                    start: 1,
+                    ..
+                }
+            )
+        }) {
             na.receive_datagram(Duration::ZERO, b, &packet.bytes);
             held = true;
         }
@@ -262,7 +294,18 @@ fn a_malformed_suffix_cannot_ack_or_poison_the_valid_retry() {
         .unwrap();
     nb.apply(issued.assignments.unwrap());
     let valid = std::iter::from_fn(|| nb.pop_datagram())
-        .find(|p| p.bytes.starts_with(&[2, 0, 0, 1]))
+        .find(|p| {
+            inspect(&p.bytes, 2).iter().any(|s| {
+                matches!(
+                    s,
+                    Section::Run {
+                        kind: Kind::Primary(1),
+                        start: 0,
+                        ..
+                    }
+                )
+            })
+        })
         .unwrap();
     let mut broken = valid.bytes.clone();
     broken.pop();

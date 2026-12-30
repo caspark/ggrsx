@@ -46,9 +46,9 @@ def limit : Run Unit := do
     send 7 s 2 start endTick 0
     deliver 0 7
     drain 7 (← inputs 7 s start endTick)
-  for endTick in [129,257,385] do
-    observe "udp:7" s!"0:2:a{endTick}"
-    act "drop:7:0"
+    if endTick < s.applied then
+      observe "udp:7" s!"0:2:a1/{endTick}"
+      act "drop:7:0"
   ack 7 0 2 s.applied
   observe "link:0:7" "0:511:511:256:0:0"
   events 0

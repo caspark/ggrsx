@@ -15,6 +15,10 @@ pub(crate) const RECORD: usize = 32;
 pub(crate) const INTERVAL: usize = 48;
 const SUM: usize = 32;
 
+// Limit the work from a single ordered delivery, even for tiny inputs.
+pub(crate) const HISTORY_BYTES: usize = 2048;
+pub(crate) const HISTORY_PARTS: usize = 32;
+
 struct Entry {
     frame: Arc<[u8]>,
     raw: Vec<u8>,
@@ -242,31 +246,63 @@ impl Cursor {
             return Ok(Some(Message::Closed(period, end).bytes()));
         }
 
-        if self.pending.is_empty() {
-            let next = self.until.checked_add(1).map_err(|_| ())?;
-            self.pending
-                .push(Message::Through(next, archive.sums.get(&next).copied()));
-            for &(p, end) in archive.periods.values() {
-                if end == Some(self.until) {
-                    self.pending.push(Message::Gone(p.key, self.until));
+        // Pack already available rows across tick boundaries. Never wait
+        // to fill a message. Large records travel alone at their usual limit.
+        let mut packet = Message::History.bytes();
+        let header = packet.len();
+        let mut left = crate::wire::MAX_DECODED;
+        let mut count = 0;
+        while count < HISTORY_PARTS && (!self.pending.is_empty() || self.until < target) {
+            if self.pending.is_empty() {
+                let next = self.until.checked_add(1).map_err(|_| ())?;
+                self.pending
+                    .push(Message::Through(next, archive.sums.get(&next).copied()));
+                for &(p, end) in archive.periods.values() {
+                    if end == Some(self.until) {
+                        self.pending.push(Message::Gone(p.key, self.until));
+                    }
+                    if p.key != authority
+                        && p.first <= self.until
+                        && end.is_none_or(|e| self.until < e)
+                    {
+                        self.pending.push(Message::Past(p.key, self.until));
+                    }
                 }
-                if p.key != authority && p.first <= self.until && end.is_none_or(|e| self.until < e)
-                {
-                    self.pending.push(Message::Past(p.key, self.until));
+                // A zero-lead decision can introduce another input on this tick.
+                self.pending.push(Message::Past(authority, self.until));
+            }
+            let message = self.pending.last().ok_or(())?;
+            let mut bytes = message.bytes();
+            let entry = match *message {
+                Message::Past(key, tick) => Some(archive.records.get(&(tick, key)).ok_or(())?),
+                _ => None,
+            };
+            let size = bytes.len() + entry.map_or(0, |e| e.frame.len());
+            let expanded = entry.map_or(0, |e| e.raw.len());
+            let fits = packet.len() + size <= HISTORY_BYTES && expanded <= left;
+            if !fits && count > 0 {
+                break;
+            }
+            if let Message::Through(next, _) = message {
+                self.until = *next;
+            }
+            self.pending.pop();
+            if !fits {
+                if let Some(e) = entry {
+                    bytes.extend_from_slice(&e.frame);
                 }
+                return Ok(Some(bytes));
             }
-            // A zero-lead decision can introduce another input on this tick.
-            self.pending.push(Message::Past(authority, self.until));
-        }
-        let message = self.pending.pop().ok_or(())?;
-        let mut bytes = message.bytes();
-        match message {
-            Message::Past(key, tick) => {
-                bytes.extend_from_slice(&archive.records.get(&(tick, key)).ok_or(())?.frame)
+            packet.extend_from_slice(&bytes);
+            if let Some(e) = entry {
+                packet.extend_from_slice(&e.frame);
             }
-            Message::Through(next, _) => self.until = next,
-            _ => {}
+            left -= expanded;
+            count += 1;
         }
-        Ok(Some(bytes))
+        if count == 1 {
+            packet.drain(..header);
+        }
+        Ok(Some(packet))
     }
 }

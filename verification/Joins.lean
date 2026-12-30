@@ -43,4 +43,13 @@ def main (args : List String) : IO Unit := do
       [.won,.stop,.report,.receive,.commit,.release,.packet] 1)
     run out "connected-expiry" [0,1] connectedExpiry
     run out "original-donor" [0,1] originalDonor
+    for copyFirst in [false,true] do
+      run out s!"notice-copy-first-{copyFirst}" [0,1] (noticeRace copyFirst)
+    run out "marker-donation" [0,1] markerDonation
+    run out "held-before-won" [0,1] (heldDonor .beforeWon)
+    run out "held-after-won" [0,1] (heldDonor .afterWon)
+    run out "held-after-stop" [0,1] (heldDonor .afterStop)
+    run out "future-unstarted" [0] (futureSource .none)
+    run out "future-before-echo" [0] (futureSource .beforeEcho)
+    run out "future-after-echo" [0] (futureSource .afterEcho)
   IO.println "Checked admission schedules"

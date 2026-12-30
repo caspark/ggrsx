@@ -53,6 +53,7 @@ impl Player {
 pub struct Scenario {
     pub seed: u64,
     pub players: Vec<Player>,
+    pub shortcuts: [[bool; 4]; 4],
     pub interval: u32,
     pub losses: Vec<(u64, usize)>,
     pub target: usize,
@@ -85,6 +86,7 @@ impl Scenario {
         Self {
             seed,
             players,
+            shortcuts: [[true; 4]; 4],
             interval: 4,
             losses: vec![],
             target: 64,
@@ -153,6 +155,13 @@ impl Scenario {
             p.worker_ms = tc.draw_named("worker ms", gs::integers::<u64>().max_value(45));
         }
         if count >= 3 {
+            for (source, row) in scenario.shortcuts[..count].iter_mut().enumerate().skip(1) {
+                for (dest, enabled) in row[..count].iter_mut().enumerate().skip(1) {
+                    if source != dest {
+                        *enabled = tc.draw_named("one-way shortcut", gs::booleans());
+                    }
+                }
+            }
             scenario.changes = tc.draw_named(
                 "delay changes",
                 gs::vecs(gs::integers::<u8>().max_value(limit as u8))
