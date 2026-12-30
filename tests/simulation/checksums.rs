@@ -648,8 +648,9 @@ fn an_empty_attempt_can_flush_older_progress_without_repeating_reports() {
     nb.handle_timeout(Duration::ZERO);
     let mut probed = false;
     while let Some(packet) = nb.pop_datagram() {
-        if packet.bytes[0] == 2 {
-            let (_, _, tip): (u32, Duration, Tick) = postcard::from_bytes(&packet.bytes).unwrap();
+        if packet.bytes.starts_with(&[2, 2]) {
+            let (_, _, _, tip): (u64, u32, Duration, Tick) =
+                postcard::from_bytes(&packet.bytes).unwrap();
             assert_eq!(tip, Tick(0));
             probed = true;
         }
@@ -672,7 +673,7 @@ fn an_empty_attempt_can_flush_older_progress_without_repeating_reports() {
     // slots. B replies from the newly applied completed tip, not assignment 5.
     na.handle_timeout(Duration::ZERO);
     let ping = std::iter::from_fn(|| na.pop_datagram())
-        .find(|p| p.bytes[0] == 2)
+        .find(|p| p.bytes.starts_with(&[2, 2]))
         .unwrap();
     assert!(nb.receive_datagram(Duration::from_millis(10), a, &ping.bytes));
     let pong = nb.pop_datagram().unwrap();

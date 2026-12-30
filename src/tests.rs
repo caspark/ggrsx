@@ -48,6 +48,7 @@ fn valid_limits_and_roster(tc: TestCase) {
     let distance = tc.draw(gs::integers::<u16>());
     let verify = tc.draw(gs::booleans());
     let options = Options {
+        joining: None,
         max_prediction: tc.draw(gs::integers::<u32>().max_value(128)),
         sync_test: NonZeroU16::new(distance).map_or(SyncTest::Disabled, |distance| {
             SyncTest::Replay { distance, verify }
@@ -73,6 +74,7 @@ fn valid_limits_and_roster(tc: TestCase) {
             } => {
                 assert!(target_bytes < 64 || target_bytes > max_bytes || max_bytes > 65535);
             }
+            SessionCreationError::InvalidJoinLimits => panic!("offline play needs no archive"),
             SessionCreationError::UnknownAuthority(_) => panic!("missing local authority"),
             SessionCreationError::DuplicateClient(id) => {
                 panic!("unexpected duplicate {id:?} in an offline session")

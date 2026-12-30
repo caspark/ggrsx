@@ -4,6 +4,8 @@ use crate::{
     AdvanceError, ClientId, ClientInput, Desync, Input, InvalidInputDelay, MembershipChange,
     Network, NetworkUpdate, Options, SessionCreationError, SessionFailure, SimulationBatch,
     SimulationStep, Tick, TickExhausted, TickInputs,
+    admission::{Key, Period, Slot},
+    network::Fact,
     wire::{Encoder, Record},
 };
 use std::collections::BTreeMap;
@@ -22,6 +24,7 @@ pub(crate) enum Submission {
     },
     Progress {
         next: Tick,
+        confirmed: Tick,
         checksums: Vec<(Tick, u128)>,
     },
 }
@@ -42,14 +45,20 @@ struct Sender {
     encoder: Encoder,
     /// Highest completed tip already sent to networking.
     reported: Tick,
+    /// Last exportable snapshot reported with completed progress.
+    confirmed: Tick,
+    /// Report a verified restore even if the first attempt cannot advance.
+    restored: bool,
+    /// The authority also needs the original bytes for future decoder bases.
+    archive: bool,
     /// We have gathered checksums through this settled snapshot, even if
     /// the game deliberately replays those same inputs again.
     gathered: Tick,
     checksums: Vec<(Tick, u128)>,
 }
 
-#[derive(Default)]
 struct Stream<I> {
+    period: Period,
     actual: BTreeMap<Tick, I>,
     until: Tick,
     ended: bool,
@@ -57,6 +66,26 @@ struct Stream<I> {
 }
 
 impl<I: Input> Stream<I> {
+    fn new(period: Period, seed: Tick) -> Self {
+        // Defaults participate in prediction and replay but never in XOR.
+        let actual = period
+            .join
+            .ticks_until(period.first)
+            .map(|t| (t, I::default()))
+            .collect();
+        Self {
+            period,
+            actual,
+            until: period.first.max(seed),
+            ended: false,
+            prediction: None,
+        }
+    }
+
+    fn contains(&self, tick: Tick) -> bool {
+        self.period.join <= tick && (!self.ended || tick < self.until)
+    }
+
     fn at(&mut self, tick: Tick) -> Option<I> {
         if tick < self.until {
             return self.actual.get(&tick).cloned();
@@ -75,9 +104,17 @@ impl<I: Input> Stream<I> {
 /// Own this alongside your simulation. It schedules inputs and decides which
 /// snapshots to restore. The game owns those snapshots and all simulation work.
 pub struct Rollback<I> {
-    local: ClientId,
+    local: Key,
     options: Options,
-    streams: BTreeMap<ClientId, Stream<I>>,
+    streams: BTreeMap<Key, Stream<I>>,
+    /// No restore or verification replay may reach behind this snapshot.
+    seed: Tick,
+    /// While learning, even known defaults wait for complete history.
+    historical: Option<Tick>,
+    /// The next nonempty group of authority assignments resolves this offer.
+    slot: Option<Slot>,
+    /// Earliest membership correction, even if all controls compare equal.
+    changed: Option<Tick>,
     sender: Option<Sender>,
     failure: Option<SessionFailure>,
     target: u32,
@@ -102,42 +139,65 @@ impl<I: Input> Rollback<I> {
         options: Options,
     ) -> Result<(Self, Network<I>), SessionCreationError> {
         let mut rollback = Self::offline(local, options)?;
+        let mut roster = std::collections::BTreeSet::from([local]);
         for id in remotes {
-            if rollback.streams.insert(id, Stream::default()).is_some() {
+            if !roster.insert(id) {
                 return Err(SessionCreationError::DuplicateClient(id));
             }
         }
-        if !rollback.streams.contains_key(&authority) {
+        if !roster.contains(&authority) {
             return Err(SessionCreationError::UnknownAuthority(authority));
         }
+        if options.joining.is_some_and(|limits| {
+            limits.clients < roster.len() || limits.ticks == 0 || limits.bytes == 0
+        }) {
+            return Err(SessionCreationError::InvalidJoinLimits);
+        }
 
-        rollback.sender = Some(Sender::default());
-        let network = Network::new(local, authority, rollback.streams.keys().copied(), options);
+        // Derive the same initial generation at both ends without a handshake.
+        rollback.streams.clear();
+        for (index, id) in roster.into_iter().enumerate() {
+            let key = Key {
+                id,
+                serial: index as u64 + 1,
+            };
+            if id == local {
+                rollback.local = key;
+            }
+            rollback
+                .streams
+                .insert(key, Stream::new(Period::initial(key), Tick::ZERO));
+        }
+        rollback.sender = Some(Sender {
+            archive: local == authority && options.joining.is_some(),
+            ..Sender::default()
+        });
+        let network = Network::new(
+            rollback.local,
+            authority,
+            rollback.streams.keys().copied(),
+            options,
+        );
         Ok((rollback, network))
     }
 
     /// Start a local game. Offline play skips encoding; pass an empty array
     /// of updates on every advance and skip the progress handoff.
     pub fn offline(local: ClientId, options: Options) -> Result<Self, SessionCreationError> {
-        if options.max_prediction > 127 {
-            return Err(SessionCreationError::PredictionWindowTooLarge(
-                options.max_prediction,
-            ));
-        }
-        if options.target_bytes < 64
-            || options.target_bytes > options.max_bytes
-            || options.max_bytes > 65535
-        {
-            return Err(SessionCreationError::InvalidPacketLimits {
-                target_bytes: options.target_bytes,
-                max_bytes: options.max_bytes,
-            });
-        }
+        options.validate()?;
 
+        let local = Key {
+            id: local,
+            serial: 1,
+        };
         Ok(Self {
             local,
             options,
-            streams: BTreeMap::from([(local, Stream::default())]),
+            seed: Tick::ZERO,
+            historical: None,
+            changed: None,
+            slot: None,
+            streams: BTreeMap::from([(local, Stream::new(Period::initial(local), Tick::ZERO))]),
             sender: None,
             failure: None,
             target: 0,
@@ -149,6 +209,43 @@ impl<I: Input> Rollback<I> {
             checksums: BTreeMap::new(),
             requested: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn restored(
+        local: Key,
+        options: Options,
+        seed: Tick,
+        prefix: u8,
+        periods: impl Iterator<Item = Period>,
+    ) -> Self {
+        let mut session = Self::offline(local.id, options).expect("join checked options");
+        session.local = local;
+        session.seed = seed;
+        session.next = seed;
+        session.settled = seed;
+        session.historical = Some(seed);
+        session.streams = periods.map(|p| (p.key, Stream::new(p, seed))).collect();
+        session.target = prefix.into();
+        session.delay = session.target;
+        session.sender = Some(Sender {
+            restored: true,
+            gathered: seed,
+            ..Sender::default()
+        });
+        session
+    }
+
+    /// A newcomer can run extra attempts up to its first participating tick.
+    /// Never play effects from the catch-up interval, even on later replays.
+    pub fn catching_up(&self) -> bool {
+        self.local_start().is_none_or(|tick| self.next < tick)
+    }
+
+    /// First local input tick, once the announcement has arrived. Initial
+    /// clients participate from tick zero. An older interval with the same
+    /// ID belongs to remote history.
+    pub fn local_start(&self) -> Option<Tick> {
+        self.streams.get(&self.local).map(|s| s.period.join)
     }
 
     /// This is the next new input tick the game will simulate. If a worker is
@@ -166,6 +263,7 @@ impl<I: Input> Rollback<I> {
             .values()
             .filter(|s| !s.ended)
             .map(|s| s.until)
+            .chain(self.historical)
             .min()
             .unwrap_or(self.next)
     }
@@ -176,6 +274,7 @@ impl<I: Input> Rollback<I> {
     pub fn confirmed_until(&self) -> Tick {
         self.settled
             .min(self.next.history_start(self.options.sync_test.distance()))
+            .max(self.seed)
     }
 
     /// The settings chosen at construction. Use [`Self::effective_input_delay`]
@@ -204,16 +303,17 @@ impl<I: Input> Rollback<I> {
     /// has already discarded the input. It keeps the last `rollback_window()`
     /// ticks, with a minimum of one, and all assigned future inputs.
     pub fn local_input(&self, tick: Tick) -> Option<&I> {
-        self.streams[&self.local].actual.get(&tick)
+        self.streams.get(&self.local)?.actual.get(&tick)
     }
 
     /// Borrow the local inputs the session still holds, starting at `since`
     /// if available. They arrive in tick order and include controls already
     /// assigned to future ticks.
     pub fn local_inputs_since(&self, since: Tick) -> impl Iterator<Item = (Tick, &I)> {
-        self.streams[&self.local]
-            .actual
-            .range(since..)
+        self.streams
+            .get(&self.local)
+            .into_iter()
+            .flat_map(move |stream| stream.actual.range(since..))
             .map(|(&tick, input)| (tick, input))
     }
 
@@ -233,6 +333,10 @@ impl<I: Input> Rollback<I> {
     /// Request a delay of 0 to 127 ticks. Before the first sample, the new
     /// delay takes effect immediately. Later requests apply to the next fresh
     /// sample. Retrying a stalled tick does not count as a new sample.
+    /// A newcomer honors any defaults already announced. For example, with
+    /// three defaults and target five it sends two more defaults before the
+    /// first sample. Target one still starts at delay three; reductions can
+    /// begin with the following sample.
     ///
     /// An increase fills the gap with real inputs using [`Input::pad`]. A
     /// reduction skips one fresh sample at a time, only when [`Input::can_skip`]
@@ -244,8 +348,14 @@ impl<I: Input> Rollback<I> {
         }
 
         self.target = ticks;
-        if self.streams[&self.local].until == Tick(0) {
-            self.delay = ticks;
+        if self
+            .streams
+            .get(&self.local)
+            .is_none_or(|s| s.until == s.period.first)
+        {
+            self.delay = self.streams.get(&self.local).map_or(ticks, |s| {
+                ticks.max((s.period.first - s.period.join) as u32)
+            });
         }
         Ok(())
     }
@@ -289,8 +399,8 @@ impl<I: Input> Rollback<I> {
             .filter(|&original| original != value)
             .map(|original| Desync {
                 tick,
-                first: (self.local, original),
-                second: (self.local, value),
+                first: (self.local.id, original),
+                second: (self.local.id, value),
             })
     }
 
@@ -338,16 +448,24 @@ impl<I: Input> Rollback<I> {
             return Err(AdvanceError::SessionFailed(cause));
         }
         self.gather_checksums()?;
+        let confirmed = self.confirmed_until();
         let Some(sender) = &mut self.sender else {
             return Ok(None);
         };
-        if sender.reported == self.next && sender.checksums.is_empty() {
+        if !sender.restored
+            && sender.reported == self.next
+            && sender.confirmed == confirmed
+            && sender.checksums.is_empty()
+        {
             return Ok(None);
         }
 
+        sender.restored = false;
+        sender.confirmed = confirmed;
         sender.reported = self.next;
         Ok(Some(LocalUpdate(Submission::Progress {
             next: self.next,
+            confirmed,
             checksums: std::mem::take(&mut sender.checksums),
         })))
     }
@@ -355,7 +473,10 @@ impl<I: Input> Rollback<I> {
     fn sample(&mut self, input: I) -> Result<Option<LocalUpdate>, SessionFailure> {
         let local = self.streams.get_mut(&self.local).unwrap();
         let previous = local.actual.last_key_value().map(|(_, v)| v);
-        if self.target < self.delay && previous.is_some_and(|prev| input.can_skip(prev)) {
+        if local.until != local.period.first
+            && self.target < self.delay
+            && previous.is_some_and(|prev| input.can_skip(prev))
+        {
             self.delay -= 1;
             return Ok(None);
         }
@@ -368,7 +489,13 @@ impl<I: Input> Rollback<I> {
         let until = assigned
             .checked_add(1)
             .map_err(|TickExhausted| SessionFailure::TickExhausted)?;
-        let pad = (assigned > local.until).then(|| previous.map(Input::pad).unwrap_or_default());
+        let pad = (assigned > local.until).then(|| {
+            if local.until == local.period.first {
+                I::default()
+            } else {
+                previous.map(Input::pad).unwrap_or_default()
+            }
+        });
         let padding = local
             .until
             .ticks_until(assigned)
@@ -377,10 +504,22 @@ impl<I: Input> Rollback<I> {
 
         // A padding record is just as authoritative as the sample. Validate
         // the whole run before accepting any part of it.
+        let start = local.until;
+        let marker = self
+            .slot
+            .take()
+            .filter(|s| start <= s.latest)
+            .map(|s| s.marker);
         let assignments = if let Some(sender) = &mut self.sender {
             Some(LocalUpdate(Submission::Assignments {
                 start: local.until,
-                records: sender.encoder.prepare(&additions, self.options.max_bytes)?,
+                records: sender.encoder.prepare(
+                    &additions,
+                    self.options.max_bytes,
+                    self.options.joining.is_some(),
+                    sender.archive,
+                    marker,
+                )?,
             }))
         } else {
             None
@@ -389,21 +528,41 @@ impl<I: Input> Rollback<I> {
         local.actual.extend(additions);
         local.until = until;
         self.delay = delay;
+        if let Some(marker) = marker {
+            self.install(marker.period(start).ok_or(SessionFailure::TickExhausted)?)?;
+        }
         Ok(assignments)
     }
 
     fn inputs(&mut self, tick: Tick) -> Option<TickInputs<I>> {
         let mut clients = Vec::with_capacity(self.streams.len());
         let mut membership_changes = Vec::new();
-        for (&client, stream) in &mut self.streams {
-            if stream.ended && stream.until == tick {
-                membership_changes.push(MembershipChange::Left(client));
-            }
-            if stream.ended && tick >= stream.until {
+        for (&key, stream) in &mut self.streams {
+            if stream.ended
+                && stream.until == stream.period.join
+                && stream.period.announced.is_some()
+            {
                 continue;
             }
+            if stream.ended && stream.until == tick {
+                membership_changes.push(MembershipChange::Left(key.id));
+            }
+            if !stream.contains(tick) {
+                continue;
+            }
+            if stream.period.announced.is_some() && tick == stream.period.join {
+                membership_changes.push(MembershipChange::Joined(key.id));
+            }
+            // A rejoin announcement can beat the previous end over the mesh.
+            // That old open stream still prevents confirmation across its gap.
+            if clients
+                .last()
+                .is_some_and(|v: &ClientInput<I>| v.client == key.id)
+            {
+                clients.pop();
+            }
             clients.push(ClientInput {
-                client,
+                client: key.id,
                 input: stream.at(tick)?,
             });
         }
@@ -416,55 +575,109 @@ impl<I: Input> Rollback<I> {
     fn earliest_correction(&self) -> Option<Tick> {
         // If we predicted ticks 8 and 9 and only tick 8 arrived, compare
         // tick 8. A new guess for tick 9 is not evidence that we got it wrong.
-        self.history.range(self.settled..).find_map(|(&tick, old)| {
+        let mismatch = self.history.range(self.settled..).find_map(|(&tick, old)| {
             old.clients
                 .iter()
                 .any(|v| {
-                    let s = &self.streams[&v.client];
-                    s.ended && tick >= s.until
-                        || s.actual.get(&tick).is_some_and(|actual| actual != &v.input)
+                    self.streams
+                        .range(
+                            Key {
+                                id: v.client,
+                                serial: 0,
+                            }..=Key {
+                                id: v.client,
+                                serial: u64::MAX,
+                            },
+                        )
+                        .rev()
+                        .find(|(_, s)| s.contains(tick))
+                        .is_none_or(|(_, s)| {
+                            s.actual.get(&tick).is_some_and(|actual| actual != &v.input)
+                        })
                 })
                 .then_some(tick)
-        })
+        });
+        mismatch.into_iter().chain(self.changed).min()
     }
 
     /// Whether the latest incorporated view needs another input or a final
     /// stream end from this peer to run the next tick. Compare `next_tick()`
     /// before and after an attempt to tell whether it actually stalled.
     pub fn waiting_for_input(&self, client: ClientId) -> bool {
-        client != self.local
-            && self.streams.get(&client).is_some_and(|stream| {
-                !stream.ended && self.next - stream.until >= i64::from(self.options.max_prediction)
-            })
+        self.streams.iter().any(|(&key, stream)| {
+            key.id == client
+                && key != self.local
+                && !stream.ended
+                && self.next - stream.until >= i64::from(self.options.max_prediction)
+        })
+    }
+
+    fn changed_at(&mut self, tick: Tick) -> Result<(), SessionFailure> {
+        if tick < self.settled {
+            return Err(SessionFailure::HistoryUnavailable(tick));
+        }
+        if tick < self.next {
+            self.changed = Some(self.changed.map_or(tick, |t| t.min(tick)));
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, period: Period) -> Result<(), SessionFailure> {
+        self.changed_at(period.announced.ok_or(SessionFailure::InvalidHandoff)?)?;
+        if period.key == self.local {
+            self.delay = self.target.max((period.first - period.join) as u32);
+        }
+        if self
+            .streams
+            .insert(period.key, Stream::new(period, self.seed))
+            .is_some()
+        {
+            return Err(SessionFailure::InvalidHandoff);
+        }
+        Ok(())
     }
 
     fn incorporate(&mut self, update: NetworkUpdate<I>) -> Result<(), SessionFailure> {
-        let client = match &update {
-            NetworkUpdate::Inputs { client, .. } | NetworkUpdate::Left { client, .. } => *client,
-        };
-        let stream = self
-            .streams
-            .get_mut(&client)
-            .ok_or(SessionFailure::InvalidHandoff)?;
-        if client == self.local || stream.ended {
-            return Err(SessionFailure::InvalidHandoff);
-        }
-
-        match update {
-            NetworkUpdate::Inputs { start, values, .. }
-                if start == stream.until && !values.is_empty() =>
-            {
-                let count =
-                    u32::try_from(values.len()).map_err(|_| SessionFailure::InvalidHandoff)?;
-                let end = start
-                    .checked_add(count)
-                    .map_err(|_| SessionFailure::InvalidHandoff)?;
+        let invalid = SessionFailure::InvalidHandoff;
+        match update.0 {
+            Fact::Inputs {
+                key,
+                start,
+                values,
+                decisions,
+            } => {
+                let stream = self.streams.get_mut(&key).ok_or(invalid)?;
+                if key == self.local || stream.ended || start != stream.until || values.is_empty() {
+                    return Err(invalid);
+                }
+                let count = u32::try_from(values.len()).map_err(|_| invalid)?;
+                let end = start.checked_add(count).map_err(|_| invalid)?;
                 stream.actual.extend(start.ticks_until(end).zip(values));
                 stream.until = end;
                 stream.prediction = None;
+                for period in decisions {
+                    self.install(period)?;
+                }
             }
-            NetworkUpdate::Left { end, .. } if end == stream.until => stream.ended = true,
-            _ => return Err(SessionFailure::InvalidHandoff),
+            Fact::Left { key, end } => {
+                let stream = self.streams.get_mut(&key).ok_or(invalid)?;
+                if key == self.local || stream.ended || end != stream.until {
+                    return Err(invalid);
+                }
+                stream.ended = true;
+                self.changed_at(end)?;
+            }
+            Fact::Admitted(slot) => {
+                if self
+                    .slot
+                    .is_some_and(|s| self.streams[&self.local].until <= s.latest)
+                {
+                    return Err(invalid);
+                }
+                self.slot = Some(slot);
+            }
+            Fact::Through(tick) => self.historical = Some(tick),
+            Fact::Live => self.historical = None,
         }
         Ok(())
     }
@@ -495,9 +708,10 @@ impl<I: Input> Rollback<I> {
         let oldest = self.next.history_start(self.rollback_window() as u32);
         self.checksums.retain(|&tick, _| tick > oldest);
 
-        let assignments = if self.sampled {
+        let assignments = if self.sampled || self.catching_up() {
             None
         } else {
+            self.sampled = true;
             self.sample(collect()).map_err(|cause| self.fail(cause))?
         };
         let batch = self.batch().map_err(|cause| self.fail(cause))?;
@@ -507,8 +721,13 @@ impl<I: Input> Rollback<I> {
     fn batch(&mut self) -> Result<Option<SimulationBatch<I>>, SessionFailure> {
         let known = self.inputs_known_until();
         let correction = self.earliest_correction();
-        let advance = self.next - known < i64::from(self.options.max_prediction);
-        self.sampled = !advance;
+        self.changed = None;
+        let advance = if self.historical.is_some() || self.local_start().is_none() {
+            self.next < known
+        } else {
+            self.next - known < i64::from(self.options.max_prediction)
+        };
+        self.sampled &= !advance;
         if !advance && correction.is_none() {
             self.settled = self.next.min(known);
             return Ok(None);
@@ -519,7 +738,9 @@ impl<I: Input> Rollback<I> {
             .checked_add(u32::from(advance))
             .map_err(|_| SessionFailure::TickExhausted)?;
         let unchanged = correction.unwrap_or(self.next);
-        let start = unchanged.min(self.next.history_start(self.options.sync_test.distance()));
+        let start = unchanged
+            .min(self.next.history_start(self.options.sync_test.distance()))
+            .max(self.seed);
 
         let mut steps = Vec::with_capacity(start.ticks_until(end).len());
 
@@ -547,6 +768,7 @@ impl<I: Input> Rollback<I> {
 
         let oldest = end.history_start(self.rollback_window().max(1) as u32);
         self.history.retain(|&t, _| t >= oldest);
+        self.streams.retain(|_, s| !s.ended || s.until >= oldest);
         for stream in self.streams.values_mut() {
             stream
                 .actual

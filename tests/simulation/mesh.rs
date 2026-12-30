@@ -84,16 +84,17 @@ impl Node {
     fn check_updates(&mut self, due: u64, reference: &Reference) {
         let mut updates = Vec::new();
         for update in self.net.drain_updates() {
-            match &update {
-                NetworkUpdate::Inputs {
+            assert!(update.activations().next().is_none());
+            match update.view() {
+                ggrsx::Update::Inputs {
                     client,
                     start,
                     values,
                 } => {
-                    let i = index(*client);
+                    let i = index(client);
                     let stream = &mut self.produced[i];
                     assert!(!stream.closed && !values.is_empty());
-                    assert_eq!(*start, Tick(stream.until));
+                    assert_eq!(start, Tick(stream.until));
                     let first = stream.until as usize;
                     assert_eq!(
                         values,
@@ -101,12 +102,13 @@ impl Node {
                     );
                     stream.until += values.len() as u32;
                 }
-                NetworkUpdate::Left { client, end } => {
-                    let i = index(*client);
+                ggrsx::Update::Left { client, end } => {
+                    let i = index(client);
                     assert!(!self.produced[i].closed);
                     assert_eq!(self.produced[i].until, end.0);
                     self.produced[i].closed = true;
                 }
+                other => panic!("unexpected admission {other:?}"),
             }
             updates.push(update);
         }
@@ -309,6 +311,7 @@ impl Mesh {
     }
 
     pub fn packets(&mut self, id: usize) -> Vec<Packet> {
+        let count = self.nodes.len();
         let mut packets = Vec::new();
         let node = &mut self.nodes[id];
         while let Some(packet) = node.net.pop_datagram() {
@@ -316,7 +319,13 @@ impl Mesh {
             let dest = index(packet.destination);
             assert!(dest != id && node.sealed[dest].is_none());
             assert!(packet.bytes.len() <= self.settings.limit);
-            let message = Message::read(&packet.bytes, &mut self.originals[id]);
+            let generation = IDS[..count]
+                .iter()
+                .filter(|&&peer| peer <= IDS[id].max(IDS[dest]))
+                .count();
+            let (serial, body) = postcard::take_from_bytes::<usize>(&packet.bytes).unwrap();
+            assert_eq!(serial, generation);
+            let message = Message::read(body, &mut self.originals[id]);
             if let Some(ack) = message.receipt() {
                 assert!(ack <= node.incoming[dest].until);
             }

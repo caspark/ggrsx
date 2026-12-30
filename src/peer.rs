@@ -1,5 +1,6 @@
 use crate::{
     Tick,
+    admission::{Key, Period},
     wire::{self, LEAD},
 };
 use std::{collections::VecDeque, time::Duration};
@@ -28,8 +29,28 @@ pub struct NetworkStats {
     pub last_received: Option<Duration>,
     /// The first remote input we have not accepted yet.
     pub received_until: Tick,
-    /// The peer has acknowledged our inputs before this tick.
+    /// The first tick the peer needs us to send directly. The peer may
+    /// have replayed earlier ticks from history or obtained initial defaults.
+    pub send_from: Tick,
+    /// We have handed every record in `[send_from, sent_until)` to the transport.
+    pub sent_until: Tick,
+    /// The peer has acknowledged `[send_from, acked_until)`. Equality with
+    /// `send_from` does not indicate receipt of any direct data.
     pub acked_until: Tick,
+}
+
+/// A round owns a particular direct cut, even if the same two endpoints
+/// have already completed a probe on an earlier round.
+#[derive(Default)]
+pub(crate) struct Trial {
+    pub round: u64,
+    pub cut: Tick,
+    pub origin: Tick,
+    pub echo: bool,
+    pub probe_due: bool,
+    pub probed: bool,
+    pub future: bool,
+    pub voted: Option<Tick>,
 }
 
 /// Each remote machine has its own progress in both directions. For example,
@@ -38,6 +59,15 @@ pub struct NetworkStats {
 /// the session keeps the inputs it needs to replay earlier ticks separately.
 #[derive(Default)]
 pub(super) struct Peer {
+    pub serial: u64,
+    /// Until the authority announces a start, the decoder has no origin.
+    pub period: Option<Period>,
+    /// Keep the winning stamp to recognize packets already in flight.
+    pub trial: Option<Trial>,
+    /// Participation in recovery begins before participation in simulation.
+    pub committed: bool,
+    /// Use timing samples only after the peer reaches its start.
+    pub playing: bool,
     /// The peer has acknowledged all our inputs before this tick.
     pub acked: Tick,
     /// We handed the transport all our inputs before this tick, even if it later
@@ -45,6 +75,8 @@ pub(super) struct Peer {
     pub sent_until: Tick,
     /// The next send must include every input this peer still needs.
     pub pending_send: bool,
+    /// An interrupted send pass continues from the first record still owed.
+    pub sending: Option<std::ops::Range<Tick>>,
     /// `rx.until` is the first tick for which we still need this peer’s input.
     pub rx: wire::Receiver,
     /// When our clock reaches this deadline, we retry any unacknowledged inputs.
@@ -59,6 +91,29 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    pub fn initial(key: Key) -> Self {
+        Self {
+            serial: key.serial,
+            period: Some(Period::initial(key)),
+            committed: true,
+            playing: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn binding(&self) -> bool {
+        self.committed && self.period.is_some()
+    }
+
+    pub fn vote(&self, until: Tick) -> Option<Tick> {
+        let trial = self.trial.as_ref()?;
+        if self.acked > trial.origin || (trial.echo && trial.future && until == trial.origin) {
+            Some(self.acked.min(trial.cut.window_end(LEAD)))
+        } else {
+            None
+        }
+    }
+
     /// If we sent at tick 10 and heard back at tick 13, we estimate we were
     /// at tick 11.5 when the peer answered. If it reported tick 12, our lead
     /// was -0.5 ticks. We use the first estimate directly, then move 15% of

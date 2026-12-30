@@ -1,10 +1,10 @@
-//! Run two or three copies of this game on one machine. Each player controls one box.
-//! See examples/README.md for the launch commands.
+//! Run several copies on one machine. Each player controls one box.
+//! See examples/README.md for launch commands.
+mod channel;
 mod link;
+mod world;
 
-use ggrsx::{
-    ClientId, Event, Input, Network, Options, Rollback, SimulationBatch, Tick, TickInputs,
-};
+use ggrsx::{ClientId, Event, Input, JoinLimits, Network, Options, Rollback, Route, Tick};
 use link::Link;
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -13,8 +13,13 @@ use std::{
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
+use world::{Timeline, World};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const CLIENTS: usize = 8;
+
+const DELAY: u8 = 3;
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Controls {
@@ -51,91 +56,137 @@ fn controls(headless: bool, tick: Tick) -> Controls {
     }
 }
 
-// Integer movement and a fixed playfield keep the simulation independent of
-// window dimensions, rendering speed and which player owns this process.
-#[derive(Clone)]
-struct World(BTreeMap<ClientId, (i32, i32)>);
+struct Game {
+    rollback: Rollback<Controls>,
+    timeline: Timeline,
+    due: Instant,
+    stalled: bool,
+    // Start each silence warning's clock when this peer enters play.
+    watching: BTreeMap<ClientId, Duration>,
+}
 
-impl World {
-    fn initial(roster: &[ClientId]) -> Self {
-        Self(
-            roster
-                .iter()
-                .enumerate()
-                .map(|(i, &id)| (id, (100 + 200 * i as i32, 100)))
-                .collect(),
-        )
-    }
-
-    fn step(&mut self, inputs: TickInputs<Controls>) {
-        for ggrsx::MembershipChange::Left(id) in inputs.membership_changes {
-            self.0.remove(&id);
-        }
-
-        for entry in inputs.clients {
-            let (x, y) = self
-                .0
-                .get_mut(&entry.client)
-                .expect("each active client should have a box");
-            *x = (*x + i32::from(entry.input.x.clamp(-1, 1)) * 3).rem_euclid(640);
-            *y = (*y + i32::from(entry.input.y.clamp(-1, 1)) * 3).rem_euclid(440);
-        }
-    }
-
-    fn checksum(&self) -> u128 {
-        self.0.iter().fold(0u128, |h, (id, &(x, y))| {
-            h.wrapping_mul(31) ^ ((id.0 as u128) << 64) ^ ((x as u128) << 32) ^ y as u128
+impl Game {
+    fn new(mut rollback: Rollback<Controls>, world: World) -> Result<Self> {
+        rollback.set_target_input_delay(DELAY.into())?;
+        Ok(Self {
+            timeline: Timeline::new(rollback.next_tick(), world),
+            rollback,
+            due: Instant::now(),
+            stalled: false,
+            watching: BTreeMap::new(),
         })
     }
-}
 
-struct Timeline(BTreeMap<Tick, World>);
-
-impl Timeline {
-    fn execute(
+    fn advance(
         &mut self,
-        rollback: &mut Rollback<Controls>,
-        batch: SimulationBatch<Controls>,
-    ) -> Result<()> {
-        // If input 5 was wrong, start from snapshot 5 and replace snapshots
-        // 6 onward. The session may ask again for a checksum we calculated
-        // earlier because the correction can change every later result.
-        let mut world = self
-            .0
-            .get(&batch.start)
-            .ok_or("Missing rollback snapshot")?
-            .clone();
-
-        for step in batch.steps {
-            world.step(step.inputs);
-            if step.needs_checksum
-                && let Some(mismatch) =
-                    rollback.submit_checksum(step.snapshot_tick, world.checksum())
-            {
-                return Err(format!("Replay disagrees at snapshot {}", mismatch.tick).into());
+        network: &mut Network<Controls>,
+        link: &Link,
+        headless: bool,
+    ) -> Result<bool> {
+        // Poll sockets and render between bursts, even with a long backlog.
+        for _ in 0..16 {
+            let replay = self.rollback.catching_up();
+            if !replay && Instant::now() < self.due {
+                break;
             }
-            self.0.insert(step.snapshot_tick, world.clone());
+            let tip = self.rollback.next_tick();
+            let advance = self
+                .rollback
+                .advance_tick(network.drain_updates(), || controls(headless, tip))?;
+            if let Some(assignments) = advance.assignments {
+                network.apply(assignments);
+                if !playing(network)? {
+                    return Ok(false);
+                }
+                // Send fresh inputs before a potentially expensive correction,
+                // even when no new tick can run.
+                link.send_game(network)?;
+            }
+
+            if let Some(batch) = advance.batch {
+                self.timeline.execute(&mut self.rollback, batch)?;
+            }
+            if let Some(progress) = self.rollback.take_progress()? {
+                network.apply(progress);
+                if !playing(network)? {
+                    return Ok(false);
+                }
+            }
+            self.timeline.confirm(&self.rollback);
+
+            if replay && !self.rollback.catching_up() {
+                eprintln!("Playing from {}", self.rollback.local_start().unwrap());
+                // Start the local clock at participation. Time spent downloading
+                // and replaying never becomes a backlog of local controls.
+                self.due = Instant::now();
+                break;
+            }
+            if self.rollback.next_tick() == tip {
+                if !replay && !self.stalled {
+                    eprintln!("Stalled at {tip}");
+                    self.stalled = true;
+                }
+                self.due = Instant::now();
+                break;
+            }
+            if !replay {
+                self.stalled = false;
+                let lead = network.tick_advantage();
+                let slowdown = if lead >= 2. { lead / 60. } else { 0. };
+                self.due =
+                    (self.due + Duration::from_secs_f64((1. + slowdown) / 60.)).max(Instant::now());
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn draw(&mut self, local: ClientId, network: &Network<Controls>, now: Duration) {
+        if self.rollback.catching_up() {
+            waiting(&format!(
+                "Catching up at tick {}...",
+                self.rollback.next_tick()
+            ));
+            return;
         }
 
-        while self.0.len() > rollback.required_snapshot_count() {
-            self.0.pop_first();
+        self.watching
+            .retain(|&id, _| matches!(network.route(id), Some(Route::Playing | Route::Committed)));
+        let mut silent = None;
+        for (id, route) in network.routes() {
+            if route != Route::Preparing {
+                let since = *self.watching.entry(id).or_insert(now);
+                let contact = network
+                    .network_stats(id)
+                    .and_then(|stats| stats.last_received)
+                    .unwrap_or(since);
+                if now.saturating_sub(contact) >= Duration::from_secs(2) {
+                    silent = Some(id);
+                }
+            }
         }
-        Ok(())
-    }
-}
 
-fn draw(world: &World, local: ClientId, status: &str) {
-    clear_background(BLACK);
-    for (&id, &(x, y)) in &world.0 {
-        draw_rectangle(
-            x as f32,
-            y as f32,
-            24.,
-            24.,
-            if id == local { GREEN } else { BLUE },
-        );
+        clear_background(BLACK);
+        for (&id, &(x, y)) in &self.timeline.current().0 {
+            if id != local {
+                draw_rectangle(x as f32, y as f32, 24., 24., BLUE);
+            }
+        }
+        // Keep the local player visible when two boxes overlap.
+        if let Some(&(x, y)) = self.timeline.current().0.get(&local) {
+            draw_rectangle(x as f32, y as f32, 24., 24., GREEN);
+        }
+        let status = if let Some(peer) = silent {
+            format!("No gameplay packets from {} for at least 2 seconds", peer.0)
+        } else {
+            format!(
+                "WASD: move   L: leave   Tick {}   Confirmed {}",
+                self.rollback.next_tick(),
+                self.rollback.confirmed_until()
+            )
+        };
+        draw_text(&status, 16., 28., 22., WHITE);
     }
-    draw_text(status, 16., 28., 22., WHITE);
 }
 
 async fn finish_frame(headless: bool) {
@@ -153,6 +204,7 @@ fn playing(network: &mut Network<Controls>) -> Result<bool> {
             Event::Disconnected { client, reason } => {
                 eprintln!("Client {} disconnected: {reason:?}", client.0)
             }
+            Event::Cancelled => return Err("The host cancelled this join".into()),
             Event::Kicked => {
                 eprintln!("The host removed this client");
                 return Ok(false);
@@ -169,38 +221,54 @@ fn playing(network: &mut Network<Controls>) -> Result<bool> {
     Ok(true)
 }
 
+fn waiting(status: &str) {
+    clear_background(BLACK);
+    draw_text(status, 16., 32., 26., WHITE);
+}
+
 async fn play(mut link: Link, headless: bool) -> Result<()> {
-    eprintln!("Waiting on port {}", link.local.0);
+    eprintln!(
+        "Waiting on port {} for host {}",
+        link.local.0, link.authority.0
+    );
     link.connect(async || {
         if !headless {
-            clear_background(BLACK);
-            draw_text("Waiting for the other players...", 16., 32., 26., WHITE);
+            waiting("Connecting to the other players...");
         }
         finish_frame(headless).await;
     })
     .await?;
 
-    // Start the clock only after all players are ready.
     let options = Options {
         checksum_interval: std::num::NonZeroU32::new(60),
         max_bytes: link::MAX_GAME_BYTES,
+        joining: Some(JoinLimits {
+            clients: CLIENTS,
+            ticks: 3600,
+            bytes: 8 * 1024 * 1024,
+        }),
         ..Default::default()
     };
-    let (mut rollback, mut network) = Rollback::online(
-        link.local,
-        link.authority,
-        link.roster.iter().copied().filter(|&id| id != link.local),
-        options,
-    )?;
-    rollback.set_target_input_delay(3)?;
-    let mut timeline = Timeline(BTreeMap::from([(Tick(0), World::initial(&link.roster))]));
+    let (mut game, mut network) = if link.initial.is_empty() {
+        eprintln!("Connected, waiting for snapshot");
+        (None, Network::join(link.local, link.authority, options)?)
+    } else {
+        let (rollback, network) = Rollback::online(
+            link.local,
+            link.authority,
+            link.initial.iter().copied().filter(|&id| id != link.local),
+            options,
+        )?;
+        (
+            Some(Game::new(rollback, World::initial(&link.initial))?),
+            network,
+        )
+    };
     let origin = Instant::now();
-    let mut due = origin;
-    let mut next_report = Tick(120);
 
     loop {
         let now = origin.elapsed();
-        link.poll(now, &mut network)?;
+        link.poll(now, &mut network, game.is_none())?;
         network.handle_timeout(now);
         if !playing(&mut network)? {
             break;
@@ -211,91 +279,45 @@ async fn play(mut link: Link, headless: bool) -> Result<()> {
             playing(&mut network)?;
             break;
         }
-        if !headless
-            && link.local == link.authority
-            && is_key_pressed(KeyCode::K)
-            && let Some(&guest) = link
-                .roster
-                .iter()
-                .rev()
-                .find(|&&id| network.network_stats(id).is_some())
+        if link.local == link.authority
+            && let Some(host) = &game
         {
-            network.kick(guest)?;
+            link.admit(&mut network, &host.timeline)?;
+            if !headless && is_key_pressed(KeyCode::K) {
+                let guest = network
+                    .routes()
+                    .filter(|(_, route)| *route != Route::Preparing)
+                    .map(|(id, _)| id)
+                    .max();
+                if let Some(id) = guest {
+                    network.kick(id)?;
+                }
+            }
         }
         link.flush(&mut network);
         if !playing(&mut network)? {
             break;
         }
+        link.send_game(&mut network)?;
 
-        let tip = rollback.next_tick();
-        let tick_due = Instant::now() >= due;
-        let batch = if tick_due {
-            let ggrsx::Advance { assignments, batch } =
-                rollback.advance_tick(network.drain_updates(), || controls(headless, tip))?;
-            if let Some(assignments) = assignments {
-                network.apply(assignments);
-                if !playing(&mut network)? {
-                    break;
-                }
-            }
-            batch
-        } else {
-            None
-        };
-
-        // Flush probes and retries on every frame. Send fresh inputs before
-        // starting a potentially expensive replay, even on the first stall.
-        while let Some(packet) = network.pop_datagram() {
-            link.send_game(packet.destination, &packet.bytes)?;
+        // The world and ggrsx's decoder state can arrive in either order.
+        if let Some(tick) = network.snapshot_tick()
+            && let Some(bytes) = link.snapshot.take()
+        {
+            let world = World::decode(&bytes, tick, link.authority)?;
+            eprintln!("Restored {tick}: {:x}; catching up", world.checksum());
+            let rollback = network.start_replay(tick).ok_or("Cannot start replay")?;
+            game = Some(Game::new(rollback, world)?);
         }
-
-        if tick_due {
-            if let Some(batch) = batch {
-                timeline.execute(&mut rollback, batch)?;
+        if let Some(game) = &mut game {
+            if !game.advance(&mut network, &link, headless)? {
+                break;
             }
-            if let Some(progress) = rollback.take_progress()? {
-                network.apply(progress);
-                if !playing(&mut network)? {
-                    break;
-                }
+            if !headless {
+                game.draw(link.local, &network, now);
             }
-
-            // Only a new tick moves the clock forward. After a stall, start
-            // from the current time rather than rushing through missed ticks.
-            // If we are ahead of the other game, wait a little longer.
-            let lead = network.tick_advantage();
-            let slowdown = if lead >= 2. { lead / 60. } else { 0. };
-            due = if rollback.next_tick() > tip {
-                (due + Duration::from_secs_f64((1. + slowdown) / 60.)).max(Instant::now())
-            } else {
-                Instant::now()
-            };
-        }
-
-        let confirmed = rollback.confirmed_until();
-        if confirmed >= next_report {
-            if let Some(world) = timeline.0.get(&next_report) {
-                eprintln!("Confirmed {next_report}: {:x}", world.checksum());
-            }
-            next_report = next_report.checked_add(120)?;
-        }
-
-        if !headless {
-            let status = if let Some(peer) = link.roster.iter().find(|&&id| {
-                network.network_stats(id).is_some_and(|stats| {
-                    now.saturating_sub(stats.last_received.unwrap_or_default())
-                        >= Duration::from_secs(2)
-                })
-            }) {
-                format!("No gameplay packets from {} for at least 2 seconds", peer.0)
-            } else {
-                format!(
-                    "WASD: move   L: leave   Tick {}   Confirmed {}",
-                    rollback.next_tick(),
-                    confirmed
-                )
-            };
-            draw(&timeline.0[&rollback.next_tick()], link.local, &status);
+        } else if !headless {
+            waiting("Connected. Downloading world...");
         }
         finish_frame(headless).await;
     }
@@ -304,7 +326,6 @@ async fn play(mut link: Link, headless: bool) -> Result<()> {
     // write finishes, but do not hang on a peer that stopped reading.
     let deadline = Instant::now() + Duration::from_secs(2);
     while !link.flush(&mut network) && Instant::now() < deadline {
-        link.poll(origin.elapsed(), &mut network)?;
         finish_frame(headless).await;
     }
     Ok(())
@@ -324,16 +345,17 @@ async fn interactive(link: Link) {
 
 fn main() -> Result<()> {
     let mut headless = false;
-    let mut roster = Vec::new();
+    let mut join = false;
+    let mut ports = Vec::new();
     for arg in std::env::args().skip(1) {
-        if arg == "--headless" {
-            headless = true;
-        } else {
-            roster.push(ClientId(arg.parse::<u16>()?.into()));
+        match arg.as_str() {
+            "--headless" => headless = true,
+            "--join" if !join => join = true,
+            _ => ports.push(ClientId(arg.parse::<u16>()?.into())),
         }
     }
 
-    let link = Link::bind(roster)?;
+    let link = Link::bind(ports, join)?;
     if headless {
         // All headless waits sleep on this thread, so the game runs to
         // completion without a graphics event loop or async executor.

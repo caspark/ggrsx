@@ -2,7 +2,10 @@
 //! inputs. To recover an input, the receiver needs the bytes from the previous
 //! tick. For tick zero both sides start with an empty byte string.
 
-use crate::{ClientId, Input, SessionFailure, Tick};
+use crate::{
+    ClientId, Input, SessionFailure, Tick,
+    admission::{Marker, Period},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -14,7 +17,11 @@ pub const PACKET_RECORDS: u32 = 128;
 
 // A reliable recovery message carries the original compressed record and
 // identifies its source and tick. Leave room even for maximal IDs.
-pub const MAX_RECORD: usize = 65535 - (1 + 10 + 5);
+pub const MAX_RECORD: usize = 65535 - (1 + 20 + 5);
+// Maximum Postcard lengths: temporary round header, and marker escape +
+// stable ID + serial + two single-byte offsets.
+const ROUND: usize = 11;
+const MARKER: usize = 23;
 pub const MAX_DECODED: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -35,11 +42,18 @@ pub enum Header {
         tick: Tick,
         remote: Tick,
     },
+    Trial(u64),
+    Probe,
+    Echo,
 }
 
 impl Header {
-    pub fn bytes(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).expect("the header only contains values Postcard can encode")
+    pub fn bytes(&self, generation: u64, trial: Option<u64>) -> Vec<u8> {
+        if let Some(round) = trial {
+            postcard::to_allocvec(&(generation, Header::Trial(round), self)).unwrap()
+        } else {
+            postcard::to_allocvec(&(generation, self)).unwrap()
+        }
     }
 }
 
@@ -108,12 +122,21 @@ pub(super) struct InputTooLarge;
 /// us limit how much memory the receiver needs for a whole packet.
 #[derive(Debug)]
 pub struct Record {
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     decoded_len: usize,
+    pub marker: Option<Marker>,
+    pub raw: Option<Vec<u8>>,
 }
 
 impl Record {
-    pub fn new(tick: Tick, base: &[u8], input: &[u8], max: usize) -> Result<Self, InputTooLarge> {
+    pub fn new(
+        tick: Tick,
+        base: &[u8],
+        input: &[u8],
+        max: usize,
+        joining: bool,
+        marker: Option<Marker>,
+    ) -> Result<Self, InputTooLarge> {
         if input.len() > MAX_DECODED {
             return Err(InputTooLarge);
         }
@@ -127,16 +150,23 @@ impl Record {
             start: tick,
             ack: Tick(u32::MAX),
         }
-        .bytes();
-        if header.len() + bytes.len() + encoded.len() > max
-            || bytes.len() + encoded.len() > MAX_RECORD
+        .bytes(u64::MAX, None);
+        let reserve = if joining { ROUND + MARKER } else { 0 };
+        if header.len() + reserve + bytes.len() + encoded.len() > max
+            || bytes.len() + encoded.len() + if joining { MARKER } else { 0 } > MAX_RECORD
         {
             return Err(InputTooLarge);
         }
 
+        if let Some(marker) = marker {
+            // An encoded delta is never empty, even for a zero-byte input.
+            bytes = postcard::to_allocvec(&(0u8, marker, encoded.len() as u32)).unwrap();
+        }
         bytes.extend_from_slice(&encoded);
 
         Ok(Self {
+            marker,
+            raw: None,
             bytes,
             decoded_len: input.len(),
         })
@@ -154,14 +184,27 @@ impl Encoder {
         &mut self,
         values: &[(Tick, impl Serialize)],
         max: usize,
+        joining: bool,
+        archive: bool,
+        mut marker: Option<Marker>,
     ) -> Result<Vec<Record>, SessionFailure> {
         let mut last = None;
         let mut records = Vec::with_capacity(values.len());
         for (tick, value) in values {
             let bytes = postcard::to_allocvec(value)
                 .map_err(|_| SessionFailure::InputSerializationFailed)?;
-            let record = Record::new(*tick, last.as_deref().unwrap_or(&self.base), &bytes, max)
-                .map_err(|InputTooLarge| SessionFailure::InputTooLarge)?;
+            let mut record = Record::new(
+                *tick,
+                last.as_deref().unwrap_or(&self.base),
+                &bytes,
+                max,
+                joining,
+                marker.take(),
+            )
+            .map_err(|InputTooLarge| SessionFailure::InputTooLarge)?;
+            if archive {
+                record.raw = Some(bytes.clone());
+            }
             last = Some(bytes);
             records.push(record);
         }
@@ -181,37 +224,34 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn packets(
+    /// Build only the next packet requested by the transport. A paused
+    /// reader costs one cursor, not another copy of the entire sender tail.
+    pub fn packet(
         &self,
-        from: Tick,
+        range: std::ops::Range<Tick>,
         ack: Tick,
         target: usize,
-        mut send: impl FnMut(Tick, Vec<u8>),
-    ) {
-        let mut packet = Vec::new();
+        generation: u64,
+        trial: Option<u64>,
+    ) -> (Tick, Vec<u8>) {
+        let mut packet = Header::Inputs {
+            start: range.start,
+            ack,
+        }
+        .bytes(generation, trial);
         let mut expanded = 0;
-        let mut count = 0;
-        for (&start, record) in self.records.range(from..) {
-            if !packet.is_empty()
-                && (count == PACKET_RECORDS
+        for (&tick, record) in self.records.range(range.clone()) {
+            if tick != range.start
+                && (tick - range.start == i64::from(PACKET_RECORDS)
                     || packet.len() + record.bytes.len() > target
                     || expanded + record.decoded_len > MAX_DECODED)
             {
-                send(start, std::mem::take(&mut packet));
-                expanded = 0;
-                count = 0;
-            }
-            if packet.is_empty() {
-                packet = Header::Inputs { start, ack }.bytes();
+                return (tick, packet);
             }
             packet.extend_from_slice(&record.bytes);
             expanded += record.decoded_len;
-            count += 1;
         }
-
-        if !packet.is_empty() {
-            send(self.until, packet);
-        }
+        (range.end, packet)
     }
 }
 
@@ -235,7 +275,13 @@ pub struct Receiver {
     pub until: Tick,
     /// We decode the next input using the previous tick’s bytes, starting with an
     /// empty byte string at tick zero.
-    base: Vec<u8>,
+    pub base: Vec<u8>,
+    /// A direct packet can arrive before the last historical delta has
+    /// supplied the exact predecessor. Hold even a gap-free packet then.
+    pub awaiting_basis: bool,
+    pub authority: Option<ClientId>,
+    pub capture: bool,
+    pub exact: Vec<(Tick, Vec<u8>)>,
     /// Retries can start at the same tick and cover different ranges. Keep
     /// the range with each receipt so one cannot overwrite another.
     pending: BTreeMap<(Tick, Tick), Held>,
@@ -267,7 +313,13 @@ impl Receiver {
             if end - start >= i64::from(PACKET_RECORDS) {
                 return None;
             }
-            let (encoded, rest) = record(data)?;
+            let (marker, encoded, rest) = record(data)?;
+            if let Some(marker) = marker {
+                if self.authority? == marker.key.id {
+                    return None;
+                }
+                marker.period(end)?;
+            }
             if data.len() - rest.len() > MAX_RECORD {
                 return None;
             }
@@ -279,7 +331,7 @@ impl Receiver {
         if start == end || end > max_until || end - self.until > i64::from(HISTORY) {
             return None;
         }
-        if start > self.until {
+        if self.awaiting_basis || start > self.until {
             // Hold at most 128 packets of at most 65,535 bytes each. Even a
             // peer that never fills the gap uses less than 8 MiB for the bytes.
             if let Some(held) = self.pending.get_mut(&(start, end))
@@ -318,9 +370,11 @@ impl Receiver {
     }
 
     pub fn ready(&self) -> bool {
-        self.pending
-            .first_key_value()
-            .is_some_and(|(&(tick, _), _)| tick <= self.until)
+        !self.awaiting_basis
+            && self
+                .pending
+                .first_key_value()
+                .is_some_and(|(&(tick, _), _)| tick <= self.until)
     }
 
     pub fn resume<I: Input>(
@@ -376,7 +430,7 @@ impl Receiver {
         final_end: Option<Tick>,
     ) -> Result<I, SessionFailure> {
         let invalid = SessionFailure::InvalidControl(sender);
-        let Some((encoded, [])) = record(data) else {
+        let Some((None, encoded, [])) = record(data) else {
             return Err(invalid);
         };
         if data.len() > MAX_RECORD || tick != self.until {
@@ -391,6 +445,9 @@ impl Receiver {
             return Err(SessionFailure::InconsistentRecovery);
         }
 
+        if self.capture {
+            self.exact.push((tick, bytes.clone()));
+        }
         self.remember(next, bytes, [(tick, Arc::from(data))]);
         Ok(value)
     }
@@ -404,10 +461,11 @@ impl Receiver {
     ) -> Option<()> {
         let mut decoded = Vec::new();
         let mut records = Vec::new();
+        let mut exact = Vec::new();
 
         let mut last = None;
         while !data.is_empty() {
-            let (encoded, rest) = record(data)?;
+            let (_, encoded, rest) = record(data)?;
             let size = data.len() - rest.len();
             if size > MAX_RECORD {
                 return None;
@@ -418,6 +476,9 @@ impl Receiver {
                     decode_input(last.as_deref().unwrap_or(&self.base), encoded, *remaining)?;
                 *remaining -= bytes.len();
                 decoded.push(value);
+                if self.capture {
+                    exact.push((tick, bytes.clone()));
+                }
                 last = Some(bytes);
             }
             data = rest;
@@ -425,6 +486,7 @@ impl Receiver {
         }
 
         if let Some(bytes) = last {
+            self.exact.extend(exact);
             self.remember(tick, bytes, records);
             accepted.extend(decoded);
         }
@@ -454,9 +516,22 @@ fn decode_input<I: Input>(base: &[u8], encoded: &[u8], limit: usize) -> Option<(
     Some((value, bytes))
 }
 
-fn record(data: &[u8]) -> Option<(&[u8], &[u8])> {
+type Frame<'a> = (Option<Marker>, &'a [u8], &'a [u8]);
+
+fn record(data: &[u8]) -> Option<Frame<'_>> {
     let (len, rest) = postcard::take_from_bytes::<u32>(data).ok()?;
-    rest.split_at_checked(len as usize)
+    let (marker, len, rest) = if len == 0 {
+        let ((marker, len), rest) = postcard::take_from_bytes::<(Marker, u32)>(rest).ok()?;
+        (Some(marker), len, rest)
+    } else {
+        (None, len, rest)
+    };
+    let (encoded, rest) = rest.split_at_checked(len as usize)?;
+    Some((marker, encoded, rest))
+}
+
+pub fn decision(tick: Tick, data: &[u8]) -> Option<Period> {
+    record(data)?.0?.period(tick)
 }
 
 #[cfg(test)]
@@ -521,25 +596,25 @@ mod tests {
             start,
             ack: Tick(u32::MAX),
         }
-        .bytes();
+        .bytes(u64::MAX, None);
         let required = header.len() + framed;
 
         if framed > MAX_RECORD {
             assert!(matches!(
-                Record::new(start, &[], &bytes, required),
+                Record::new(start, &[], &bytes, required, false, None),
                 Err(InputTooLarge)
             ));
             return;
         }
         assert_eq!(
-            Record::new(start, &[], &bytes, required)
+            Record::new(start, &[], &bytes, required, false, None)
                 .unwrap()
                 .bytes
                 .len(),
             framed
         );
         assert!(matches!(
-            Record::new(start, &[], &bytes, required - 1),
+            Record::new(start, &[], &bytes, required - 1, false, None),
             Err(InputTooLarge)
         ));
     }
@@ -566,7 +641,9 @@ mod tests {
         let width = tc.draw(gs::integers::<u32>().min_value(1).max_value(PACKET_RECORDS));
 
         let mut rx = Receiver::default();
-        let bytes = Record::new(Tick(0), &[], &[], 64).unwrap().bytes;
+        let bytes = Record::new(Tick(0), &[], &[], 64, false, None)
+            .unwrap()
+            .bytes;
         let all = bytes.repeat(width as usize);
         let end = Tick(width);
 
@@ -600,18 +677,74 @@ mod tests {
         assert!(rx.pending.is_empty());
     }
 
+    #[hegel::test]
+    fn a_marker_fits_at_the_reserved_limit_and_cannot_be_sent_by_a_guest(tc: TestCase) {
+        use crate::{admission::Key, tests::Byte};
+        let tick = Tick(tc.draw(gs::integers::<u32>()));
+        let marker = Marker {
+            key: Key {
+                id: ClientId(tc.draw(gs::integers::<u64>())),
+                serial: tc.draw(gs::integers::<u64>()),
+            },
+            lead: tc.draw(gs::integers::<u8>()),
+            prefix: tc.draw(gs::integers::<u8>()),
+        };
+        let plain = tc.draw(gs::integers::<u8>());
+        let frame = Record::new(tick, &[], &[plain], 64, true, Some(marker)).unwrap();
+        let header = Header::Inputs {
+            start: tick,
+            ack: Tick(u32::MAX),
+        }
+        .bytes(u64::MAX, Some(u64::MAX));
+        assert!(header.len() + frame.bytes.len() <= 64);
+        let mut guest = Receiver {
+            until: tick,
+            ..Receiver::default()
+        };
+        let mut receipt = Tick(0);
+        assert_eq!(
+            guest.accept::<Byte>(tick, &frame.bytes, Tick(u32::MAX), Tick(1), &mut receipt),
+            None
+        );
+        assert_eq!((guest.until, receipt), (tick, Tick(0)));
+
+        let mut authority = Receiver {
+            authority: Some(ClientId(marker.key.id.0 ^ 1)),
+            until: tick,
+            ..Receiver::default()
+        };
+        let answer =
+            authority.accept::<Byte>(tick, &frame.bytes, Tick(u32::MAX), Tick(1), &mut receipt);
+        let span = u32::from(marker.lead) + u32::from(marker.prefix);
+        if marker.key.serial == 0
+            || marker.prefix > 127
+            || span > 255
+            || tick.0.checked_add(span.max(1)).is_none()
+        {
+            assert_eq!(answer, None);
+            assert_eq!((authority.until, receipt), (tick, Tick(0)));
+        } else {
+            assert_eq!(answer, Some(vec![Byte(plain)]));
+            assert_eq!((authority.until, receipt), (Tick(tick.0 + 1), Tick(1)));
+            let period = decision(tick, &authority.recent[&tick]).unwrap();
+            assert_eq!(period.key, marker.key);
+            assert_eq!(period.join, Tick(tick.0 + u32::from(marker.lead)));
+            assert_eq!(period.first, Tick(tick.0 + span));
+        }
+    }
+
     #[test]
     fn scale_and_exact_expansion_limit() {
         let bytes = vec![255; MAX_DECODED];
-        let record = Record::new(Tick(0), &[], &bytes, 64).unwrap();
-        let (encoded, []) = super::record(&record.bytes).unwrap() else {
+        let record = Record::new(Tick(0), &[], &bytes, 64, false, None).unwrap();
+        let (None, encoded, []) = super::record(&record.bytes).unwrap() else {
             unreachable!()
         };
 
         assert_eq!(decode(&[], encoded, MAX_DECODED), Some(bytes.clone()));
         assert!(decode(&[], encoded, MAX_DECODED - 1).is_none());
         assert!(matches!(
-            Record::new(Tick(0), &[], &vec![0; MAX_DECODED + 1], 64),
+            Record::new(Tick(0), &[], &vec![0; MAX_DECODED + 1], 64, false, None),
             Err(InputTooLarge)
         ));
     }

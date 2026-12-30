@@ -46,7 +46,68 @@
 //! in order. Send outgoing datagrams with [`Network::pop_datagram`]. Pull
 //! messages with [`Network::pop_reliable`] only when that connection can
 //! accept a whole message. Preserve order and boundaries. Never wait for
-//! one connection to drain before servicing the others.
+//! one connection to drain before servicing the others. Bound the application's
+//! work queues and service them promptly. If an ordered handoff cannot be
+//! delivered, stop instead of dropping a fact.
+//!
+//! # Joining a running game
+//!
+//! Set [`Options::joining`] on all machines before play, even for a solo
+//! authority. Agree on finite [`JoinLimits`]. Leave joining disabled if you
+//! don't want to keep history. A joining machine uses the same application
+//! ID on return, but starts from a new snapshot on a fresh connection.
+//!
+//! 1. Authenticate the connection. On the authority, call [`Network::prepare`]
+//!    with the new ID and an [`Admission`] policy. Pin the returned confirmed
+//!    snapshot separately from the rollback ring. Send the complete world,
+//!    including its tick and game version, over your own channel. If you
+//!    cannot supply it, call [`Network::cancel`]. Each offer is independent.
+//! 2. On the newcomer, start [`Network::join`]. Keep servicing both loops'
+//!    network calls on **all** machines, including `pop_reliable` for each
+//!    writable link. The authority uses these calls to drive admission. Allow
+//!    65,535 bytes per reliable message, plus your framing. Interleave bounded
+//!    chunks of world data with control traffic; don't queue an entire snapshot
+//!    ahead of a departure. Use [`Network::routes`] to set up direct paths by
+//!    client ID. Provisional paths need datagrams even without timing stats.
+//! 3. Verify the snapshot's integrity and tick against [`Network::snapshot_tick`].
+//!    Restore that world before calling [`Network::start_replay`] once. Save
+//!    this snapshot as the first in the rollback ring. Use the returned
+//!    [`Rollback`] for catch-up **and** play. Set the requested input delay.
+//! 4. While [`Rollback::catching_up`], run extra ordinary attempts with a
+//!    work limit, yielding to networking and presentation. Stop the burst on
+//!    a stall or when catch-up ends. The closure first runs at the local join
+//!    tick, even on a stall. Preserve absolute ticks and checksums. Suppress
+//!    user-visible effects of every input before [`Rollback::local_start`],
+//!    including if a later correction replays them.
+//!
+//! The authority streams confirmed history while the snapshot travels. It
+//! selects a common confirmed boundary near live play. From this boundary
+//! each sender demonstrates direct delivery, or two-way contact for a future
+//! stream with no records yet. A learner keeps these inputs private until
+//! commitment. A roster change or excessive replay lag can replace the cut
+//! without repeating the snapshot. Admission needs a stable roster for long
+//! enough, timely control and datagram service, sufficient retained history,
+//! a learner faster than the game, and an available announcement slot.
+//! A learner that cannot keep up may never qualify. The application can
+//! impose a timeout and cancel or close that connection.
+//!
+//! Commitment makes the newcomer responsible for recovery immediately. An
+//! authority **input** announces participation. For example, with lead 12
+//! and prefix 3, an announcement at 100 joins the client at 112 and supplies
+//! actual defaults for ticks 112–114. With delay 3 its first sample at 112
+//! supplies tick 115. A lost connection can leave just those defaults, or
+//! with zero prefix no interval at all. If queued authority assignments have
+//! already missed the slot, the newcomer departs without joining. Apply
+//! [`MembershipChange::Joined`] and [`MembershipChange::Left`] before that
+//! tick's controls on every execution. Never infer membership from routes.
+//!
+//! A [`Route::Preparing`] offer can disappear without a disconnection event.
+//! Release pins and setup work when an offer ends. Drain terminal messages
+//! even after routing ends. Bind callbacks, queued bytes and snapshot work
+//! to the particular authenticated connection. Retire or discard them before
+//! reusing an ID: a delayed EOF must never close the replacement. The library
+//! rejects stale gameplay packets within the game; the transport must still
+//! reject other games' packets and authenticate the original sender.
 //!
 //! # Leaving a game
 //!
@@ -65,7 +126,7 @@
 //! applies before input 41, including on replay. Other streams stay live.
 //!
 //! When a guest leaves voluntarily and the authority has every input the
-//! guest assigned to its network, the authority can publish [`NetworkUpdate::Left`]
+//! guest assigned to its network, the authority can publish [`Update::Left`]
 //! immediately. Guests with the same inputs can do so as soon as they hear
 //! from the authority. Keep servicing reliable links: other survivors may
 //! still need repairs before they can apply the departure.
@@ -85,9 +146,11 @@
 //! running on separate threads, check for termination before publishing a
 //! world. `Rollback` and `Network` report failures independently.
 //!
-//! The `box_game` example runs two or three clients over loopback UDP and TCP.
+//! The `box_game` example uses loopback UDP and TCP.
 #![forbid(unsafe_code)]
 
+mod admission;
+mod archive;
 mod control;
 mod error;
 mod network;
@@ -95,10 +158,11 @@ mod peer;
 mod rollback;
 mod wire;
 
+pub use admission::{Admission, JoinLimits, PrepareError, Route};
 pub use error::{
     AdvanceError, InvalidInputDelay, KickError, SessionCreationError, SessionFailure, TickExhausted,
 };
-pub use network::{Network, NetworkUpdate};
+pub use network::{Network, NetworkUpdate, Update};
 pub use peer::NetworkStats;
 pub use rollback::{Advance, LocalUpdate, Rollback};
 
@@ -174,7 +238,10 @@ impl std::ops::Sub for Tick {
 /// fields. Even a small packet can tell a deserializer to allocate a large
 /// collection. Budget for many ticks in memory: a slow machine can receive
 /// up to 255 ticks beyond its assigned inputs, and replay history can be
-/// longer still. Enforce bounds appropriate to your roster and device.
+/// longer still. A learner can also hold 128 unexecuted history ticks, up
+/// to 765 direct ticks per source before it knows its start, and the final
+/// records of retired sources covered by the archive. Enforce bounds on
+/// decoded inputs appropriate to your roster and device.
 pub trait Input: Clone + Default + PartialEq + Serialize + DeserializeOwned {
     /// Predict missing controls from the last real input. The session repeats
     /// this prediction until more inputs arrive. Before the first real input
@@ -239,10 +306,15 @@ impl SyncTest {
 /// 65,535 bytes. For example, if your transport allows 1,200 bytes and you add
 /// a 20-byte header, set both limits to at most 1,180. Each input must fit in
 /// one packet even on a retry, when acknowledging the other peer’s inputs can
-/// take up to five bytes. Each compressed record must also fit in 65,519 bytes
-/// so the authority can forward it during recovery.
+/// take up to five bytes. Reserve up to ten more for the link generation.
+/// Each framed record must also fit in 65,509 bytes so the authority can
+/// forward it during recovery. With joining enabled the sender reserves up to
+/// 11 additional header bytes for a tentative route and 23 record bytes for
+/// an announcement. Ordinary packets omit both when they are unnecessary.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    /// Set this on every online machine, including newcomers, to support admission.
+    pub joining: Option<JoinLimits>,
     /// The game can predict 0 to 127 ticks ahead. Zero selects lockstep, where
     /// every tick waits for real inputs.
     pub max_prediction: u32,
@@ -259,9 +331,27 @@ pub struct Options {
     pub max_bytes: usize,
 }
 
+impl Options {
+    fn validate(self) -> Result<(), SessionCreationError> {
+        if self.max_prediction > 127 {
+            return Err(SessionCreationError::PredictionWindowTooLarge(
+                self.max_prediction,
+            ));
+        }
+        if self.target_bytes < 64 || self.target_bytes > self.max_bytes || self.max_bytes > 65535 {
+            return Err(SessionCreationError::InvalidPacketLimits {
+                target_bytes: self.target_bytes,
+                max_bytes: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
+            joining: None,
             max_prediction: 8,
             sync_test: SyncTest::Disabled,
             checksum_interval: None,
@@ -273,6 +363,8 @@ impl Default for Options {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipChange {
+    /// Add this client before applying its first input.
+    Joined(ClientId),
     /// This is the first tick for which this client supplies no input.
     Left(ClientId),
 }
@@ -346,6 +438,8 @@ pub enum Event {
     /// Stop routing gameplay. The authority should still send any queued
     /// kick notice before closing the control connection.
     Disconnected { client: ClientId, reason: Departure },
+    /// The authority cancelled this machine's preparation. Discard the import.
+    Cancelled,
     /// The authority removed this machine. Stop local play.
     Kicked,
     /// The authority ended the game. Drain its reliable notices before closing.

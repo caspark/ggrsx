@@ -7,6 +7,8 @@ use hegel::{TestCase, generators as gs};
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, NonZeroU32};
 
+const PAIR_B: Key = Key { id: B, serial: 1 };
+
 fn new() -> Rollback<Byte> {
     Rollback::online(A, A, [B], Options::default()).unwrap().0
 }
@@ -27,11 +29,11 @@ fn verify_only_the_unchanged_prefix_even_if_inputs_arrive_during_execution() {
     for _ in 0..3 {
         let batch = s.advance_tick([], Byte::default).unwrap().batch.unwrap();
         if s.next_tick() == Tick(3) {
-            inbox.push(NetworkUpdate::Inputs {
-                client: B,
-                start: Tick(0),
-                values: vec![Byte(0), Byte(5), Byte(5)],
-            });
+            inbox.push(NetworkUpdate::inputs(
+                PAIR_B,
+                Tick(0),
+                vec![Byte(0), Byte(5), Byte(5)],
+            ));
 
             assert_eq!(s.confirmed_until(), Tick(0));
         }
@@ -84,11 +86,7 @@ fn prediction_repeats_without_chaining(tc: TestCase) {
     )
     .unwrap();
     s.advance_tick(
-        [NetworkUpdate::Inputs {
-            client: B,
-            start: Tick(0),
-            values: vec![Byte(seed)],
-        }],
+        [NetworkUpdate::inputs(PAIR_B, Tick(0), vec![Byte(seed)])],
         Byte::default,
     )
     .unwrap()
@@ -127,11 +125,8 @@ fn correction_only_uses_earliest_mismatch(tc: TestCase) {
     let updates = [(B, first), (c, second)].map(|(client, index)| {
         let mut values = vec![Byte(0); index as usize];
         values.push(Byte(1));
-        NetworkUpdate::Inputs {
-            client,
-            start: Tick::ZERO,
-            values,
-        }
+        let key = s.streams.keys().find(|key| key.id == client).unwrap();
+        NetworkUpdate::inputs(*key, Tick::ZERO, values)
     });
     let batch = s
         .advance_tick(updates, || unreachable!())
@@ -209,7 +204,7 @@ fn rejected_delay_preserves_the_previous_target(tc: TestCase) {
 fn a_failed_sample_cannot_be_collected_again() {
     let mut session = new();
     session.next = Tick(u32::MAX);
-    session.streams.get_mut(&A).unwrap().until = session.next;
+    session.streams.get_mut(&session.local).unwrap().until = session.next;
     assert_eq!(
         session.advance_tick([], Byte::default).unwrap_err(),
         AdvanceError::SessionFailed(SessionFailure::TickExhausted)
@@ -331,35 +326,14 @@ fn delayed_end_and_input_runs_are_reconciled_together() {
     for _ in 0..3 {
         r.advance_tick([], Byte::default).unwrap().batch.unwrap();
     }
+    let [kc, kd, kb] = [c, d, B].map(|id| *r.streams.keys().find(|key| key.id == id).unwrap());
     let updates = [
-        NetworkUpdate::Inputs {
-            client: B,
-            start: Tick(0),
-            values: vec![Byte(0), Byte(0)],
-        },
-        NetworkUpdate::Inputs {
-            client: d,
-            start: Tick(0),
-            values: vec![Byte(0)],
-        },
-        NetworkUpdate::Left {
-            client: d,
-            end: Tick(1),
-        },
-        NetworkUpdate::Inputs {
-            client: c,
-            start: Tick(0),
-            values: vec![Byte(0)],
-        },
-        NetworkUpdate::Left {
-            client: c,
-            end: Tick(1),
-        },
-        NetworkUpdate::Inputs {
-            client: B,
-            start: Tick(2),
-            values: vec![Byte(7), Byte(8)],
-        },
+        NetworkUpdate::inputs(kb, Tick(0), vec![Byte(0), Byte(0)]),
+        NetworkUpdate::inputs(kd, Tick(0), vec![Byte(0)]),
+        NetworkUpdate::left(kd, Tick(1)),
+        NetworkUpdate::inputs(kc, Tick(0), vec![Byte(0)]),
+        NetworkUpdate::left(kc, Tick(1)),
+        NetworkUpdate::inputs(kb, Tick(2), vec![Byte(7), Byte(8)]),
     ];
     let batch = r
         .advance_tick(updates, Byte::default)
@@ -380,38 +354,21 @@ fn delayed_end_and_input_runs_are_reconciled_together() {
 #[test]
 fn invalid_updates_latch_before_sampling_and_ignore_late_results() {
     for updates in [
-        vec![NetworkUpdate::Inputs {
-            client: B,
-            start: Tick(1),
-            values: vec![Byte(1)],
-        }],
-        vec![NetworkUpdate::Inputs {
-            client: B,
-            start: Tick(0),
-            values: vec![],
-        }],
-        vec![NetworkUpdate::Left {
-            client: A,
-            end: Tick(0),
-        }],
-        vec![NetworkUpdate::Left {
-            client: ClientId(404),
-            end: Tick(0),
-        }],
-        vec![NetworkUpdate::Left {
-            client: B,
-            end: Tick(1),
-        }],
+        vec![NetworkUpdate::inputs(PAIR_B, Tick(1), vec![Byte(1)])],
+        vec![NetworkUpdate::inputs(PAIR_B, Tick(0), vec![])],
+        vec![NetworkUpdate::left(Key { id: A, serial: 2 }, Tick(0))],
+        vec![NetworkUpdate::left(
+            Key {
+                id: ClientId(404),
+                serial: 1,
+            },
+            Tick(0),
+        )],
+        vec![NetworkUpdate::left(Key { id: B, serial: 3 }, Tick(0))],
+        vec![NetworkUpdate::left(PAIR_B, Tick(1))],
         vec![
-            NetworkUpdate::Left {
-                client: B,
-                end: Tick(0),
-            },
-            NetworkUpdate::Inputs {
-                client: B,
-                start: Tick(0),
-                values: vec![Byte(2)],
-            },
+            NetworkUpdate::left(PAIR_B, Tick(0)),
+            NetworkUpdate::inputs(PAIR_B, Tick(0), vec![Byte(2)]),
         ],
     ] {
         let mut r = new();
@@ -444,20 +401,25 @@ fn pending_checksum_does_not_drop_the_inbox_or_publish_a_prediction() {
         AdvanceError::MissingChecksum(Tick(1))
     );
 
-    let updates = [NetworkUpdate::Inputs {
-        client: B,
-        start: Tick(0),
-        values: vec![Byte(9), Byte(4)],
-    }];
+    let updates = [NetworkUpdate::inputs(
+        PAIR_B,
+        Tick(0),
+        vec![Byte(9), Byte(4)],
+    )];
     assert_eq!(
         r.advance_tick(updates, || unreachable!()).unwrap_err(),
         AdvanceError::MissingChecksum(Tick(1))
     );
     assert_eq!(r.submit_checksum(Tick(1), 10), None);
-    let LocalUpdate(Submission::Progress { next, checksums }) = r.take_progress().unwrap().unwrap()
+    let LocalUpdate(Submission::Progress {
+        next,
+        confirmed,
+        checksums,
+    }) = r.take_progress().unwrap().unwrap()
     else {
         panic!()
     };
+    assert_eq!(confirmed, Tick::ZERO);
     assert_eq!(next, Tick(1));
     assert!(checksums.is_empty());
 
@@ -467,10 +429,15 @@ fn pending_checksum_does_not_drop_the_inbox_or_publish_a_prediction() {
     assert_eq!(r.submit_checksum(Tick(1), 11), None);
     assert_eq!(r.submit_checksum(Tick(2), 12), None);
     assert_eq!(r.confirmed_until(), Tick::ZERO);
-    let LocalUpdate(Submission::Progress { next, checksums }) = r.take_progress().unwrap().unwrap()
+    let LocalUpdate(Submission::Progress {
+        next,
+        confirmed,
+        checksums,
+    }) = r.take_progress().unwrap().unwrap()
     else {
         panic!()
     };
+    assert_eq!(confirmed, Tick::ZERO);
     assert_eq!(next, Tick(2));
     assert_eq!(checksums, [(Tick(1), 11), (Tick(2), 12)]);
     assert!(r.take_progress().unwrap().is_none());
@@ -484,22 +451,23 @@ fn empty_attempt_can_publish_undrained_checksums_once() {
         ..Options::default()
     };
     let (mut r, _) = Rollback::online(A, A, [B], options).unwrap();
-    let updates = [NetworkUpdate::Inputs {
-        client: B,
-        start: Tick::ZERO,
-        values: vec![Byte(0)],
-    }];
+    let updates = [NetworkUpdate::inputs(PAIR_B, Tick::ZERO, vec![Byte(0)])];
     r.advance_tick(updates, Byte::default)
         .unwrap()
         .batch
         .unwrap();
     assert!(r.submit_checksum(Tick(1), 37).is_none());
     assert!(r.advance_tick([], Byte::default).unwrap().batch.is_none());
-    let LocalUpdate(Submission::Progress { next, checksums }) = r.take_progress().unwrap().unwrap()
+    let LocalUpdate(Submission::Progress {
+        next,
+        checksums,
+        confirmed,
+    }) = r.take_progress().unwrap().unwrap()
     else {
         panic!()
     };
     assert_eq!(next, Tick(1));
+    assert_eq!(confirmed, Tick(1));
     assert_eq!(checksums, [(Tick(1), 37)]);
     assert!(
         r.advance_tick([], || unreachable!())
@@ -529,11 +497,7 @@ fn a_full_prediction_window_settles_in_one_progress_message() {
         assert!(checksums.is_empty());
     }
 
-    let updates = [NetworkUpdate::Inputs {
-        client: B,
-        start: Tick(0),
-        values: vec![Byte(0); 128],
-    }];
+    let updates = [NetworkUpdate::inputs(PAIR_B, Tick(0), vec![Byte(0); 128])];
     let batch = r
         .advance_tick(updates, Byte::default)
         .unwrap()

@@ -13,7 +13,7 @@ libraries will take more than renaming a few calls.
 | A roster | Register each player with `SessionBuilder` and submit controls by player handle. | Give each machine a `ClientId`. Combine all the players on that machine into one input per tick. |
 | A connection | Give the session a `NonBlockingSocket` and let it synchronize with the other players. | Connect the machines first. Your game checks who sent each packet and whether it belongs to this game. |
 | A game loop | Call `poll_remote_clients` and `advance_frame`. In lockstep you can ask GGRS to wait briefly for inputs. | Use `Rollback` on the simulation side and `Network` with your transport. Each can make progress while the other is busy. |
-| Spectators | Start a spectator session or allow spectators to join a game in progress. | There is no spectator mode. All participating machines must be known at launch. |
+| Spectators | Start a spectator session or allow spectators to join a game in progress. | There is no spectator mode. A new participant can catch up from a confirmed snapshot during play. |
 
 For example, consider three people playing across two machines. With GGRS you
 can give the two people on one couch separate local player handles. With
@@ -114,6 +114,20 @@ missed it. The authority collects and forwards missing inputs, so both
 survivors play the shot. If that was the last input, `MembershipChange::Left`
 applies before input 21, including on replay. Networking can finish this
 exchange during a replay or while simulation waits for more inputs.
+
+## Adding participants during play
+
+Enable `Options::joining` at launch. The authority can then call `prepare`
+for a new connection while existing clients keep playing. Your application
+transfers the selected world snapshot. The library supplies matching input
+history, checks direct delivery and announces participation through an
+authority input. On the new machine use `Network::join`, then `start_replay`
+after restoring the world. The same rollback session continues into play.
+
+A returning machine uses its original `ClientId` on a new connection. In
+simulation, apply `Left` and `Joined` on the ticks that carry those changes,
+including on replay. In the transport, retire old callbacks and buffered
+messages before installing the new connection.
 
 ## Source and credits
 

@@ -6,8 +6,8 @@ trap 'rm -rf "$work"' EXIT
 export LEAN_PATH="$work"
 
 case "${1:-short}" in
-    short) export GGRSX_DEPTH=1; paths=15018; graph='2934 game states, 11389 transitions, 3550 final corrections' ;;
-    long) export GGRSX_DEPTH=2; paths=573749; graph='108240 game states, 542534 transitions, 31136 final corrections' ;;
+    short) export GGRSX_DEPTH=1; paths=15018; joins=254; graph='2934 game states, 11389 transitions, 3550 final corrections' ;;
+    long) export GGRSX_DEPTH=2; paths=573749; joins=532; graph='108240 game states, 542534 transitions, 31136 final corrections' ;;
     *) echo 'usage: bash verification/check.sh [short|long]' >&2; exit 1 ;;
 esac
 lean --version | grep -F 'version 4.35.0,'
@@ -41,10 +41,14 @@ for checked in \
     grep -Fxq "$checked" "$work/search" || { echo "Missing: $checked" >&2; exit 1; }
 done
 
+bash admission.sh "$work/joins" "$GGRSX_DEPTH"
 cd ..
+export GGRSX_ADMISSIONS="$work/joins"
 export GGRSX_TRACES="$work/traces"
 cargo nextest run --test model --no-capture 2>&1 | tee "$work/results"
 grep -Fq "Compared $paths distinct paths" "$work/results"
+grep -Fq "Compared $joins distinct paths" "$work/results"
+unset GGRSX_ADMISSIONS
 
 # An unrelated failure (including the manifest check on a deliberately
 # short file) must not count as rejection.
@@ -65,3 +69,6 @@ reject 'premature confirmation' 'wrong at action 2 (view:0)' \
     'wrong 0:1200:0:0/1/0:1/1/0 ask:0:1 view:0 | 1 1:0:1:0:0:1,:0=1,1=0,;:'
 reject 'missing early departure' 'late at action 4 (drain:0)' \
     'late 0:1200:0:0/0/0:1/0/0:2/0/0 leave:2 take:2:0 receive:2:0 drain:0 | leave:0 facts:'
+
+reject 'admission at an invalid lead plus prefix' 'span at action 1 (prepare:0:7:200:60:20)' \
+    'span 0:1200:0:0/8/0!64 prepare:0:7:200:60:20 route:0:7 | seed:0 Preparing'

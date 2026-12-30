@@ -136,13 +136,15 @@ impl Control {
         let (tag, body) = postcard::take_from_bytes::<u32>(bytes).unwrap();
         match tag {
             0..=3 => {
-                let ((id, tick), tail) =
-                    postcard::take_from_bytes::<(ClientId, u32)>(body).unwrap();
+                let ((id, serial, tick), tail) =
+                    postcard::take_from_bytes::<(ClientId, u64, u32)>(body).unwrap();
+                assert!(serial > 0);
                 let i = index(id);
                 match tag {
                     0 => {
-                        let ((reason, known), rest) =
-                            postcard::take_from_bytes::<(u32, bool)>(tail).unwrap();
+                        let ((reason, known, first), rest) =
+                            postcard::take_from_bytes::<(u32, bool, Option<u32>)>(tail).unwrap();
+                        assert_eq!(first, Some(0));
                         assert!(rest.is_empty());
                         let reason = match reason {
                             0 => Departure::Left,

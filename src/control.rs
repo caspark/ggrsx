@@ -2,7 +2,8 @@
 //! so closing another link never requires repeating a transfer.
 
 use crate::{
-    ClientId, Departure, Input, NetworkUpdate, SessionFailure, Tick,
+    Admission, ClientId, Departure, Input, NetworkUpdate, SessionFailure, Tick,
+    admission::{Key, Period},
     wire::{HISTORY, Receiver},
 };
 use serde::{Deserialize, Serialize};
@@ -13,14 +14,33 @@ use std::{
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
-    Stop(ClientId, Tick, Departure, bool),
-    Data(ClientId, Tick),
-    Report(ClientId, Tick),
-    Commit(ClientId, Tick),
+    Stop(Key, Tick, Departure, bool, Option<Tick>),
+    Data(Key, Tick),
+    Report(Key, Tick),
+    Commit(Key, Tick),
     Checksum(Tick, u128),
     Leave(Tick),
     Kicked,
     End,
+    Begin(Key, Tick, Admission),
+    Basis(Period, bool),
+    Seeded,
+    Past(Key, Tick),
+    Gone(Key, Tick),
+    Through(Tick, Option<u128>),
+    Replayed(Tick),
+    Arm(Key, u64, Tick, Tick, bool),
+    Source(Period, u64, Tick),
+    Closed(Period, Tick),
+    Tail(Key, Tick),
+    Armed(u64, Tick),
+    Ready(u64),
+    Vote(u64, Tick),
+    Reset(u64),
+    Released(u64),
+    Won(Key, u64),
+    Absent(Key),
+    Cancel,
 }
 
 impl Message {
@@ -44,6 +64,7 @@ struct Removal {
     /// What the authority had when it sent Stop. An upload can advance the
     /// decoder, but the next guest still starts at this original boundary.
     initial: Tick,
+    first: Option<Tick>,
     is_final: bool,
     rx: Receiver,
     uploads: BTreeMap<ClientId, Upload>,
@@ -64,17 +85,47 @@ struct Download {
     reported: bool,
 }
 
+/// Without a released announcement the stream has no absolute origin.
+/// In that case recovery can report only zero transmitted inputs.
+pub(crate) struct Sealed {
+    pub key: Key,
+    pub first: Option<Tick>,
+    pub rx: Receiver,
+}
+
 #[derive(Default)]
 pub(crate) struct Control {
     queues: BTreeMap<ClientId, VecDeque<Outgoing>>,
+    /// A fresh offer may wait behind recovery. A winning offer has already
+    /// consumed its Arm at every voter, so Won can share the recovery FIFO.
+    preparation: BTreeMap<ClientId, VecDeque<Message>>,
     /// Only the authority collects uploads.
-    removals: BTreeMap<ClientId, Removal>,
+    removals: BTreeMap<Key, Removal>,
     /// Guests keep the decoding basis for each sealed stream until commit.
-    downloads: BTreeMap<ClientId, Download>,
+    downloads: BTreeMap<Key, Download>,
 }
 
 impl Control {
-    fn send(&mut self, id: ClientId, message: Message) {
+    pub fn recovering(&self) -> bool {
+        !self.removals.is_empty()
+    }
+
+    pub fn queued(&self, id: ClientId) -> bool {
+        self.queues.contains_key(&id) || self.preparation.contains_key(&id)
+    }
+
+    pub fn links(&self) -> usize {
+        self.queues.len()
+    }
+
+    pub fn send(&mut self, id: ClientId, message: Message) {
+        if matches!(
+            message,
+            Message::Arm(..) | Message::Reset(_) | Message::Released(_)
+        ) {
+            self.preparation.entry(id).or_default().push_back(message);
+            return;
+        }
         self.queues.entry(id).or_default().push_back(Outgoing {
             message,
             record: None,
@@ -82,6 +133,7 @@ impl Control {
     }
 
     pub fn discard(&mut self, id: ClientId) {
+        self.preparation.remove(&id);
         self.queues.remove(&id);
     }
 
@@ -91,7 +143,18 @@ impl Control {
     }
 
     pub fn pop(&mut self, id: ClientId) -> Option<Vec<u8>> {
-        let item = self.queues.get_mut(&id)?.pop_front()?;
+        let Some(queue) = self.queues.get_mut(&id) else {
+            let queue = self.preparation.get_mut(&id)?;
+            let message = queue.pop_front()?;
+            if queue.is_empty() {
+                self.preparation.remove(&id);
+            }
+            return Some(message.bytes());
+        };
+        let item = queue.pop_front()?;
+        if queue.is_empty() {
+            self.queues.remove(&id);
+        }
         match item.message {
             Message::Stop(source, initial, ..) => {
                 let removal = self.removals.get_mut(&source)?;
@@ -113,7 +176,7 @@ impl Control {
     fn transfer(
         &mut self,
         id: ClientId,
-        source: ClientId,
+        source: Key,
         start: Tick,
         rx: &Receiver,
     ) -> Result<(), SessionFailure> {
@@ -133,39 +196,41 @@ impl Control {
 
     pub fn remove<I>(
         &mut self,
-        source: ClientId,
-        rx: Receiver,
+        sealed: Sealed,
         reason: Departure,
         is_final: bool,
         survivors: impl Iterator<Item = ClientId>,
         updates: &mut Vec<NetworkUpdate<I>>,
     ) -> Result<(), SessionFailure> {
-        self.discard(source);
+        let Sealed {
+            key: source,
+            first,
+            rx,
+        } = sealed;
+        self.discard(source.id);
         if reason == Departure::Kicked {
-            self.send(source, Message::Kicked);
+            self.send(source.id, Message::Kicked);
         }
 
         // An interrupted upload still counts up to its last valid record.
         for removal in self.removals.values_mut() {
-            removal.uploads.remove(&source);
+            removal.uploads.remove(&source.id);
         }
 
         if is_final {
-            updates.push(NetworkUpdate::Left {
-                client: source,
-                end: rx.until,
-            });
+            updates.push(NetworkUpdate::left(source, rx.until));
         }
 
         let mut uploads = BTreeMap::new();
         for id in survivors {
-            self.send(id, Message::Stop(source, rx.until, reason, is_final));
+            self.send(id, Message::Stop(source, rx.until, reason, is_final, first));
             uploads.insert(id, Upload::Queued);
         }
         self.removals.insert(
             source,
             Removal {
                 initial: rx.until,
+                first,
                 is_final,
                 rx,
                 uploads,
@@ -177,7 +242,7 @@ impl Control {
     pub fn upload<I: Input>(
         &mut self,
         id: ClientId,
-        source: ClientId,
+        source: Key,
         tick: Tick,
         record: &[u8],
         updates: &mut Vec<NetworkUpdate<I>>,
@@ -187,7 +252,10 @@ impl Control {
         let Some(Upload::Receiving(cursor)) = removal.uploads.get_mut(&id) else {
             return Err(invalid);
         };
-        if *cursor != tick || tick - removal.initial >= i64::from(HISTORY) {
+        if removal.first.is_none()
+            || *cursor != tick
+            || tick - removal.initial >= i64::from(HISTORY)
+        {
             return Err(invalid);
         }
 
@@ -204,23 +272,28 @@ impl Control {
                 record,
                 removal.is_final.then_some(removal.initial),
             )?;
-            updates.push(NetworkUpdate::Inputs {
-                client: source,
-                start: tick,
-                values: vec![value],
-            });
+            updates.push(NetworkUpdate::inputs(source, tick, vec![value]));
         }
         *cursor = tick.checked_add(1).map_err(|_| invalid)?;
         Ok(())
     }
 
-    pub fn report(&mut self, id: ClientId, source: ClientId, until: Tick) -> Option<()> {
+    pub fn captured(&mut self, source: Key) -> Option<&mut Receiver> {
+        self.removals.get_mut(&source).map(|r| &mut r.rx)
+    }
+
+    pub fn report(&mut self, id: ClientId, source: Key, until: Tick) -> Option<()> {
         let removal = self.removals.get_mut(&source)?;
         let upload = removal.uploads.get_mut(&id)?;
         let Upload::Receiving(cursor) = upload else {
             return None;
         };
-        if *cursor != until.max(removal.initial) || removal.initial - until > i64::from(HISTORY) {
+        if removal
+            .first
+            .map_or(until != Tick::ZERO, |first| until < first)
+            || *cursor != until.max(removal.initial)
+            || removal.initial - until > i64::from(HISTORY)
+        {
             return None;
         }
 
@@ -253,10 +326,7 @@ impl Control {
                 self.send(id, Message::Commit(source, end));
             }
             if !removal.is_final {
-                updates.push(NetworkUpdate::Left {
-                    client: source,
-                    end,
-                });
+                updates.push(NetworkUpdate::left(source, end));
             }
         }
         Ok(())
@@ -265,12 +335,16 @@ impl Control {
     pub fn stop<I>(
         &mut self,
         authority: ClientId,
-        source: ClientId,
+        sealed: Sealed,
         initial: Tick,
         is_final: bool,
-        mut rx: Receiver,
         updates: &mut Vec<NetworkUpdate<I>>,
     ) -> Result<(), SessionFailure> {
+        let Sealed {
+            key: source,
+            first,
+            mut rx,
+        } = sealed;
         let decision = if !is_final {
             Decision::Pending
         } else if rx.until > initial {
@@ -278,16 +352,17 @@ impl Control {
         } else if rx.until < initial {
             Decision::AwaitingRepair
         } else {
-            updates.push(NetworkUpdate::Left {
-                client: source,
-                end: initial,
-            });
+            updates.push(NetworkUpdate::left(source, initial));
             Decision::Published
         };
 
         self.transfer(authority, source, initial, &rx)?;
         self.send(authority, Message::Report(source, rx.until));
-        let limit = rx.until.min(initial).window_end(HISTORY);
+        let limit = if first.is_some() {
+            rx.until.min(initial).window_end(HISTORY)
+        } else {
+            Tick::ZERO
+        };
         rx.recent.clear();
         self.downloads.insert(
             source,
@@ -305,7 +380,7 @@ impl Control {
     pub fn download<I: Input>(
         &mut self,
         authority: ClientId,
-        source: ClientId,
+        source: Key,
         tick: Tick,
         record: &[u8],
     ) -> Result<I, SessionFailure> {
@@ -328,7 +403,7 @@ impl Control {
     pub fn commit<I>(
         &mut self,
         authority: ClientId,
-        client: ClientId,
+        client: Key,
         end: Tick,
         updates: &mut Vec<NetworkUpdate<I>>,
     ) -> Result<(), SessionFailure> {
@@ -345,7 +420,7 @@ impl Control {
         }
 
         if !matches!(download.decision, Decision::Published) {
-            updates.push(NetworkUpdate::Left { client, end });
+            updates.push(NetworkUpdate::left(client, end));
         }
         self.downloads.remove(&client);
         Ok(())

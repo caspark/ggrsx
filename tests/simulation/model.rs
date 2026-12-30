@@ -5,8 +5,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Controls {
     pub number: u32,
+    #[serde(with = "released")]
     pub held: bool,
     pub shot: Option<u32>,
+}
+
+// Encode the released button as one. A neutral input must not look like
+// the empty XOR basis at the start of a newly admitted stream.
+mod released {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(held: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(!*held)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(decoder: D) -> Result<bool, D::Error> {
+        bool::deserialize(decoder).map(|released| !released)
+    }
 }
 
 impl Input for Controls {
@@ -157,7 +172,9 @@ impl Reference {
             }
         }
         clients.sort_by_key(|entry| entry.client);
-        membership_changes.sort_by_key(|MembershipChange::Left(id)| *id);
+        membership_changes.sort_by_key(|change| match change {
+            MembershipChange::Left(id) | MembershipChange::Joined(id) => *id,
+        });
         TickInputs {
             clients,
             membership_changes,
@@ -214,8 +231,17 @@ pub fn play(mut state: u128, frame: &TickInputs<Controls>) -> u128 {
             .wrapping_add(u128::from(word));
     };
     add(frame.membership_changes.len() as u64);
-    for MembershipChange::Left(id) in &frame.membership_changes {
-        add(id.0);
+    for change in &frame.membership_changes {
+        match change {
+            MembershipChange::Left(id) => {
+                add(0);
+                add(id.0);
+            }
+            MembershipChange::Joined(id) => {
+                add(1);
+                add(id.0);
+            }
+        }
     }
     add(frame.clients.len() as u64);
     for entry in &frame.clients {

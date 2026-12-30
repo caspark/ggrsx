@@ -130,7 +130,7 @@ def reject (sender receiver : Nat) (bytes : String) (reason := "inconsistent,") 
   observe s!"drain:{receiver}" "facts:"
   empty receiver sender
 
-/-- Tag 1, source 2, tick 0. The two record bytes encode a 33-byte
+/-- Tag 1, source 2 incarnation 3, tick 0. The two record bytes encode a 33-byte
     zero run (the default button). Exercise the *same* record on an ordinary
     open repair, then try to extend a voluntary end of zero. -/
 def extraData (upload early : Bool) : Run Unit := do
@@ -141,7 +141,7 @@ def extraData (upload early : Bool) : Run Unit := do
     events 0
   let sender := if upload then 1 else 0
   let receiver := 1-sender
-  let bytes := "1:2:0:2:133:1"
+  let bytes := "1:2:3:0:2:133:1"
   if early then reject sender receiver bytes
   else
     act s!"inject:{sender}:{receiver}:{bytes}"
@@ -152,20 +152,20 @@ def extraData (upload early : Bool) : Run Unit := do
     to a default button. An ordinary Stop allows both records. A final
     Stop requires exactly one, even before the guest publishes its end. -/
 def lagged (early : Bool) (records : Nat) : Run Unit := do
-  act s!"inject:0:1:0:2:1:0:{early.toNat}"
+  act s!"inject:0:1:0:2:3:1:0:{early.toNat}:1:0"
   events 1 "Left2,"
   observe "drain:1" "facts:"
   observe "take:1:0" "report:2:0"
 
   for tick in [:records] do
-    let bytes := s!"1:2:{tick}:2:133:1"
+    let bytes := s!"1:2:3:{tick}:2:133:1"
     if early && tick == 1 then return ← reject 0 1 bytes
     act s!"inject:0:1:{bytes}"
     events 1
     observe "drain:1" s!"facts:2/{tick}=0,"
 
   let endTick := if early then 1 else records
-  let bytes := s!"3:2:{endTick}"
+  let bytes := s!"3:2:3:{endTick}"
   if records < endTick then return ← reject 0 1 bytes "invalid0,"
   act s!"inject:0:1:{bytes}"
   events 1
@@ -179,7 +179,7 @@ def conflict (lag : Bool) : Run Unit := do
   x.report
   events 0
   decide 2
-  reject 0 1 (if lag then "3:2:0" else "3:2:2")
+  reject 0 1 (if lag then "3:2:3:0" else "3:2:3:2")
 
 def longer : Run Unit := do
   advance 2 11
@@ -206,7 +206,7 @@ def all (out : IO.FS.Handle) : IO Unit := do
     for early in [false,true] do
       run out s!"data-{upload}-{early}" [0,1,2] (extraData upload early)
   for tag in [1,2] do
-    run out s!"invalid-final-{tag}" [0,1,2] (reject 0 1 s!"0:2:0:{tag}:1" "invalid0,")
+    run out s!"invalid-final-{tag}" [0,1,2] (reject 0 1 s!"0:2:3:0:{tag}:1:1:0" "invalid0,")
   run out "two-leaves" [0,1,2,3] twoLeaves
   run out "ordinary-extension" [0,1,2] (lagged false 2)
   for records in [:3] do

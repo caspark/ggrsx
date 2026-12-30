@@ -43,7 +43,9 @@ fn a_final_end_cannot_move_even_by_one_record() {
         assert_eq!(data[0], 1);
 
         let mut ahead = prefix(end, end + 1);
-        *stop.last_mut().unwrap() = 1;
+        let final_flag = stop.len() - 3; // followed by Some(Tick(0))
+        assert_eq!(&stop[final_flag..], &[0, 1, 0]);
+        stop[final_flag] = 1;
         reject(&mut ahead, 1, &stop);
 
         let mut upload = prefix(end, end);
@@ -52,7 +54,7 @@ fn a_final_end_cannot_move_even_by_one_record() {
 
         let mut conflicts = vec![data];
         for other in [Some(end + 1), end.checked_sub(1)].into_iter().flatten() {
-            conflicts.push(postcard::to_allocvec(&(3u32, IDS[2], other)).unwrap());
+            conflicts.push(postcard::to_allocvec(&(3u32, IDS[2], 3u64, other)).unwrap());
         }
         for received in 0..end {
             // A commit can match the guest's current cursor and still
@@ -60,7 +62,7 @@ fn a_final_end_cannot_move_even_by_one_record() {
             let mut mesh = prefix(end, received);
             mesh.flush(0, 1);
             mesh.flush(1, 0);
-            let short = postcard::to_allocvec(&(3u32, IDS[2], received)).unwrap();
+            let short = postcard::to_allocvec(&(3u32, IDS[2], 3u64, received)).unwrap();
             reject(&mut mesh, 1, &short);
         }
         for received in 0..=end {

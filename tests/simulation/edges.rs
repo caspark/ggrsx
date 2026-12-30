@@ -7,7 +7,7 @@ use super::{
     simulate,
 };
 use ggrsx::{
-    AdvanceError, ClientId, Input, NetworkUpdate, Options, Rollback, SessionFailure, Tick,
+    AdvanceError, ClientId, Input, NetworkUpdate, Options, Rollback, SessionFailure, Tick, Update,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -138,13 +138,13 @@ fn the_largest_record_survives_retry_and_reliable_forwarding() {
     let (_, mut host) = Rollback::<Payload>::online(a, a, [b, c], options).unwrap();
     let (_, mut donor) = Rollback::<Payload>::online(b, a, [a, c], options).unwrap();
     let (mut rollback, mut sender) = Rollback::online(c, a, [a, b], options).unwrap();
-    // Reserve the largest Data tag, source and tick (16 bytes). The vector
+    // Reserve the largest Data tag, source, incarnation and tick (26 bytes). The vector
     // and record lengths use three bytes each, the literal runs four more.
-    let sample = Payload(vec![0x55; 65535 - 26]);
+    let sample = Payload(vec![0x55; 65535 - 36]);
     let issued = rollback.advance_tick([], || sample.clone()).unwrap();
     sender.apply(issued.assignments.unwrap());
     let lost = sender.pop_datagram().unwrap();
-    assert_eq!(lost.bytes.len(), 65535 - 16 + 3);
+    assert_eq!(lost.bytes.len(), 65535 - 26 + 4);
     assert!(sender.pop_datagram().is_some() && sender.pop_datagram().is_none());
     sender.handle_timeout(Duration::ZERO);
     while let Some(packet) = sender.pop_datagram() {
@@ -162,14 +162,14 @@ fn the_largest_record_survives_retry_and_reliable_forwarding() {
     host.connection_lost(c);
     donor.receive_reliable(a, &host.pop_reliable(b).unwrap());
     let data = donor.pop_reliable(a).unwrap();
-    assert_eq!(data.len(), 65535 - 16 + 12);
-    assert_eq!(&data[12..], &lost.bytes[3..]);
+    assert_eq!(data.len(), 65535 - 26 + 13);
+    assert_eq!(&data[13..], &lost.bytes[4..]);
     host.receive_reliable(b, &data);
     host.receive_reliable(b, &donor.pop_reliable(a).unwrap());
     let updates: Vec<_> = host.drain_updates().collect();
     assert!(
-        matches!(&updates[..], [NetworkUpdate::Inputs {client,start:Tick(0),values},NetworkUpdate::Left {client:lost,end:Tick(1)}]
-        if *client == c && *lost == c && values == std::slice::from_ref(&sample))
+        matches!(&updates.iter().map(NetworkUpdate::view).collect::<Vec<_>>()[..], [Update::Inputs {client,start:Tick(0),values},Update::Left {client:lost,end:Tick(1)}]
+        if *client == c && *lost == c && *values == std::slice::from_ref(&sample))
     );
 
     let (mut failed, _) = Rollback::online(c, a, [a, b], options).unwrap();
@@ -213,7 +213,7 @@ fn timer_releases_a_held_receipt_only_after_decoding() {
     nb.apply(next.assignments.unwrap());
     let mut held = false;
     while let Some(packet) = nb.pop_datagram() {
-        if packet.bytes.starts_with(&[0, 1, 1]) {
+        if packet.bytes.starts_with(&[2, 0, 1, 1]) {
             na.receive_datagram(Duration::ZERO, b, &packet.bytes);
             held = true;
         }
@@ -235,10 +235,10 @@ fn timer_releases_a_held_receipt_only_after_decoding() {
     );
     let mut values = Vec::new();
     for update in na.drain_updates() {
-        let NetworkUpdate::Inputs { values: run, .. } = update else {
+        let Update::Inputs { values: run, .. } = update.view() else {
             panic!()
         };
-        values.extend(run);
+        values.extend_from_slice(run);
     }
     assert_eq!(values, [sample.clone(), sample]);
 }
@@ -262,7 +262,7 @@ fn a_malformed_suffix_cannot_ack_or_poison_the_valid_retry() {
         .unwrap();
     nb.apply(issued.assignments.unwrap());
     let valid = std::iter::from_fn(|| nb.pop_datagram())
-        .find(|p| p.bytes.starts_with(&[0, 0, 1]))
+        .find(|p| p.bytes.starts_with(&[2, 0, 0, 1]))
         .unwrap();
     let mut broken = valid.bytes.clone();
     broken.pop();

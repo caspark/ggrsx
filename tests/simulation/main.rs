@@ -1,6 +1,7 @@
 //! Drive `Rollback` and `Network` independently on a deterministic clock.
 //! No thread, wall clock, or expected result chooses the next operation.
 
+mod admission;
 mod checksums;
 mod client;
 mod coverage;

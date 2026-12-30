@@ -17,13 +17,24 @@ bash verification/check.sh long   # two ticks, about 700 MiB of temporary traces
 ```
 
 Both commands check theorem dependencies, finite searches, directed cases,
-and Rust correspondence. The driver must reject a false confirmation and
-a missing early departure. A failed step, missing witness or incomplete
-file fails the check. Without the script, `cargo nextest run --test model`
-runs small examples only. On failure rerun
+and Rust correspondence. The driver must reject a false confirmation,
+a missing early departure and admission with invalid timing. A failed step,
+missing witness or incomplete file fails the check. Without the script,
+`cargo nextest run --test model` runs small examples only. On failure rerun
 the same campaign. The interpreter identifies the row and action number.
-To inspect a row, copy `$work/traces` in `check.sh` before its temporary
-directory is removed.
+To inspect a row, copy `$work/traces` (departure) or `$work/joins`
+(admission) in `check.sh` before its temporary directory is removed.
+For just the Lean admission checks, run `bash verification/admission.sh`.
+An optional output filename (absolute path) and depth `1` or `2` keep the
+admission rows for inspection.
+
+## Admission and rejoin
+
+[Checking a join in progress](Admission.md) explains the additional proofs,
+searches and 254 short or 532 long admission schedules. They cover a learner
+that must repair another participant before its own announcement, overlapping
+admissions, stale packets in both directions and reusing an ID while the old
+period is still being resolved.
 
 ## What is proved
 
@@ -180,7 +191,7 @@ held burst. `take` checks a control header and queues its bytes; `receive`
 delivers the FIFO head. One model step can require several calls. Stats,
 events, timers and empty queues are observed separately.
 
-The script expects 15,018 or 573,749 distinct schedules. The Rust test pins
+The departure campaign expects 15,018 or 573,749 distinct schedules. The Rust test pins
 the sorted multiset of token fingerprints, including observations but not
 labels, whitespace or row order. Review changed obligations before updating
 it. This detects accidental substitutions, not intentional forgery. The

@@ -113,7 +113,7 @@ fn a_reliable_leave_is_not_gameplay_contact() {
     );
     assert!(host.network_stats(IDS[1]).is_none());
     assert!(
-        matches!(host.drain_updates().collect::<Vec<_>>().as_slice(), [NetworkUpdate::Left { client, end: Tick(0) }] if *client == IDS[1])
+        matches!(host.drain_updates().collect::<Vec<_>>().iter().map(NetworkUpdate::view).collect::<Vec<_>>().as_slice(), [Update::Left { client, end: Tick(0) }] if *client == IDS[1])
     );
     guest.connection_lost(IDS[0]);
     assert!(guest.pop_event().unwrap().is_none());

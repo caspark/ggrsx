@@ -7,6 +7,7 @@ use std::{error::Error, fmt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCreationError {
     PredictionWindowTooLarge(u32),
+    InvalidJoinLimits,
     InvalidPacketLimits {
         target_bytes: usize,
         max_bytes: usize,
@@ -19,6 +20,9 @@ pub enum SessionCreationError {
 impl fmt::Display for SessionCreationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidJoinLimits => {
+                f.write_str("joining needs space for every client and nonzero history limits")
+            }
             Self::PredictionWindowTooLarge(ticks) => {
                 write!(f, "max_prediction {ticks} exceeds 127 ticks")
             }
@@ -127,6 +131,8 @@ pub enum SessionFailure {
     InvalidHandoff,
     /// The reliable connection to the membership authority closed.
     AuthorityLost,
+    /// The restored simulation disagreed with the authority during preparation.
+    ReplayMismatch(Tick),
     /// This client sent an invalid message on the reliable connection.
     InvalidControl(ClientId),
     /// The survivors' reports cannot all be true. No single sender is known to be at fault.
@@ -146,6 +152,7 @@ impl fmt::Display for SessionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidHandoff => f.write_str("missing, out of order or incompatible rollback and network updates"),
+            Self::ReplayMismatch(tick) => write!(f, "replay disagreed at snapshot {tick}"),
             Self::AuthorityLost => f.write_str("lost the reliable connection to the membership authority"),
             Self::InvalidControl(id) => write!(f, "client {} sent an invalid control message", id.0),
             Self::InconsistentRecovery => f.write_str("the survivors disagree about which inputs are available for recovery"),

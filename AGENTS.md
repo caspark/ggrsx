@@ -39,7 +39,7 @@ The Bash hook formats a temporary copy of the files you staged. It updates only 
 
 ## Testing a whole game
 
-`cargo nextest run --test simulation` runs the short campaign and the fixed regressions. For a repeatable longer run with coverage statistics, use:
+`cargo nextest run --test simulation` runs the short campaign and the fixed regressions. See [the simulator guide](tests/simulation/README.md) for joining, rejoining and comparing stalls with steady play. For a repeatable longer run with coverage statistics, use:
 
 ```sh
 HEGEL_SEED=1199 HEGEL_DATABASE=disabled HEGEL_TEST_CASES=2000 HEGEL_STATISTICS=1 \

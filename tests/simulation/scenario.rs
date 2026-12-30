@@ -34,6 +34,7 @@ pub struct Player {
 impl Player {
     pub fn options(self, scenario: &Scenario) -> Options {
         Options {
+            joining: None,
             max_prediction: self.prediction,
             sync_test: NonZeroU16::new(self.replay).map_or(SyncTest::Disabled, |distance| {
                 SyncTest::Replay {
