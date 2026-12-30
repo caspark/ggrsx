@@ -48,6 +48,9 @@ export GGRSX_FANOUT="$work/fanout"
 export GGRSX_TRIALS="$work/trials"
 bash admission.sh "$work/joins" "$GGRSX_DEPTH" "$work/trials"
 cd ..
+if [[ ! -f Cargo.lock ]]; then
+    cargo generate-lockfile
+fi
 export GGRSX_ADMISSIONS="$work/joins"
 export GGRSX_TRACES="$work/traces"
 cargo nextest run --locked --test model --no-capture 2>&1 | tee "$work/results"
