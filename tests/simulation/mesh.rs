@@ -269,9 +269,15 @@ impl Mesh {
             let stats = stats.unwrap();
             assert_eq!(stats.received_until, Tick(node.incoming[i].until));
             if id != 0 && i != 0 {
-                // Guest streams are logical sources, not upload recipients.
+                // Each tick in this initial roster has exactly one winning path.
+                assert_eq!(
+                    stats.shortcut_inputs + stats.relayed_inputs,
+                    u64::from(node.incoming[i].until)
+                );
                 continue;
             }
+            assert_eq!((stats.shortcut_inputs, stats.relayed_inputs), (0, 0));
+            assert_eq!(stats.shortcut_round_trip, None);
             assert_eq!(
                 stats.acked_until,
                 Tick(node.incoming[i].ack),
@@ -423,6 +429,7 @@ impl Mesh {
                             }
                         }
                     }
+                    Message::ShortcutTiming => assert!(!pair),
                     Message::Timing { tip, forwarded } => {
                         if !forwarded {
                             assert_eq!(tip, node.clock);
@@ -504,6 +511,7 @@ impl Mesh {
                             expected_contact = true;
                         }
                     }
+                    Message::ShortcutTiming => {}
                     Message::Timing { .. } => probe = true,
                 }
             }

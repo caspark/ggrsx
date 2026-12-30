@@ -30,6 +30,7 @@ pub enum Section<'a> {
         tip: u32,
         via: Option<u64>,
     },
+    ShortcutTiming,
     Probe(u64),
     Echo(u64, bool),
 }
@@ -70,6 +71,10 @@ pub fn inspect(mut data: &[u8], generation: u64) -> Vec<Section<'_>> {
             }
             5 => Section::Probe(take(&mut data)),
             6 => Section::Echo(take(&mut data), take(&mut data)),
+            7 | 8 => {
+                take::<Duration>(&mut data);
+                Section::ShortcutTiming
+            }
             tag => panic!("unexpected timing header {tag}"),
         };
         assert!(data.is_empty());

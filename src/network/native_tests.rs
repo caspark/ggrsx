@@ -64,6 +64,81 @@ fn probes_measure_a_pair_through_the_authority_without_a_guest_transport() {
 }
 
 #[test]
+fn shortcut_timing_is_matched_and_never_counts_as_contact_or_pacing() {
+    let mut b = node(B, &[A, C]);
+    let mut c = node(C, &[A, B]);
+    assert!(b.set_shortcut(C, true));
+    let ms = Duration::from_millis;
+    b.handle_timeout(ms(0));
+    let request = std::iter::from_fn(|| b.pop_datagram())
+        .find(|packet| packet.destination == C)
+        .unwrap();
+    assert!(!c.receive_datagram(ms(2), B, &request.bytes));
+    assert!(c.pop_datagram().is_none());
+
+    assert!(c.set_shortcut(B, true));
+    assert!(!c.receive_datagram(ms(3), B, &request.bytes));
+    let reply = c.pop_datagram().unwrap();
+    assert_eq!(reply.destination, B);
+    assert_eq!(c.network_stats(B).unwrap().last_received, None);
+    let mut malformed = reply.bytes.clone();
+    malformed.push(0);
+    assert!(!b.receive_datagram(ms(4), C, &malformed));
+    assert!(!b.receive_datagram(ms(5), A, &reply.bytes));
+    assert_eq!(b.network_stats(C).unwrap().shortcut_round_trip, None);
+
+    assert!(!b.receive_datagram(ms(6), C, &reply.bytes));
+    assert!(!b.receive_datagram(ms(100), C, &reply.bytes));
+    let stats = b.network_stats(C).unwrap();
+    assert_eq!(stats.shortcut_round_trip, Some(ms(6)));
+    assert_eq!(stats.round_trip, None);
+    assert_eq!(stats.last_received, None);
+    assert_eq!(b.tick_advantage(), 0.0);
+
+    b.handle_timeout(ms(2005));
+    assert_eq!(b.network_stats(C).unwrap().shortcut_round_trip, Some(ms(6)));
+    b.handle_timeout(ms(2006));
+    assert_eq!(b.network_stats(C).unwrap().shortcut_round_trip, None);
+    let request = std::iter::from_fn(|| b.pop_datagram())
+        .find(|packet| packet.destination == C)
+        .unwrap();
+    assert!(!c.receive_datagram(ms(2007), B, &request.bytes));
+    assert!(b.set_shortcut(C, false));
+    assert!(b.set_shortcut(C, true));
+    assert!(!deliver(&mut c, &mut b, 2008));
+    assert_eq!(b.network_stats(C).unwrap().shortcut_round_trip, None);
+}
+
+#[test]
+fn late_shortcut_replies_cannot_replace_a_newer_measurement() {
+    let mut b = node(B, &[A, C]);
+    let mut c = node(C, &[A, B]);
+    assert!(b.set_shortcut(C, true));
+    assert!(c.set_shortcut(B, true));
+    let ms = Duration::from_millis;
+    let mut replies = Vec::new();
+    for now in (0..=1500).step_by(250) {
+        b.handle_timeout(ms(now));
+        while let Some(packet) = b.pop_datagram() {
+            if packet.destination == C {
+                assert!(!c.receive_datagram(ms(now), B, &packet.bytes));
+                replies.push(c.pop_datagram().unwrap().bytes);
+            }
+        }
+    }
+    assert_eq!(replies.len(), 4);
+    assert!(!b.receive_datagram(ms(1520), C, &replies[2]));
+    assert!(!b.receive_datagram(ms(1521), C, &replies[1]));
+    assert_eq!(
+        b.network_stats(C).unwrap().shortcut_round_trip,
+        Some(ms(520))
+    );
+    assert!(!b.receive_datagram(ms(3500), C, &replies[3]));
+    b.handle_timeout(ms(3520));
+    assert_eq!(b.network_stats(C).unwrap().shortcut_round_trip, None);
+}
+
+#[test]
 fn stale_source_challenge_cannot_certify_a_new_download() {
     let mut a = node(A, &[B]);
     let mut b = node(B, &[A]);
@@ -504,9 +579,20 @@ fn a_shortcut_opens_at_the_first_delta_even_if_the_upload_ack_wins() {
         assert!(values[..delay as usize].iter().all(|v| *v == Byte(0)));
         assert_eq!(values[delay as usize], Byte(9));
         b.handle_timeout(RESEND);
+        let mut probes = 0;
         while let Some(retry) = b.pop_datagram() {
-            assert_eq!(retry.destination, A, "a shortcut incurred retry debt");
+            if retry.destination == C {
+                let generation = b.key.serial.max(b.peers[&C].serial);
+                assert_eq!(
+                    retry.bytes,
+                    Header::ShortcutPing(RESEND).bytes(generation, None)
+                );
+                probes += 1;
+            } else {
+                assert_eq!(retry.destination, A);
+            }
         }
+        assert_eq!(probes, 1);
     }
 }
 

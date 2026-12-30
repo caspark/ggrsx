@@ -261,7 +261,9 @@ impl<I: Input> Network<I> {
     /// Enable or disable direct copies of our own inputs to guest `id`.
     /// Only the sender needs to enable copies. Send each copy directly to
     /// its destination or drop it if that path is unavailable. The authority
-    /// still distributes the same inputs and handles retries.
+    /// still distributes the same inputs and handles retries. When enabled,
+    /// we also send occasional direct probes and answer the guest's probes.
+    /// Disable on path loss to clear [`NetworkStats::shortcut_round_trip`].
     ///
     /// Returns `false` unless both endpoints are committed guests. A replacement
     /// connection starts with copies disabled, even under the same client ID.
@@ -274,6 +276,7 @@ impl<I: Input> Network<I> {
         };
         if peer.shortcut && !enabled {
             peer.opening = None;
+            peer.shortcut_timing = Default::default();
         }
         peer.shortcut = enabled;
         true
@@ -896,6 +899,9 @@ impl<I: Input> Network<I> {
         if self.local != self.authority && id != self.authority {
             return Some(NetworkStats {
                 received_until: peer.rx.until,
+                shortcut_round_trip: peer.shortcut_timing.round_trip,
+                shortcut_inputs: peer.rx.shortcut_inputs,
+                relayed_inputs: peer.rx.relayed_inputs,
                 ..peer.stats
             });
         }
@@ -948,6 +954,15 @@ impl<I: Input> Network<I> {
             .pop_front()
             .map(|(packet, _)| packet)
             .or_else(|| distribution::pop_distribution(self))
+            .or_else(|| {
+                self.peers.iter_mut().find_map(|(&destination, peer)| {
+                    let header = peer.shortcut_timing.pop()?;
+                    Some(Datagram {
+                        destination,
+                        bytes: header.bytes(self.key.serial.max(peer.serial), None),
+                    })
+                })
+            })
     }
 
     // Only timing probes make a logical guest-to-guest round trip. At the
@@ -977,6 +992,7 @@ impl<I: Input> Network<I> {
     /// at least one must be accepted. Duplicates and valid timing exchanges
     /// count. Inputs buffered behind a gap do not count, even after decoding.
     ///
+    /// Diagnostic shortcut probes and replies never count as contact.
     /// A forwarded input does not refresh the original guest's
     /// [`NetworkStats::last_received`]. A timing exchange with that guest does.
     pub fn receive_datagram(&mut self, now: Duration, id: ClientId, data: &[u8]) -> bool {
@@ -986,9 +1002,6 @@ impl<I: Input> Network<I> {
         if data.first() == Some(&0) {
             return distribution::receive_distribution(self, now, id, data);
         }
-        if self.local != self.authority && id != self.authority {
-            return false;
-        }
         let Some(hop) = self.peers.get(&id) else {
             return false;
         };
@@ -997,6 +1010,16 @@ impl<I: Input> Network<I> {
             return false;
         };
         if generation != hop.serial.max(self.key.serial) {
+            return false;
+        }
+        if self.local != self.authority && id != self.authority {
+            if hop.shortcut && rest.is_empty() {
+                self.peers
+                    .get_mut(&id)
+                    .unwrap()
+                    .shortcut_timing
+                    .receive(now, header);
+            }
             return false;
         }
         match header {
@@ -1130,6 +1153,8 @@ impl<I: Input> Network<I> {
         let mut pings = Vec::new();
         for (&id, peer) in &mut self.peers {
             peer.expire_sample(now);
+            // Diagnostics use existing timer wakes, never a new deadline.
+            peer.shortcut_timing.expire(now);
             if peer.rx.ready() {
                 let start = peer.rx.until;
                 let mut values = Vec::new();
@@ -1159,6 +1184,9 @@ impl<I: Input> Network<I> {
                 peer.probe = now.saturating_add(PROBE);
                 if !peer.binding() || self.period.is_none_or(|p| self.next < p.join) {
                     continue;
+                }
+                if peer.shortcut {
+                    peer.shortcut_timing.schedule(now);
                 }
                 if peer.probes.len() >= 32 {
                     peer.probes.pop_front();

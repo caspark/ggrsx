@@ -42,6 +42,9 @@
 //! copy that arrives first is **real**: it can confirm play and survive the
 //! sender's departure. Guests need no reliable link to each other. Losing a
 //! shortcut never requires a change to gameplay or admission.
+//! [`NetworkStats::round_trip`] still measures timing through the authority.
+//! Enable shortcuts at both ends for [`NetworkStats::shortcut_round_trip`].
+//! A one-way shortcut can still contribute [`NetworkStats::shortcut_inputs`].
 //!
 //! Deliver incoming messages with [`Network::receive_reliable`] and
 //! [`Network::receive_datagram`]. Service [`Network::next_timeout`] with

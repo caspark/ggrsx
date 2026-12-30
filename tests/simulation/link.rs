@@ -19,6 +19,7 @@ pub enum Message {
         until: u32,
     },
     Receipt(u32),
+    ShortcutTiming,
     Timing {
         tip: u32,
         forwarded: bool,
@@ -39,7 +40,12 @@ impl Message {
         inspect(bytes, serial(from).max(serial(to)))
             .into_iter()
             .map(|section| match section {
+                Section::ShortcutTiming => {
+                    assert!(from != 0 && to != 0);
+                    Self::ShortcutTiming
+                }
                 Section::Timing { tip, via } => {
+                    assert!(from == 0 || to == 0);
                     if let Some(peer) = via {
                         assert!(owner(peer) != 0 && owner(peer) != from.max(to));
                     }

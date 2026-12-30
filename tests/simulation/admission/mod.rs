@@ -519,7 +519,8 @@ impl Lab {
             if i != 0 && j != 0 {
                 assert!(self.nodes[i].live && self.nodes[j].committed);
                 assert!(self.nodes[i].shortcuts.contains(&j));
-                assert!(!packet.runs.is_empty() && packet.receipts.is_empty());
+                assert_eq!(packet.runs.is_empty(), packet.shortcut_timing);
+                assert!(packet.receipts.is_empty());
             }
             if i == 0 {
                 for run in packet.runs.iter().filter(|r| r.source != 0) {
@@ -540,6 +541,7 @@ impl Lab {
                 .receive_datagram(Duration::from_millis(self.now), sender, &p.bytes);
         let current = self.nodes[j].endpoints.get(&sender) == Some(&i);
         assert!(!contact || current);
+        assert!(!p.shortcut_timing || !contact);
         if contact && let Some(number) = p.probe {
             self.rounds.get_mut(&number).unwrap().probed.insert(j);
         }

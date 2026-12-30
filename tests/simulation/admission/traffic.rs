@@ -101,6 +101,7 @@ pub(super) struct Packet {
     pub to: usize,
     pub runs: Vec<Run>,
     pub receipts: Vec<(usize, u32, Option<u64>)>,
+    pub shortcut_timing: bool,
     pub probe: Option<u64>,
     pub echo: Option<(u64, bool)>,
     pub bytes: Vec<u8>,
@@ -112,6 +113,7 @@ impl Packet {
         let owner = |serial| h.players.iter().position(|p| p.serial == serial).unwrap();
         let mut runs = vec![];
         let mut receipts = vec![];
+        let mut shortcut_timing = false;
         let mut probe = None;
         let mut echo = None;
         for section in wire::inspect(&bytes, generation) {
@@ -179,6 +181,10 @@ impl Packet {
                     assert_eq!(to, 0);
                     echo = Some((number, future));
                 }
+                Section::ShortcutTiming => {
+                    assert!(from != 0 && to != 0);
+                    shortcut_timing = true;
+                }
                 Section::Timing { .. } => assert!(from == 0 || to == 0),
             }
         }
@@ -187,6 +193,7 @@ impl Packet {
             to,
             runs,
             receipts,
+            shortcut_timing,
             probe,
             echo,
             bytes,

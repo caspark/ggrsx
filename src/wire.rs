@@ -47,6 +47,8 @@ pub enum Header {
     Trial(u64),
     Probe,
     Echo,
+    ShortcutPing(Duration),
+    ShortcutPong(Duration),
 }
 
 impl Header {
@@ -313,9 +315,17 @@ pub(crate) fn frame_expansion(frame: &[u8]) -> Option<usize> {
     runs(encoded, MAX_DECODED, None)
 }
 
+/// Only live guest copies contribute to the receiver's path measurements.
+#[derive(Clone, Copy)]
+pub(crate) enum Path {
+    Shortcut,
+    Relay,
+}
+
 /// We have checked the packet's structure, but a missing earlier input
 /// prevents us from reconstructing its contents yet.
 struct Held {
+    path: Option<Path>,
     // This packet can unlock another local sample. Its receipt must take
     // effect before the decoded inputs become available to rollback.
     ack: Tick,
@@ -329,6 +339,8 @@ struct Held {
 /// consecutive inputs, even if packets for later ticks have already arrived.
 #[derive(Default)]
 pub struct Receiver {
+    pub shortcut_inputs: u64,
+    pub relayed_inputs: u64,
     /// We still need this tick, so a packet starting later has to wait.
     pub until: Tick,
     /// We decode the next input using the previous tick’s bytes, starting with an
@@ -372,12 +384,13 @@ impl Receiver {
     ) -> Option<Vec<I>> {
         let mut budget = Budget::default();
         let (run, _) = Run::read(start, data, None, self.authority, &mut budget)?;
-        self.accept_run(run, max_until, ack, acked, &mut budget)
+        self.accept_run(run, None, max_until, ack, acked, &mut budget)
     }
 
     pub(crate) fn accept_run<I: Input>(
         &mut self,
         run: Run<'_>,
+        path: Option<Path>,
         max_until: Tick,
         ack: Tick,
         acked: &mut Tick,
@@ -403,6 +416,7 @@ impl Receiver {
                 self.pending.insert(
                     (start, end),
                     Held {
+                        path,
                         ack,
                         expanded,
                         data: packet.to_vec(),
@@ -414,7 +428,7 @@ impl Receiver {
 
         let mut accepted = Vec::new();
         let mut remaining = expanded;
-        self.apply(start, packet, &mut remaining, &mut accepted)?;
+        self.apply(start, packet, path, &mut remaining, &mut accepted)?;
         *acked = (*acked).max(ack);
         self.resume_with(budget, &mut accepted, acked);
         Some(accepted)
@@ -479,8 +493,9 @@ impl Receiver {
             }) {
                 continue;
             }
+
             if self
-                .apply(first, suffix, &mut remaining, accepted)
+                .apply(first, suffix, held.path, &mut remaining, accepted)
                 .is_none()
             {
                 break;
@@ -525,6 +540,7 @@ impl Receiver {
         &mut self,
         mut tick: Tick,
         mut data: &[u8],
+        path: Option<Path>,
         remaining: &mut usize,
         accepted: &mut Vec<I>,
     ) -> Option<()> {
@@ -567,6 +583,11 @@ impl Receiver {
         if let Some(bytes) = last {
             self.exact.extend(exact);
             self.remember(tick, bytes, records);
+            match path {
+                Some(Path::Shortcut) => self.shortcut_inputs += decoded.len() as u64,
+                Some(Path::Relay) => self.relayed_inputs += decoded.len() as u64,
+                None => {}
+            }
             accepted.extend(decoded);
         }
         Some(())
@@ -722,19 +743,37 @@ mod tests {
             .bytes;
         let mut rx = Receiver::default();
         let mut acked = Tick::ZERO;
+        let mut budget = Budget::default();
+        let (held, _) = Run::read(Tick(1), &frame, Some(1), None, &mut budget).unwrap();
         assert_eq!(
-            rx.accept::<Empty>(Tick(1), &frame, Tick(2), Tick(1), &mut acked),
+            rx.accept_run::<Empty>(
+                held,
+                Some(Path::Relay),
+                Tick(2),
+                Tick(1),
+                &mut acked,
+                &mut budget
+            ),
             None
         );
+
         let mut budget = Budget::default();
         let (first, _) = Run::read(Tick(0), &frame, Some(1), None, &mut budget).unwrap();
         let other = frame.repeat(127);
         Run::read(Tick(0), &other, Some(127), None, &mut budget).unwrap();
         assert_eq!(
-            rx.accept_run::<Empty>(first, Tick(2), Tick(0), &mut acked, &mut budget),
+            rx.accept_run::<Empty>(
+                first,
+                Some(Path::Shortcut),
+                Tick(2),
+                Tick(0),
+                &mut acked,
+                &mut budget
+            ),
             Some(vec![Empty])
         );
         assert_eq!((rx.until, acked), (Tick(1), Tick(0)));
+        assert_eq!((rx.shortcut_inputs, rx.relayed_inputs), (1, 0));
         assert!(rx.ready());
 
         let mut later = Vec::new();
@@ -746,6 +785,7 @@ mod tests {
         );
         assert_eq!(later, [Empty]);
         assert_eq!((rx.until, acked), (Tick(2), Tick(1)));
+        assert_eq!((rx.shortcut_inputs, rx.relayed_inputs), (1, 1));
         assert!(!rx.ready());
     }
 

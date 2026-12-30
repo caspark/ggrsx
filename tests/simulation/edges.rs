@@ -173,6 +173,13 @@ fn the_largest_record_survives_retry_and_reliable_forwarding() {
     sender.handle_timeout(Duration::ZERO);
     let mut retried = false;
     while let Some(packet) = sender.pop_datagram() {
+        if packet.destination == b {
+            assert!(matches!(
+                inspect(&packet.bytes, 3).as_slice(),
+                [Section::ShortcutTiming]
+            ));
+            continue;
+        }
         assert_eq!(packet.destination, a);
         retried |= packet.bytes == lost;
     }

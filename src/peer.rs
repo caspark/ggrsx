@@ -17,7 +17,7 @@ const MAX_RTT: Duration = Duration::from_secs(5);
 const SAMPLE_LIFETIME: Duration = PROBE.saturating_mul(8);
 
 /// These measurements describe one remote machine from the local machine's
-/// point of view. Guest pairs measure the path through the authority, even
+/// point of view. Guest pairs measure `round_trip` through the authority, even
 /// with shortcuts. For those pairs `send_from`, `sent_until`, `acked_until`
 /// and `unacked_inputs` are zero: guests send receipts to the authority,
 /// even for inputs they received directly from another guest.
@@ -30,13 +30,26 @@ const SAMPLE_LIFETIME: Duration = PROBE.saturating_mul(8);
 pub struct NetworkStats {
     /// We smooth the time it takes a probe to reach the peer and come back.
     pub round_trip: Option<Duration>,
+    /// Smoothed guest-to-guest probe time, independent of pacing. Both guests
+    /// must enable shortcuts to exchange probes. Servicing the network timer
+    /// clears this estimate after two seconds without a matched reply.
+    pub shortcut_round_trip: Option<Duration>,
+    /// New inputs decoded from this guest's direct copies over this connection.
+    /// A buffered copy counts only when decoded, even if a relay filled its gap.
+    pub shortcut_inputs: u64,
+    /// New inputs decoded from the authority's copies of this guest's inputs.
+    /// For a recent direct share, divide the change in `shortcut_inputs` by
+    /// the change in both counts combined. No change means no measurement.
+    /// Both counts exclude trials, history and repairs, and are zero on host links.
+    pub relayed_inputs: u64,
     /// We estimate our lead in ticks from probe round trips and smooth it over
     /// time. Negative values mean the peer is ahead.
     pub tick_advantage: f64,
     /// This counts local inputs the peer has yet to acknowledge, including those
     /// still waiting to be sent.
     pub unacked_inputs: u32,
-    /// Last accepted direct contact or timing exchange with this client.
+    /// Last accepted gameplay contact or ordinary timing exchange with this client.
+    /// Diagnostic shortcut probes and replies never refresh this time.
     /// A replayed copy from the authority does not refresh the guest's time.
     pub last_received: Option<Duration>,
     /// The first remote input we have not accepted yet.
@@ -91,6 +104,69 @@ impl Forward {
     }
 }
 
+/// Keep diagnostic traffic out of the queue for admission and gameplay.
+/// Only one request and one echo can be waiting for the transport.
+#[derive(Default)]
+pub(super) struct ShortcutTiming {
+    next: Duration,
+    request: Option<Duration>,
+    echo: Option<Duration>,
+    sent: VecDeque<Duration>,
+    deadline: Option<Duration>,
+    pub round_trip: Option<Duration>,
+}
+
+impl ShortcutTiming {
+    pub fn schedule(&mut self, now: Duration) {
+        if now >= self.next {
+            self.next = now.saturating_add(PROBE * 2);
+            self.request = Some(now);
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<wire::Header> {
+        if let Some(sent) = self.echo.take() {
+            return Some(wire::Header::ShortcutPong(sent));
+        }
+        let sent = self.request.take()?;
+        // Four half-second probes span the entire sample lifetime.
+        if self.sent.len() == 4 {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(sent);
+        Some(wire::Header::ShortcutPing(sent))
+    }
+
+    pub fn expire(&mut self, now: Duration) {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            self.round_trip = None;
+        }
+    }
+
+    pub fn receive(&mut self, now: Duration, header: wire::Header) {
+        match header {
+            wire::Header::ShortcutPing(sent) => self.echo = Some(sent),
+            wire::Header::ShortcutPong(sent) => {
+                let Some(rtt) = now.checked_sub(sent).filter(|&d| d < SAMPLE_LIFETIME) else {
+                    return;
+                };
+                let Some(index) = self.sent.iter().position(|&t| t == sent) else {
+                    return;
+                };
+                self.sent.drain(..=index);
+                self.expire(now);
+                self.deadline = Some(now.saturating_add(SAMPLE_LIFETIME));
+                self.round_trip = Some(
+                    self.round_trip
+                        .map_or(rtt, |last| last - last / 4 + rtt / 4),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Each remote machine has its own progress in both directions. For example,
 /// the peer may have received our inputs through tick 9 even though we are
 /// still waiting for its input for tick 7. We drop this state on departure;
@@ -104,6 +180,7 @@ pub(super) struct Peer {
     pub trial: Option<Trial>,
     /// Best-effort copies only. Never establish a reliability obligation.
     pub shortcut: bool,
+    pub shortcut_timing: ShortcutTiming,
     /// A single pass over the first delay fill, split only at frame boundaries.
     /// No ACK or retry. Later shortcut packets carry the newest values only.
     pub opening: Option<std::ops::Range<Tick>>,

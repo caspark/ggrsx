@@ -673,8 +673,14 @@ pub(super) fn receive_distribution<I: Input>(
 
         let before = peer.rx.until;
         let held = peer.rx.held_runs();
+        let path = match item.section {
+            Section::Copy(..) if direct => Some(wire::Path::Shortcut),
+            Section::Copy(..) => Some(wire::Path::Relay),
+            _ => None,
+        };
         let values = peer.rx.accept_run::<I>(
             run,
+            path,
             limit,
             ack.unwrap_or_default(),
             &mut peer.acked,

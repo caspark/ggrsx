@@ -592,7 +592,11 @@ fn sole_donor(order: Notice, gap: bool) {
         links.delay_notice = false;
         c.net.receive_reliable(A, &notice);
     }
-    assert_eq!(c.net.network_stats(B).unwrap().received_until, end);
+    let stats = c.net.network_stats(B).unwrap();
+    assert_eq!(stats.received_until, end);
+    assert_eq!(stats.shortcut_inputs, if gap { 2 } else { 1 });
+    // Until the announcement Alice still uses Trial, even to fill the gap.
+    assert_eq!(stats.relayed_inputs, 0);
     links.service(&mut [&mut a, &mut c, &mut d], |_, _| false);
     for n in [&mut a, &mut d] {
         assert_eq!(n.departures, [(B, Departure::Lost)]);
@@ -630,7 +634,11 @@ fn a_fast_copy_can_win_without_replacing_alices_feed() {
     });
     assert_eq!(a.net.network_stats(B).unwrap().received_until, missing);
     assert!(b.net.network_stats(A).unwrap().acked_until <= missing);
-    assert!(c.net.network_stats(B).unwrap().received_until > missing);
+    let before = c.net.network_stats(B).unwrap();
+    assert!(before.received_until > missing);
+    assert_eq!(before.shortcut_inputs, 6);
+    assert_eq!(before.relayed_inputs, u64::from(missing.0));
+    assert_eq!(before.shortcut_round_trip, None);
     assert_eq!(a.game().confirmed_until(), missing);
     assert!(c.game().confirmed_until() > missing);
 
@@ -642,6 +650,9 @@ fn a_fast_copy_can_win_without_replacing_alices_feed() {
     assert!(b.net.set_shortcut(C, false));
     links.shortcut = None;
     links.run(&mut [&mut a, &mut b, &mut c], 2);
+    let after = c.net.network_stats(B).unwrap();
+    assert_eq!(after.shortcut_inputs, before.shortcut_inputs);
+    assert_eq!(after.relayed_inputs - before.relayed_inputs, 114);
     verify(&[&a, &b, &c], None, missing.checked_add(96).unwrap());
 }
 
